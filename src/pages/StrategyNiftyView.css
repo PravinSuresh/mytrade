@@ -1,0 +1,763 @@
+/* ── Strategy NIFTY View ─────────────────────────────────────────── */
+
+.snv {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+}
+
+/* ── Left panel ──────────────────────────────────────────────────── */
+.snv__left {
+  width: 230px;
+  flex-shrink: 0;
+  padding: 20px 16px;
+  border-right: 1px solid #1e2433;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+}
+
+.snv__panel-title {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: #4f8ef7;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+}
+
+.snv__field-label {
+  font-size: 0.75rem;
+  color: #6b7280;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  margin-top: 4px;
+}
+
+.snv__date-input {
+  width: 100%;
+  background: #0d1117;
+  border: 1px solid #1e2433;
+  border-radius: 6px;
+  color: #e2e8f0;
+  padding: 8px 10px;
+  font-size: 0.88rem;
+  outline: none;
+  cursor: pointer;
+  color-scheme: dark;
+}
+.snv__date-input:focus { border-color: #4f8ef7; }
+
+.snv__weekend-warn {
+  font-size: 0.75rem;
+  color: #f59e0b;
+  background: #1c1500;
+  border: 1px solid #3b2900;
+  border-radius: 4px;
+  padding: 5px 8px;
+}
+
+.snv__btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 0;
+  background: #4f8ef7;
+  color: #fff;
+  border: none;
+  border-radius: 6px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s;
+  margin-top: 2px;
+}
+.snv__btn:hover:not(:disabled) { background: #3b7de8; }
+.snv__btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* ── Rules box ───────────────────────────────────────────────────── */
+.snv__rules {
+  margin-top: 8px;
+  background: #0d1117;
+  border: 1px solid #1e2433;
+  border-radius: 8px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.snv__rules-title {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #4b5563;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+}
+
+.snv__rules-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 0.78rem;
+  color: #94a3b8;
+  line-height: 1.45;
+}
+
+.snv__rules-note {
+  font-size: 0.72rem;
+  color: #4b5563;
+  border-top: 1px solid #1e2433;
+  padding-top: 8px;
+  line-height: 1.4;
+}
+
+.snv__bull { color: #4ade80; font-weight: 600; }
+.snv__bear { color: #f87171; font-weight: 600; }
+
+.snv__rule-tag {
+  display: inline-block;
+  font-size: 0.65rem;
+  font-weight: 700;
+  border-radius: 3px;
+  padding: 1px 5px;
+  margin-right: 3px;
+  vertical-align: middle;
+  letter-spacing: 0.04em;
+}
+.snv__rule-tag--skip {
+  color: #fbbf24;
+  background: #1c1500;
+  border: 1px solid #78350f;
+}
+.snv__rule-tag--noon {
+  color: #fb923c;
+  background: #1c0f00;
+  border: 1px solid #7c3a00;
+}
+
+/* ── Right panel ─────────────────────────────────────────────────── */
+.snv__right {
+  flex: 1;
+  min-width: 0;
+  padding: 20px 24px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.snv__date-header {
+  font-size: 1rem;
+  font-weight: 700;
+  color: #e2e8f0;
+  letter-spacing: 0.02em;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.snv__cpr-badge {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #c4b5fd;
+  background: #1a1030;
+  border: 1px solid #4c1d95;
+  border-radius: 4px;
+  padding: 2px 9px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+}
+
+.snv__summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.snv__summary-count {
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: #cbd5e1;
+}
+
+.snv__summary-meta {
+  font-size: 0.78rem;
+  color: #4b5563;
+}
+
+/* ── States ──────────────────────────────────────────────────────── */
+.snv__empty {
+  color: #4b5563;
+  font-size: 0.88rem;
+  line-height: 1.6;
+  margin-top: 8px;
+}
+.snv__empty-sub { font-size: 0.8rem; color: #374151; }
+
+.snv__loading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #6b7280;
+  font-size: 0.88rem;
+}
+
+.snv__error {
+  color: #ef4444;
+  font-size: 0.88rem;
+  background: #1c0a0a;
+  border: 1px solid #3b1212;
+  border-radius: 6px;
+  padding: 12px 14px;
+}
+
+/* ── Spinner ─────────────────────────────────────────────────────── */
+.snv__spinner {
+  display: inline-block;
+  width: 14px; height: 14px;
+  border: 2px solid rgba(255,255,255,0.25);
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: snv-spin 0.7s linear infinite;
+  flex-shrink: 0;
+}
+.snv__spinner--lg {
+  width: 22px; height: 22px;
+  border-color: rgba(79,142,247,0.2);
+  border-top-color: #4f8ef7;
+}
+@keyframes snv-spin { to { transform: rotate(360deg); } }
+
+/* ── Day P&L summary bar ─────────────────────────────────────────── */
+.snv__pnl-summary {
+  display: flex;
+  align-items: stretch;
+  background: #0d1117;
+  border: 1px solid #1e2433;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.snv__pnl-sum-cell {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 18px;
+}
+
+.snv__pnl-sum-divider {
+  width: 1px;
+  background: #1e2433;
+  flex-shrink: 0;
+}
+
+.snv__pnl-sum-lbl {
+  font-size: 0.68rem;
+  color: #4b5563;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  font-weight: 600;
+}
+
+.snv__pnl-sum-val {
+  font-size: 1.05rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.snv__pnl-sum-val--net {
+  font-size: 1.2rem;
+}
+
+/* ── Trade card ──────────────────────────────────────────────────── */
+.snv__card {
+  background: #0d1117;
+  border: 1px solid #1e2433;
+  border-radius: 10px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.snv__card--profit { border-left: 3px solid #22c55e; }
+.snv__card--loss   { border-left: 3px solid #ef4444; }
+.snv__card--flat   { border-left: 3px solid #374151; }
+
+/* Card header */
+.snv__card-hd {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid #131929;
+  flex-wrap: wrap;
+}
+
+.snv__noon-badge {
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: #fb923c;
+  background: #1c0f00;
+  border: 1px solid #7c3a00;
+  border-radius: 4px;
+  padding: 3px 9px;
+}
+
+.snv__card-num {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #4b5563;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+}
+
+.snv__dir {
+  font-size: 0.82rem;
+  font-weight: 700;
+  padding: 3px 10px;
+  border-radius: 4px;
+}
+.snv__dir--ce { color: #4ade80; background: #0d2e1a; border: 1px solid #166534; }
+.snv__dir--pe { color: #f87171; background: #2d0d0d; border: 1px solid #7f1d1d; }
+
+.snv__card-time {
+  font-size: 0.78rem;
+  color: #6b7280;
+  font-variant-numeric: tabular-nums;
+  margin-left: auto;
+}
+
+.snv__outcome {
+  font-size: 0.78rem;
+  font-weight: 700;
+  padding: 3px 10px;
+  border-radius: 4px;
+}
+.snv__outcome--profit { color: #4ade80; background: #052010; }
+.snv__outcome--loss   { color: #f87171; background: #200505; }
+.snv__outcome--flat   { color: #6b7280; background: #111827; }
+
+/* Details grid */
+.snv__grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 0;
+  padding: 4px 0;
+}
+
+.snv__cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 16px;
+  border-right: 1px solid #131929;
+  border-bottom: 1px solid #131929;
+}
+.snv__cell:nth-child(3n) { border-right: none; }
+.snv__cell:nth-last-child(-n+3) { border-bottom: none; }
+
+.snv__cell-lbl {
+  font-size: 0.68rem;
+  color: #4b5563;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-weight: 600;
+}
+
+.snv__cell-val {
+  font-size: 0.9rem;
+  color: #e2e8f0;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.snv__sl-val    { color: #fb923c; }
+.snv__exit-meta { font-size: 0.75rem; color: #4b5563; font-weight: 400; }
+
+.snv__strike {
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+.snv__strike--ce { color: #4ade80; }
+.snv__strike--pe { color: #f87171; }
+
+.snv__up { color: #4ade80; }
+.snv__dn { color: #f87171; }
+
+/* P&L section */
+.snv__pnl-section {
+  display: flex;
+  align-items: stretch;
+  border-top: 1px solid #1e2433;
+}
+
+.snv__pnl-block {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+}
+
+.snv__pnl-block--max { background: #080f1a; }
+
+.snv__pnl-divider {
+  width: 1px;
+  background: #1e2433;
+  flex-shrink: 0;
+}
+
+.snv__pnl-lbl {
+  font-size: 0.72rem;
+  color: #4b5563;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-weight: 600;
+  min-width: 90px;
+}
+
+.snv__pnl-pts {
+  font-size: 0.88rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.snv__pnl-rs {
+  font-size: 1rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+/* SL banner */
+.snv__sl-banner {
+  background: #1c0505;
+  border-top: 1px solid #3b1212;
+  color: #f87171;
+  font-size: 0.8rem;
+  padding: 8px 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Card footer note */
+.snv__card-note {
+  font-size: 0.7rem;
+  color: #374151;
+  padding: 6px 16px;
+  border-top: 1px solid #131929;
+  background: #080b11;
+}
+
+/* ── Tab bar ─────────────────────────────────────────────────────── */
+.snv__tab-bar {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+
+.snv__tab-btn {
+  flex: 1;
+  padding: 7px 0;
+  background: #0d1117;
+  border: 1px solid #1e2433;
+  border-radius: 6px;
+  color: #4b5563;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.snv__tab-btn:hover { border-color: #4f8ef7; color: #94a3b8; }
+.snv__tab-btn--active {
+  background: #0f1e3d;
+  border-color: #4f8ef7;
+  color: #4f8ef7;
+}
+
+/* ── Select dropdown ─────────────────────────────────────────────── */
+.snv__select {
+  width: 100%;
+  background: #0d1117;
+  border: 1px solid #1e2433;
+  border-radius: 6px;
+  color: #e2e8f0;
+  padding: 8px 10px;
+  font-size: 0.88rem;
+  outline: none;
+  cursor: pointer;
+  color-scheme: dark;
+}
+.snv__select:focus { border-color: #4f8ef7; }
+
+/* ── P&L badge (next to month header) ───────────────────────────── */
+.snv__pnl-badge {
+  font-size: 0.8rem;
+  font-weight: 700;
+  padding: 3px 10px;
+  border-radius: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.snv__pnl-badge--up { color: #4ade80; background: #052010; border: 1px solid #166534; }
+.snv__pnl-badge--dn { color: #f87171; background: #200505; border: 1px solid #7f1d1d; }
+
+/* ── Success rate summary grid ───────────────────────────────────── */
+.snv__sr-summary {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  background: #0d1117;
+  border: 1px solid #1e2433;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.snv__sr-sum-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 14px;
+  border-right: 1px solid #1e2433;
+  border-bottom: 1px solid #1e2433;
+}
+.snv__sr-sum-cell:nth-child(4n) { border-right: none; }
+.snv__sr-sum-cell:nth-last-child(-n+4) { border-bottom: none; }
+
+.snv__sr-sum-lbl {
+  font-size: 0.64rem;
+  color: #4b5563;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-weight: 600;
+}
+
+.snv__sr-sum-val {
+  font-size: 1.1rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #e2e8f0;
+}
+
+/* ── Section title ───────────────────────────────────────────────── */
+.snv__sr-section-title {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #4b5563;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  padding: 4px 2px;
+  margin-top: 4px;
+}
+
+/* ── Day-of-week bar ─────────────────────────────────────────────── */
+.snv__sr-dow {
+  display: flex;
+  gap: 8px;
+}
+
+.snv__sr-dow-cell {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 10px 6px;
+  background: #0d1117;
+  border: 1px solid #1e2433;
+  border-radius: 8px;
+  text-align: center;
+}
+.snv__sr-dow-cell--up { border-color: #166534; background: #040f09; }
+.snv__sr-dow-cell--dn { border-color: #7f1d1d; background: #0f0404; }
+.snv__sr-dow-cell--empty { opacity: 0.4; }
+
+.snv__sr-dow-name {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #6b7280;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.snv__sr-dow-pct {
+  font-size: 1.25rem;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.snv__sr-dow-ratio {
+  font-size: 0.68rem;
+  color: #6b7280;
+  font-variant-numeric: tabular-nums;
+}
+
+.snv__sr-dow-pnl {
+  font-size: 0.72rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.snv__sr-dow-no-data {
+  font-size: 0.7rem;
+  color: #374151;
+}
+
+/* ── Day-by-day list ─────────────────────────────────────────────── */
+.snv__sr-days {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.snv__sr-day {
+  background: #0d1117;
+  border: 1px solid #1e2433;
+  border-radius: 8px;
+  overflow: hidden;
+}
+.snv__sr-day--profit { border-left: 3px solid #22c55e; }
+.snv__sr-day--loss   { border-left: 3px solid #ef4444; }
+.snv__sr-day--flat   { border-left: 3px solid #374151; }
+
+.snv__sr-day-hd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  width: 100%;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  color: inherit;
+  text-align: left;
+  transition: background 0.1s;
+}
+.snv__sr-day-hd:hover { background: #111827; }
+
+.snv__sr-day-date {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+  min-width: 82px;
+}
+
+.snv__sr-day-dow {
+  font-size: 0.72rem;
+  color: #4b5563;
+  min-width: 32px;
+}
+
+.snv__sr-day-trades {
+  font-size: 0.75rem;
+  color: #6b7280;
+  flex: 1;
+}
+
+.snv__sr-day-mini {
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  min-width: 48px;
+}
+
+.snv__sr-day-pnl {
+  font-size: 0.85rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  min-width: 80px;
+  text-align: right;
+}
+
+.snv__sr-day-chevron {
+  font-size: 0.65rem;
+  color: #374151;
+  margin-left: 4px;
+}
+
+/* ── Expanded trades list ────────────────────────────────────────── */
+.snv__sr-day-trades-list {
+  border-top: 1px solid #1e2433;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.snv__sr-trade {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-bottom: 1px solid #131929;
+  font-size: 0.78rem;
+}
+.snv__sr-trade:last-of-type { border-bottom: none; }
+.snv__sr-trade--profit { background: #030d06; }
+.snv__sr-trade--loss   { background: #0d0303; }
+.snv__sr-trade--flat   { background: transparent; }
+
+.snv__sr-trade-dir {
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 3px;
+  min-width: 36px;
+  text-align: center;
+}
+.snv__sr-trade-dir--ce { color: #4ade80; background: #0d2e1a; border: 1px solid #166534; }
+.snv__sr-trade-dir--pe { color: #f87171; background: #2d0d0d; border: 1px solid #7f1d1d; }
+
+.snv__sr-trade-time {
+  color: #4b5563;
+  font-variant-numeric: tabular-nums;
+  min-width: 96px;
+}
+
+.snv__sr-trade-entry {
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+  min-width: 72px;
+}
+
+.snv__sr-trade-exit {
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+  min-width: 80px;
+}
+
+.snv__sr-trade-exit-reason {
+  color: #4b5563;
+  font-size: 0.7rem;
+  flex: 1;
+}
+
+.snv__sr-trade-pct {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  min-width: 52px;
+  text-align: right;
+}
+
+.snv__sr-trade-pnl {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  min-width: 76px;
+  text-align: right;
+}
+
+.snv__sr-cpr {
+  padding: 5px 14px;
+  font-size: 0.7rem;
+  color: #374151;
+  background: #080b11;
+  border-top: 1px solid #131929;
+}
+
+.snv__sr-no-trades {
+  padding: 10px 14px;
+  font-size: 0.78rem;
+  color: #374151;
+}

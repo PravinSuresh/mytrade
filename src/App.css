@@ -1,0 +1,55 @@
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: system-ui, sans-serif;
+  background: #0f1117;
+  color: #e0e0e0;
+}
+
+.app {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.tab-bar {
+  display: flex;
+  border-bottom: 2px solid #1e2230;
+  background: #13151f;
+  padding: 0 24px;
+}
+
+.tab {
+  padding: 16px 24px;
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -2px;
+  color: #888;
+  font-size: 15px;
+  cursor: pointer;
+  transition: color 0.2s, border-color 0.2s;
+}
+
+.tab:hover {
+  color: #e0e0e0;
+}
+
+.tab--active {
+  color: #4f8ef7;
+  border-bottom-color: #4f8ef7;
+}
+
+.content {
+  flex: 1;
+  overflow: hidden;
+}
+
+.page h1 {
+  font-size: 28px;
+  font-weight: 600;
+}

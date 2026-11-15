@@ -1,0 +1,40 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+zerodha_session.json
+.env
+
+# Claude Code memory
+.claude/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# PM2 logs
+logs/
+
+# Large historical market data (2.6 GB - too large for GitHub)
+src/historicaldata/
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?

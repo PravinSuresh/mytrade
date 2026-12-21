@@ -1,0 +1,115 @@
+// ── Live WebSocket price feed (KiteTicker) ───────────────────────────
+// Maintains an in-memory LTP cache for the NIFTY index + the active option so
+// the server-side trade engine can read real-time prices without REST polling.
+//
+// Self-contained & additive: nothing here places orders or touches trade state.
+//
+// IMPORTANT: KiteTicker's built-in auto-reconnect calls process.exit(1) when it
+// gives up (kiteconnect dist/lib/ticker.js) — that would kill the whole server
+// (and crash-loop every morning before login). So we DISABLE it (reconnect:false)
+// and run our own reconnect loop, which can never exit the process.
+import { KiteTicker } from 'kiteconnect'
+
+export const NIFTY_INDEX_TOKEN = 256265   // NSE:NIFTY 50
+
+let _ticker         = null
+let _connected      = false
+let _stopped        = true
+let _reconnectTimer = null
+let _apiKey = null, _accessToken = null
+const _ltp        = new Map()   // instrument_token → { price, at: epoch-ms }
+const _subscribed = new Set()   // tokens we want subscribed (persists across reconnects)
+
+const RECONNECT_DELAY_MS = 10_000
+
+function _scheduleReconnect() {
+  if (_stopped || _reconnectTimer) return
+  _reconnectTimer = setTimeout(() => {
+    _reconnectTimer = null
+    if (_stopped || !_ticker) return
+    console.warn('[ticker] reconnecting…')
+    try { _ticker.connect() } catch (e) { console.error('[ticker] reconnect error:', e?.message ?? e); _scheduleReconnect() }
+  }, RECONNECT_DELAY_MS)
+}
+
+// Start (or restart) the ticker. Call again after a fresh morning login to swap
+// in the new access token.
+export function startTicker(apiKey, accessToken) {
+  stopTicker()
+  if (!apiKey || !accessToken) {
+    console.warn('[ticker] missing api_key/access_token — not starting')
+    return
+  }
+  _apiKey = apiKey; _accessToken = accessToken
+  _stopped = false
+  _subscribed.add(NIFTY_INDEX_TOKEN)
+
+  // reconnect:false — we manage reconnection ourselves (see note above).
+  _ticker = new KiteTicker({ api_key: apiKey, access_token: accessToken, reconnect: false })
+
+  _ticker.on('connect', () => {
+    _connected = true
+    const tokens = [..._subscribed]
+    if (tokens.length) {
+      _ticker.subscribe(tokens)
+      _ticker.setMode(_ticker.modeLTP, tokens)   // LTP mode = smallest packets, enough for our rules
+    }
+    console.log(`[ticker] connected — subscribed ${tokens.length} tokens`)
+  })
+
+  _ticker.on('ticks', (ticks) => {
+    const now = Date.now()
+    for (const t of ticks) {
+      if (t?.instrument_token != null && t.last_price > 0)
+        _ltp.set(t.instrument_token, { price: t.last_price, at: now })
+    }
+  })
+
+  _ticker.on('error', (e) => console.error('[ticker] error:', e?.message ?? e))
+  _ticker.on('close', () => { _connected = false })
+  _ticker.on('disconnect', (e) => {
+    _connected = false
+    console.warn(`[ticker] disconnected (code=${e?.code ?? '?'}) — retry in ${RECONNECT_DELAY_MS / 1000}s`)
+    _scheduleReconnect()
+  })
+
+  try { _ticker.connect() } catch (e) { console.error('[ticker] connect error:', e?.message ?? e); _scheduleReconnect() }
+}
+
+// Subscribe the active option (or any extra token). Idempotent.
+export function subscribeToken(token) {
+  if (token == null) return
+  _subscribed.add(token)
+  if (_ticker && _connected) {
+    _ticker.subscribe([token])
+    _ticker.setMode(_ticker.modeLTP, [token])
+  }
+}
+
+// Unsubscribe on exit. NIFTY index is never dropped.
+export function unsubscribeToken(token) {
+  if (token == null || token === NIFTY_INDEX_TOKEN) return
+  _subscribed.delete(token)
+  _ltp.delete(token)
+  if (_ticker && _connected) _ticker.unsubscribe([token])
+}
+
+// Latest LTP for a token, or null if none seen yet.
+export function getLtp(token) { return _ltp.get(token)?.price ?? null }
+
+// Age (ms) of the last tick for a token — used to fall back to REST when stale.
+export function getTickAge(token) {
+  const e = _ltp.get(token)
+  return e ? Date.now() - e.at : Infinity
+}
+
+export function isConnected() { return _connected }
+
+export function stopTicker() {
+  _stopped = true
+  if (_reconnectTimer) { clearTimeout(_reconnectTimer); _reconnectTimer = null }
+  try { _ticker?.disconnect() } catch {}
+  _ticker = null
+  _connected = false
+  _ltp.clear()
+}

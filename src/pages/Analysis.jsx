@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react'
+import { useState, useRef, useEffect, useMemo } from 'react'
 import { createChart, ColorType, LineStyle } from 'lightweight-charts'
 import jsPDF from 'jspdf'
 import autoTable from 'jspdf-autotable'
@@ -611,8 +611,7 @@ const OTM_OPTIONS = [
   { value: 3, label: '3 OTM away' },
 ]
 const SL_OPTIONS  = [
-  { value: 'index', label: 'SL: 20 pts from PDH/PDL' },
-  { value: 'idx25', label: 'SL: 25 pts from PDH/PDL' },
+  { value: 'index', label: 'SL: 25 pts from PDH/PDL' },
   { value: 'idx30', label: 'SL: 30 pts from PDH/PDL' },
   { value: 'idx35', label: 'SL: 35 pts from PDH/PDL' },
   { value: 'pct15', label: 'SL: 15% of buy premium'  },
@@ -643,7 +642,6 @@ function OptionsPnL() {
   const [capAmount,  setCapAmount]  = useState(10000)
   const [liveMode,       setLiveMode]       = useState(false)
   const [simTargetMode,  setSimTargetMode]  = useState(false)
-  const [fce,            setFce]            = useState(false)
   const [lockProfit,     setLockProfit]     = useState(false)
   const [loading,  setLoading] = useState(false)
   const [error,    setError]   = useState(null)
@@ -655,7 +653,7 @@ function OptionsPnL() {
     setLoading(true); setError(null); setData(null)
     try {
       const _simCapP  = capMode === 'amount' ? `capital=${capAmount}` : `lots=${lots}`
-      const r = await fetch(`/api/analysis/pdhl-options?start=${start}&end=${end}&${_simCapP}&sltype=${slType}&livemode=${liveMode && !simTargetMode ? 1 : 0}&otm=${otm}&reducingcapital=${capitalMode === 'reducing' ? 1 : 0}&firstcandleexception=${fce && liveMode && !simTargetMode ? 1 : 0}&lockprofit=${lockProfit ? 1 : 0}&targetmode=${simTargetMode ? 1 : 0}`)
+      const r = await fetch(`/api/analysis/pdhl-options?start=${start}&end=${end}&${_simCapP}&sltype=${slType}&livemode=${liveMode && !simTargetMode ? 1 : 0}&otm=${otm}&reducingcapital=${capitalMode === 'reducing' ? 1 : 0}&lockprofit=${lockProfit ? 1 : 0}&targetmode=${simTargetMode ? 1 : 0}`)
       const d = await r.json()
       if (!d.connected) throw new Error('Zerodha not connected. Please log in first.')
       if (d.error)      throw new Error(d.error)
@@ -674,18 +672,6 @@ function OptionsPnL() {
     })
     setData(null)
     setError(null)
-  }
-
-  const toggleFCE = async () => {
-    const next = !fce
-    setFce(next)
-    setData(null); setError(null)
-    try {
-      await fetch('/api/live/pdhl-enable', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ firstCandleException: next }),
-      })
-    } catch {}
   }
 
   const toggleSimTargetMode = () => {
@@ -709,6 +695,26 @@ function OptionsPnL() {
 
   const downloadOptPDF = () => {
     if (!data) return
+
+    // ── charge helpers ───────────────────────────────────────────────────────
+    const SLIP_PTS = 0.75  // slippage per unit per side (buy higher, sell lower)
+    const computeCharges = (ep, xp, lots, lotSz = 65) => {
+      const buy  = ep * lots * lotSz
+      const sell = xp * lots * lotSz
+      const turn = buy + sell
+      const br   = 40                           // Rs.20 x 2 orders (1 buy + 1 sell)
+      const stt  = 0.0015    * sell             // STT 0.15% on sell value
+      const nse  = 0.0003503 * turn             // NSE transaction charge 0.03503%
+      const sebi = turn / 10_000_000            // SEBI Rs.10/crore
+      const stmp = 0.00003   * buy              // Stamp duty 0.003% on buy value
+      const gst  = 0.18 * (br + nse + sebi)     // GST 18% on brokerage + NSE + SEBI
+      const slip = SLIP_PTS * lots * lotSz * 2  // 0.75 pts × lots × 65 × 2 sides
+      return Math.round(br + stt + nse + sebi + stmp + gst + slip)
+    }
+    const tradePrm  = t => ({ ep: t.ep ?? t.entryPremium ?? 0, xp: t.xprem ?? t.exitPremium ?? 0, lots: t.lots ?? 1 })
+    const tNetPnl   = t => { const { ep, xp, lots } = tradePrm(t); return (t.pnl ?? 0) - (ep && xp ? computeCharges(ep, xp, lots) : 0) }
+    const scNetPnl  = sc => sc ? Math.round((sc.trades ?? []).reduce((s, t) => s + tNetPnl(t), 0)) : null
+
     const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' })
     const W = doc.internal.pageSize.getWidth()
 
@@ -722,14 +728,15 @@ function OptionsPnL() {
 
     doc.setFontSize(8)
     doc.text(
-      `Period: ${start} to ${end}  |  Lots: ${lots}  |  ${slLabel}  |  Strike: ${otm === 0 ? 'ATM' : `${otm} OTM`}  |  IV 15%  |  Lot 65`,
+      `Period: ${start} to ${end}  |  ${capMode === 'amount' ? `Capital Rs.${capAmount.toLocaleString('en-IN')}` : `Lots: ${lots}`}  |  ${slLabel}  |  Strike: ${otm === 0 ? 'ATM' : `${otm} OTM`}  |  IV 15%  |  Lot 65  |  P&L net of charges + 0.75pt slippage  |  Entry at next-candle open`,
       14, 20, { align: 'left' }
     )
 
     const fmtRsP     = v => v == null ? '-' : (v < 0 ? '-Rs.' : 'Rs.') + Math.abs(v).toLocaleString('en-IN')
-    const pdfCntSl   = trades => (trades ?? []).filter(t => t.why === 'sl' || t.why === 'trail').length
+    // handles both main-scenario trades (why) and RD/GG trades (exitReason)
+    const pdfCntSl   = trades => (trades ?? []).filter(t => t.why === 'sl' || t.why === 'trail' || t.exitReason === 'sl').length
     const pdfSlLoss  = trades =>
-      (trades ?? []).filter(t => (t.why === 'sl' || t.why === 'trail') && t.pnl < 0)
+      (trades ?? []).filter(t => ((t.why === 'sl' || t.why === 'trail' || t.exitReason === 'sl') && t.pnl < 0))
                     .reduce((s, t) => s + Math.abs(t.pnl), 0)
     const pdfSlStats = key => {
       const vals = (data.results ?? []).filter(r => !r.noTrade && r[key]).map(r => pdfCntSl(r[key]?.trades))
@@ -745,12 +752,12 @@ function OptionsPnL() {
       const tradeDays = (data.results ?? []).filter(r => !r.noTrade && r[key])
       const vals = tradeDays.map(r => pdfSlLoss(r[key]?.trades))
       const pdfPureSLLoss = trades =>
-        (trades ?? []).filter(t => t.why === 'sl' && t.pnl < 0).reduce((s, t) => s + Math.abs(t.pnl), 0)
+        (trades ?? []).filter(t => (t.why === 'sl' || t.exitReason === 'sl') && t.pnl < 0).reduce((s, t) => s + Math.abs(t.pnl), 0)
       const totalPureSL = tradeDays.reduce((a, r) => a + pdfPureSLLoss(r[key]?.trades), 0)
       const avgSL = tradeDays.length > 0 && totalPureSL > 0
         ? Math.round(totalPureSL / tradeDays.length) : null
       const noSlDays = tradeDays.filter(r =>
-        !(r[key]?.trades ?? []).some(t => t.why === 'sl')
+        !(r[key]?.trades ?? []).some(t => t.why === 'sl' || t.exitReason === 'sl')
       ).length
       if (!vals.length || vals.every(v => v === 0)) return { max: '-', avg: '-', noSl: tradeDays.length > 0 ? `${noSlDays} / ${tradeDays.length}` : '-' }
       return {
@@ -760,35 +767,46 @@ function OptionsPnL() {
       }
     }
     const pdfDayStr = (d) => d ? `${fmtShortDate(d.date)}${d.isExpiry ? ' E' : ''} (${fmtRsP(d.pnl)})` : '-'
+    // Period stats computed on net P&L (after charges)
     const pdfPeriodStats = key => {
       const days     = (data.results ?? []).filter(r => !r.noTrade && r[key])
-      const winItems = days.filter(r => r[key].pnl > 0)
-      const lossItems= days.filter(r => r[key].pnl < 0)
+      const netDays  = days.map(r => ({ date: r.date, isExpiry: r.isExpiryDay, pnl: scNetPnl(r[key]) }))
+      const winItems = netDays.filter(r => r.pnl > 0)
+      const lossItems= netDays.filter(r => r.pnl < 0)
       const winDays  = winItems.length
       const lossDays = lossItems.length
-      const avgW = winDays  ? winItems.reduce((a, r) => a + r[key].pnl, 0) / winDays  : null
-      const avgL = lossDays ? lossItems.reduce((a, r) => a + Math.abs(r[key].pnl), 0) / lossDays : null
+      const avgW = winDays  ? winItems.reduce((a, r) => a + r.pnl, 0) / winDays  : null
+      const avgL = lossDays ? lossItems.reduce((a, r) => a + Math.abs(r.pnl), 0) / lossDays : null
       const ratio = avgW != null && avgL != null && avgL > 0
-        ? (avgW / avgL).toFixed(2) + '×' : '-'
-      const best  = days.reduce((b, r) => !b || r[key].pnl > b.pnl ? { date: r.date, pnl: r[key].pnl, isExpiry: r.isExpiryDay } : b, null)
-      const worst = days.reduce((b, r) => !b || r[key].pnl < b.pnl ? { date: r.date, pnl: r[key].pnl, isExpiry: r.isExpiryDay } : b, null)
+        ? (avgW / avgL).toFixed(2) + 'x' : '-'
+      const best  = netDays.reduce((b, r) => !b || r.pnl > b.pnl ? { date: r.date, pnl: r.pnl, isExpiry: r.isExpiry } : b, null)
+      const worst = netDays.reduce((b, r) => !b || r.pnl < b.pnl ? { date: r.date, pnl: r.pnl, isExpiry: r.isExpiry } : b, null)
       return { winDays, lossDays, ratio, best: pdfDayStr(best), worst: pdfDayStr(worst) }
     }
+    // Net summary stats per scenario — recomputed from individual trade charges
+    const netScenStats = key => {
+      const days = (data.results ?? []).filter(r => !r.noTrade && r[key])
+      const nets = days.map(r => scNetPnl(r[key]))
+      if (!nets.length) return { avg: null, sum: null }
+      const sum = nets.reduce((a, b) => a + b, 0)
+      return { avg: Math.round(sum / nets.length), sum: Math.round(sum) }
+    }
 
-    // Summary table — P&L rows
+    // ── Summary P&L table (net of charges) ───────────────────────────────────
     const _pdfLive = liveMode || simTargetMode
     const summaryHead = _pdfLive
-      ? [['Days Traded', _pdfLive && simTargetMode ? 'Target Mode Avg' : 'Live Mode Avg', simTargetMode ? 'Target Mode Total' : 'Live Mode Total', 'Avg SL/Day', 'Total SLs', 'Max SL/Day']]
-      : [['Days Traded', 'EOD Avg', 'EOD Total', '50pt Avg', '50pt Total', '100pt Avg', '100pt Total', 'Trail Avg', 'Trail Total']]
+      ? [['Days Traded', simTargetMode ? 'Target Mode Avg (net)' : 'Live Mode Avg (net)', simTargetMode ? 'Target Mode Total (net)' : 'Live Mode Total (net)', 'Avg SL/Day', 'Total SLs', 'Max SL/Day']]
+      : [['Days Traded', 'EOD Avg (net)', 'EOD Total (net)', '50pt Avg (net)', '50pt Total (net)', '100pt Avg (net)', '100pt Total (net)', 'Trail Avg (net)', 'Trail Total (net)']]
     const summaryBody = _pdfLive
-      ? [[ data.tradeDays + ' / ' + data.totalDays, fmtRsP(data.avgLive), fmtRsP(data.sumLive),
+      ? [[ data.tradeDays + ' / ' + data.totalDays,
+           fmtRsP(netScenStats('live').avg), fmtRsP(netScenStats('live').sum),
            pdfSlStats('live').avg, pdfSlStats('live').total, pdfSlStats('live').max ]]
       : [[
           data.tradeDays + ' / ' + data.totalDays,
-          fmtRsP(data.avgEod),   fmtRsP(data.sumEod),
-          fmtRsP(data.avgT50),   fmtRsP(data.sumT50),
-          fmtRsP(data.avgT100),  fmtRsP(data.sumT100),
-          fmtRsP(data.avgTrail), fmtRsP(data.sumTrail),
+          fmtRsP(netScenStats('eod').avg),   fmtRsP(netScenStats('eod').sum),
+          fmtRsP(netScenStats('t50').avg),   fmtRsP(netScenStats('t50').sum),
+          fmtRsP(netScenStats('t100').avg),  fmtRsP(netScenStats('t100').sum),
+          fmtRsP(netScenStats('trail').avg), fmtRsP(netScenStats('trail').sum),
         ]]
     autoTable(doc, {
       startY: 24,
@@ -857,15 +875,15 @@ function OptionsPnL() {
       })
     }
 
-    // Period stats table (win/loss days, ratio, best/worst day per scenario)
+    // Period stats table (win/loss days, ratio, best/worst day — NET of charges)
     if (!_pdfLive) {
       const ps = ['eod', 't50', 'trail'].map(pdfPeriodStats)
       const psHead = [['', 'EOD', '50 pts', 'Trail']]
       const psBody = [
-        ['Win / Loss Days',   `${ps[0].winDays}W / ${ps[0].lossDays}L`, `${ps[1].winDays}W / ${ps[1].lossDays}L`, `${ps[2].winDays}W / ${ps[2].lossDays}L`],
-        ['Avg Win : Avg Loss', ps[0].ratio, ps[1].ratio, ps[2].ratio],
-        ['Best Day',          ps[0].best,   ps[1].best,   ps[2].best],
-        ['Worst Day',         ps[0].worst,  ps[1].worst,  ps[2].worst],
+        ['Win / Loss Days',      `${ps[0].winDays}W / ${ps[0].lossDays}L`, `${ps[1].winDays}W / ${ps[1].lossDays}L`, `${ps[2].winDays}W / ${ps[2].lossDays}L`],
+        ['Avg Win : Avg Loss',   ps[0].ratio,  ps[1].ratio,  ps[2].ratio],
+        ['Best Day (net)',        ps[0].best,   ps[1].best,   ps[2].best],
+        ['Worst Day (net)',       ps[0].worst,  ps[1].worst,  ps[2].worst],
       ]
       autoTable(doc, {
         startY: doc.lastAutoTable.finalY + 2,
@@ -878,7 +896,7 @@ function OptionsPnL() {
       })
     } else {
       const ps = pdfPeriodStats('live')
-      const psHead = [['Win / Loss Days', 'Avg Win : Avg Loss', 'Best Day', 'Worst Day']]
+      const psHead = [['Win / Loss Days', 'Avg Win : Avg Loss', 'Best Day (net)', 'Worst Day (net)']]
       const psBody = [[`${ps.winDays}W / ${ps.lossDays}L`, ps.ratio, ps.best, ps.worst]]
       autoTable(doc, {
         startY: doc.lastAutoTable.finalY + 2,
@@ -890,14 +908,78 @@ function OptionsPnL() {
       })
     }
 
-    // Per-day table — adapts to mode
+    // ── Range Day summary ──────────────────────────────────────────────────
+    const rdDays = (data.results ?? []).filter(r => r.rangeDay)
+    if (rdDays.length) {
+      const rdNets   = rdDays.map(r => scNetPnl(r.rangeDay))
+      const rdWins   = rdNets.filter(n => n > 0).length
+      const rdLoss   = rdNets.filter(n => n <= 0).length
+      const rdSum    = rdNets.reduce((a, b) => a + b, 0)
+      const rdAvg    = Math.round(rdSum / rdDays.length)
+      const rdBest   = Math.max(...rdNets)
+      const rdWorst  = Math.min(...rdNets)
+      const rdSlHits = rdDays.reduce((s, r) => s + pdfCntSl(r.rangeDay?.trades), 0)
+      doc.setFontSize(8)
+      doc.setFont('helvetica', 'bold')
+      doc.text('Range Day Strategy (net of charges)', 14, doc.lastAutoTable.finalY + 8)
+      autoTable(doc, {
+        startY: doc.lastAutoTable.finalY + 10,
+        head: [['Range Days', 'Win / Loss', 'SL Hits', 'Total Net P&L', 'Avg Net/Day', 'Best Day (net)', 'Worst Day (net)']],
+        body: [[rdDays.length, `${rdWins}W / ${rdLoss}L`, rdSlHits, fmtRsP(rdSum), fmtRsP(rdAvg), fmtRsP(rdBest), fmtRsP(rdWorst)]],
+        theme: 'grid',
+        headStyles: { fillColor: [30, 70, 50], fontSize: 7 },
+        bodyStyles: { fontSize: 7 },
+      })
+    }
+
+    // ── Gap & Go summary ───────────────────────────────────────────────────
+    const ggDays = (data.results ?? []).filter(r => r.gapGo)
+    if (ggDays.length) {
+      const ggNets   = ggDays.map(r => scNetPnl(r.gapGo))
+      const ggWins   = ggNets.filter(n => n > 0).length
+      const ggLoss   = ggNets.filter(n => n <= 0).length
+      const ggSum    = ggNets.reduce((a, b) => a + b, 0)
+      const ggAvg    = Math.round(ggSum / ggDays.length)
+      const ggBest   = Math.max(...ggNets)
+      const ggWorst  = Math.min(...ggNets)
+      const ggSlHits = ggDays.reduce((s, r) => s + pdfCntSl(r.gapGo?.trades), 0)
+      doc.setFontSize(8)
+      doc.setFont('helvetica', 'bold')
+      doc.text('Gap & Go Strategy (net of charges)', 14, doc.lastAutoTable.finalY + 8)
+      autoTable(doc, {
+        startY: doc.lastAutoTable.finalY + 10,
+        head: [['Gap & Go Days', 'Win / Loss', 'SL Hits', 'Total Net P&L', 'Avg Net/Day', 'Best Day (net)', 'Worst Day (net)']],
+        body: [[ggDays.length, `${ggWins}W / ${ggLoss}L`, ggSlHits, fmtRsP(ggSum), fmtRsP(ggAvg), fmtRsP(ggBest), fmtRsP(ggWorst)]],
+        theme: 'grid',
+        headStyles: { fillColor: [70, 50, 30], fontSize: 7 },
+        bodyStyles: { fontSize: 7 },
+      })
+    }
+
+    // Per-day table — adapts to mode; shows net P&L (after charges)
     const sc = s => {
       if (!s) return '-'
+      const net    = scNetPnl(s)
       const sl     = pdfCntSl(s.trades)
       const slLoss = pdfSlLoss(s.trades)
       const t1     = s.trades?.[0]
-      const epStr  = t1 ? ` ep:${t1.ep?.toFixed(1)} x${t1.lots}L` : ''
-      return `${fmtRsP(s.pnl)} (${s.n}t${epStr}${sl > 0 ? `, ${sl}sl` : ''}${slLoss > 0 ? `, -Rs.${slLoss.toLocaleString('en-IN')} SL` : ''})`
+      const ep0    = t1?.ep ?? t1?.entryPremium ?? 0
+      const epStr  = t1 ? ` ep:${ep0.toFixed(1)} x${t1.lots ?? 1}L` : ''
+      return `${fmtRsP(net)} (${s.n ?? s.trades?.length ?? 0}t${epStr}${sl > 0 ? `, ${sl}sl` : ''}${slLoss > 0 ? `, -Rs.${slLoss.toLocaleString('en-IN')}sl` : ''})`
+    }
+    const rdSc = r => {
+      const s = r.rangeDay
+      if (!s) return '-'
+      const net = scNetPnl(s)
+      const sl  = pdfCntSl(s.trades)
+      return `${fmtRsP(net)} (${s.trades?.length ?? 0}t${sl > 0 ? `, ${sl}sl` : ''})`
+    }
+    const ggSc = r => {
+      const s = r.gapGo
+      if (!s) return '-'
+      const net = scNetPnl(s)
+      const sl  = pdfCntSl(s.trades)
+      return `${fmtRsP(net)} (${s.trades?.length ?? 0}t${sl > 0 ? `, ${sl}sl` : ''})`
     }
     const rows = (data.results ?? []).map(row => {
       const isE   = row.isExpiryDay ? ' E' : ''
@@ -908,49 +990,66 @@ function OptionsPnL() {
         ? 'No touch'
         : `${row.ft} ${row.ftype} @${row.fspot}${K}${isE}`
       return (liveMode || simTargetMode)
-        ? [row.date, ft, sc(row.live)]
-        : [row.date, ft, sc(row.eod), sc(row.t50), sc(row.t100), sc(row.trail)]
+        ? [row.date, ft, sc(row.live), rdSc(row), ggSc(row)]
+        : [row.date, ft, sc(row.eod), sc(row.t50), sc(row.t100), sc(row.trail), rdSc(row), ggSc(row)]
     })
     autoTable(doc, {
       startY: doc.lastAutoTable.finalY + 4,
       head: (liveMode || simTargetMode)
-        ? [['Date', 'Touch / Strike', simTargetMode ? 'Target Mode P&L (ep, lots, SLs)' : 'Live Mode P&L (ep, lots, SLs)']]
-        : [['Date', 'Touch / Strike', 'Hold to EOD', 'Book 50 pts', 'Book 100 pts', 'Trail 150/160']],
+        ? [['Date', 'Touch / Strike', simTargetMode ? 'Target Mode (net)' : 'Live Mode (net)', 'Range Day (net)', 'Gap & Go (net)']]
+        : [['Date', 'Touch / Strike', 'EOD (net)', '50 pts (net)', '100 pts (net)', 'Trail (net)', 'Range Day (net)', 'Gap & Go (net)']],
       body: rows,
       theme: 'striped',
-      headStyles: { fillColor: [40, 60, 100], fontSize: 7 },
-      bodyStyles: { fontSize: 7 },
+      headStyles: { fillColor: [40, 60, 100], fontSize: 6.5 },
+      bodyStyles: { fontSize: 6.5 },
       alternateRowStyles: { fillColor: [245, 247, 250] },
+      columnStyles: (liveMode || simTargetMode) ? {
+        0: { cellWidth: 16 },
+        1: { cellWidth: 30 },
+      } : {
+        0: { cellWidth: 16 },
+        1: { cellWidth: 26 },
+        2: { cellWidth: 'auto' },
+        3: { cellWidth: 'auto' },
+        4: { cellWidth: 'auto' },
+        5: { cellWidth: 'auto' },
+        6: { cellWidth: 36 },
+        7: { cellWidth: 36 },
+      },
     })
 
     // ── Glossary ────────────────────────────────────────────────────────
     const glossaryEntries = [
-      ['CE',               'Call Option — bought when PDH is touched; profits if NIFTY rises above the strike price'],
-      ['PE',               'Put Option — bought when PDL is touched; profits if NIFTY falls below the strike price'],
-      ['EOD',              'End of Day — hold position open until 3:30 PM with no intraday profit target'],
-      ['PDH',              'Previous Day High — NIFTY high of the prior trading session'],
-      ['PDL',              'Previous Day Low — NIFTY low of the prior trading session'],
-      ['K',                'Strike Price — the NIFTY index level at which the option contract is exercised'],
-      ['ep',               'Entry Premium — Black-Scholes option price (Rs. per share) paid at trade entry'],
-      ['t  (e.g. 3t)',     'Trades — number of option trades executed that day; an SL hit triggers a reversal into a new trade'],
-      ['L  (e.g. x2L)',   'Lots — number of NIFTY option lots bought (1 lot = 65 shares); = floor(capital / (ep x 65))'],
-      ['sl  (e.g. 2sl)',  'Stop-Loss hits — SL exits that day; each SL loss triggers a reversal trade in the opposite direction'],
-      ['SL loss',          'Total Rs. lost to stop-loss and trailing stop-loss exits on that day'],
-      ['Trail 150/160',    'Trailing Stop-Loss scenario: once the move reaches 160 pts from entry, a minimum 150 pts profit is locked in'],
-      ['E  (in date)',     'Expiry Day — weekly NIFTY options expiry; Thursday before Sep 2025, Tuesday from Sep 2025 (or prior trading day if Tuesday is a holiday)'],
-      ['Hold to EOD',      'Scenario: no profit target; exit at 3:30 PM market close'],
-      ['Book 50 pts',      'Scenario: take profit when NIFTY moves 50 index points in favour of the trade'],
-      ['Book 100 pts',     'Scenario: take profit when NIFTY moves 100 index points in favour of the trade'],
+      ['CE',               'Call Option - bought when PDH is touched; profits if NIFTY rises'],
+      ['PE',               'Put Option - bought when PDL is touched; profits if NIFTY falls'],
+      ['EOD',              'End of Day - hold until 3:30 PM with no intraday profit target'],
+      ['PDH / PDL',        'Previous Day High / Low - NIFTY H/L of the prior trading session'],
+      ['K',                'Strike Price - NIFTY index level at which the option is exercised'],
+      ['ep',               'Entry Premium - Black-Scholes option price (Rs/share) at trade entry'],
+      ['net',              'Net P&L after deducting all transaction charges and slippage from gross profit/loss'],
+      ['chg',              'Charges: brokerage Rs.40 + STT(0.15% sell) + NSE(0.03503% turnover) + SEBI(Rs.10/cr) + Stamp(0.003% buy) + GST(18% on br+NSE+SEBI) + slippage 0.75pt/unit/side'],
+      ['Slippage',         'Bid-ask friction: 0.75 pts per unit per side. Entry premium +0.75/unit, exit premium -0.75/unit (Rs.0.75 x lots x 65 x 2 per round trip)'],
+      ['t  (e.g. 3t)',     'Trades - option trades that day; an SL hit triggers a reversal into a new trade'],
+      ['L  (e.g. x2L)',   'Lots - NIFTY option lots bought (1 lot = 65 shares); floor(capital / (ep x 65))'],
+      ['sl  (e.g. 2sl)',  'Stop-Loss hits - SL exits that day; each triggers a reversal in the opposite direction'],
+      ['SL loss',          'Total Rs. lost to stop-loss and trailing SL exits on that day'],
+      ['LK',               'Lock Profit - SL moved to protect minimum pts (50/100 mode: lock 20pts; Trail: lock 150pts when +160pts)'],
+      ['Trail 150/160',    'Trail SL scenario: once +160pts, SL locks minimum 150pts profit'],
+      ['E  (in date)',     'Expiry Day - Thursday pre-Sep-2025, Tuesday from Sep-2025'],
+      ['Range Day',        'NIFTY stays inside PDH/PDL all morning (9:15-10:15); trades ORH/ORL/PDH/PDL after 10:15'],
+      ['Gap & Go',         'Gap open >0.25%; Opening Range from first 3 candles (9:15-9:30); trade OR breakout'],
+      ['OR High / Low',    'Opening Range High / Low - extremes of first 3 five-minute candles (9:15-9:30)'],
+      ['GAP UP / DN',      'NIFTY opens above (GAP UP) or below (GAP DN) prior close by >0.25%'],
       ['avg  (SL stats)',  'Average SL hits per trading day across the selected period'],
       ['total  (SL stats)','Total SL hits across all trading days in the selected period'],
       ['max  (SL stats)',  'Maximum SL hits recorded in any single trading day'],
       ['Max SL Loss/Day',  'Largest total Rs. lost to SL + trailing-SL exits in any single trading day'],
       ['Avg SL Loss/Day',  'Average daily pure stop-loss loss (trailing SL excluded) across all trading days'],
       ['Days No SL Hit',   'Count of trading days with zero pure stop-loss exits (trailing SL not counted)'],
-      ['W / L',            'Win Days / Loss Days — days where total P&L was positive / negative'],
-      ['W:L Ratio',        'Average winning day P&L / average losing day P&L (e.g. 2.5x means wins average 2.5 times the losses)'],
-      ['Best / Worst Day', 'Day with highest / lowest total P&L in the period; suffix E = happened on expiry day'],
-      ['Rs.',              'Indian Rupees (INR) — all monetary values are in Rs.'],
+      ['W / L',            'Win Days / Loss Days - days where net P&L was positive / negative'],
+      ['W:L Ratio',        'Avg winning day P&L / avg losing day P&L (e.g. 2.5x means wins are 2.5x the losses)'],
+      ['Best / Worst Day', 'Day with highest / lowest net P&L in the period; suffix E = expiry day'],
+      ['Rs.',              'Indian Rupees (INR) - all monetary values are in Rs.'],
     ]
     const glossY = doc.lastAutoTable.finalY + 10
     const pageH  = doc.internal.pageSize.getHeight()
@@ -965,10 +1064,86 @@ function OptionsPnL() {
       body: glossaryEntries,
       theme: 'grid',
       headStyles: { fillColor: [55, 55, 75], fontSize: 7 },
-      bodyStyles: { fontSize: 6.5 },
+      bodyStyles: { fontSize: 6.5, overflow: 'linebreak' },
       columnStyles: {
-        0: { cellWidth: 38, fontStyle: 'bold' },
+        0: { cellWidth: 42, fontStyle: 'bold' },
         1: { cellWidth: 'auto' },
+      },
+    })
+
+    // ── Strategy Rules Reference Page ──────────────────────────────────────
+    doc.addPage()
+    doc.setFontSize(10)
+    doc.setFont('helvetica', 'bold')
+    doc.text('Strategy Rules Reference', 14, 15)
+    doc.setFontSize(7.5)
+    doc.setFont('helvetica', 'normal')
+    doc.text('All rules applied by this simulation. Net P&L = Gross P&L - Transaction Charges (see "chg" in Glossary).', 14, 21)
+    doc.setFontSize(7.5)
+    doc.setTextColor(40, 80, 140)
+    doc.text('Live Market Data: NIFTY index prices are sourced directly from Zerodha via WebSocket (token 256265, NSE:NIFTY 50) with REST API fallback - real-time market feed, not calculated values.', 14, 27)
+    doc.setTextColor(30, 30, 30)
+    autoTable(doc, {
+      startY: 32,
+      head: [['Rule', 'Details']],
+      body: [
+        ['1. Entry Trigger',
+         'First touch of PDH -> buy CE; first touch of PDL -> buy PE. Window: 9:30 AM - 2:30 PM. ' +
+         'Only one side per day (CE or PE). A reversal trade is entered immediately after each SL hit.'],
+        ['2. Strike Selection',
+         'ATM or N x OTM strike on the current weekly expiry. ' +
+         'Expiry = Thursday pre-Sep-2025, Tuesday from Sep-2025 (or prior trading day if holiday). ' +
+         'ATM = nearest 50-pt strike to NIFTY spot at entry.'],
+        ['3. Lot Sizing',
+         'Capital mode: lots = floor(available_capital / (entry_premium x 65)). ' +
+         'After each SL hit, capital reduces by (SL loss + charges). Minimum 1 lot. ' +
+         'Fixed-lots mode: same lot count every trade.'],
+        ['4. Stop Loss (SL)',
+         'CE SL = max(anchor_premium - 25, entry_premium - 45). ' +
+         'PE SL = min(anchor_premium + 25, entry_premium + 45). ' +
+         'Anchor = entry premium of first trade (re-anchors after reversal).'],
+        ['5. Lock Profit (LK)',
+         '50-pt scenario: when premium gains 50 pts, SL moved to lock 20 pts profit. ' +
+         '100-pt scenario: when premium gains 100 pts, SL moved to lock 20 pts profit. ' +
+         'Trail scenario: when gain reaches 160 pts, trailing SL locks minimum 150 pts profit.'],
+        ['6. Daily Trade Limits',
+         'Default mode (4 scenarios): no hard SL count limit; reversal fired after every SL hit, ' +
+         'capped at 8 trades per day. ' +
+         'Range Day / Gap & Go: max 2 SL hits per day, day ends after 2nd SL. ' +
+         'Target mode: max 2 SL hits per day (1 on expiry day).'],
+        ['7. Reducing Capital',
+         'Capital-mode only: after each SL exit, available capital = prior capital - (SL loss + charges on that trade). ' +
+         'If capital falls below 0, trading stops for that day.'],
+        ['8. FCE Filter',
+         'If the first 5-min candle (9:15-9:20) range exceeds the FCE threshold, the day is skipped. ' +
+         'Erratic open-auction volatility makes PDH/PDL touches unreliable as signals.'],
+        ['9. Range Day',
+         'Detected when NIFTY stays strictly inside PDH/PDL for the entire morning (9:15-10:15). ' +
+         'Trades fire after 10:15 on breakout of OR High / OR Low or on touch of PDH / PDL. ' +
+         'Range Day trades are independent of the main PDH/PDL strategy.'],
+        ['10. Gap & Go',
+         'Gap condition: NIFTY opens >0.25% above/below prior close. ' +
+         'Opening Range (OR) = High and Low of first three 5-min candles (9:15-9:30). ' +
+         'Trade: buy CE on OR High breakout (gap up) or PE on OR Low breakdown (gap down). ' +
+         'SL and profit rules mirror main strategy.'],
+        ['11. Transaction Charges & Slippage',
+         'Per trade pair (1 buy + 1 sell): ' +
+         'Brokerage Rs.40 (Rs.20 x buy + Rs.20 x sell). ' +
+         'STT 0.15% x sell turnover. ' +
+         'NSE 0.03503% x total turnover (buy+sell). ' +
+         'SEBI Rs.10 per crore of turnover. ' +
+         'Stamp duty 0.003% x buy turnover. ' +
+         'GST 18% x (brokerage + NSE + SEBI). ' +
+         'Slippage: 0.75 pts/unit/side (Rs.0.75 x lots x 65 x 2 per round trip). ' +
+         'Entry is at the open of the candle following the PDH/PDL touch (next-candle open). ' +
+         'All costs deducted per trade to arrive at Net P&L.'],
+      ],
+      theme: 'grid',
+      headStyles: { fillColor: [30, 50, 90], fontSize: 8 },
+      bodyStyles: { fontSize: 7, cellPadding: 3, overflow: 'linebreak' },
+      columnStyles: {
+        0: { cellWidth: 48, fontStyle: 'bold', valign: 'top' },
+        1: { cellWidth: 'auto', valign: 'top' },
       },
     })
 
@@ -978,7 +1153,7 @@ function OptionsPnL() {
   const results = data?.results ?? []
   const effectiveLiveMode = liveMode || simTargetMode
   const scenarios = effectiveLiveMode
-    ? [{ key: 'live', label: simTargetMode ? 'Target Mode' : 'Live Mode', sub: simTargetMode ? '30% cap · FCE · 2 SL · 10%/20% target' : 'Candle close · Trail milestones', color: simTargetMode ? 'target' : 'live' }]
+    ? [{ key: 'live', label: simTargetMode ? 'Target Mode' : 'Live Mode', sub: simTargetMode ? '30% cap · 2 SL · 10%/20% target' : 'Candle close · Trail milestones', color: simTargetMode ? 'target' : 'live' }]
     : [
         { key: 'eod',   label: 'Hold to EOD',       sub: 'Close 3:30 PM',          color: 'eod'   },
         { key: 't50',   label: 'Book at 50 pts',     sub: 'Exit at +50 pts',        color: 't50'   },
@@ -1090,17 +1265,6 @@ function OptionsPnL() {
         >
           {liveMode ? 'LIVE MODE' : 'DEFAULT MODE'}
         </button>
-        {liveMode && (
-          <button
-            className={`an__btn an__mode-btn ${fce ? 'an__mode-btn--fce' : ''}`}
-            onClick={toggleFCE}
-            title={fce
-              ? 'FCE ON — 9:15–9:20: level touch + 10pt move → instant entry. SL 20 pts. Max 2 trades. 20% gain→ floor at 5%; 60% gain→ trail to 50%. After 9:20: holds open with standard lock-profit + 5% carried floor.'
-              : 'FCE OFF — live criteria applies from start of day'}
-          >
-            {fce ? 'FCE ON' : 'FCE OFF'}
-          </button>
-        )}
         <button
           className={`an__btn an__mode-btn ${lockProfit ? 'an__mode-btn--lock' : ''}`}
           onClick={toggleLockProfit}
@@ -1114,8 +1278,8 @@ function OptionsPnL() {
           className={`an__btn an__mode-btn ${simTargetMode ? 'an__mode-btn--target-sim' : ''}`}
           onClick={toggleSimTargetMode}
           title={simTargetMode
-            ? 'Target Sim ON — 30% capital · FCE always on · 2 SL max · exit at 10% (20% expiry) cumulative P&L. Click to disable.'
-            : 'Target Sim OFF — click to simulate target mode: 30% of capital input, FCE on, 10%/20% profit exit'}
+            ? 'Target Sim ON — 30% capital · 2 SL max · exit at 10% (20% expiry) cumulative P&L. Click to disable.'
+            : 'Target Sim OFF — click to simulate target mode: 30% of capital input, 10%/20% profit exit'}
         >
           {simTargetMode ? 'TARGET SIM ON' : 'TARGET SIM'}
         </button>
@@ -1170,88 +1334,6 @@ function OptionsPnL() {
             })}
           </div>
 
-          {/* ── FCE Summary (live mode + FCE ON only) ── */}
-          {fce && liveMode && (() => {
-            const fceDays  = results.filter(r => !r.noTrade && r.live?.trades?.[0]?.isFce)
-            if (!fceDays.length) return (
-              <div className="an__fce-section an__fce-section--empty">
-                <span className="an__fce-badge">FCE</span>
-                <span>No first-candle PDH/PDL crosses found in this period.</span>
-              </div>
-            )
-            const fceTrades   = fceDays.map(r => r.live.trades[0])
-            const wins        = fceTrades.filter(t => t.pnl > 0)
-            const losses      = fceTrades.filter(t => t.pnl < 0)
-            const totalPnl    = fceTrades.reduce((s, t) => s + t.pnl, 0)
-            const avgPnl      = Math.round(totalPnl / fceTrades.length)
-            const bestDay     = fceDays.reduce((b, r) => !b || r.live.trades[0].pnl > b.pnl ? { date: r.date, pnl: r.live.trades[0].pnl, why: r.live.trades[0].why } : b, null)
-            const worstDay    = fceDays.reduce((b, r) => !b || r.live.trades[0].pnl < b.pnl ? { date: r.date, pnl: r.live.trades[0].pnl, why: r.live.trades[0].why } : b, null)
-            const protectHits = fceTrades.filter(t => t.why === 'fce_protect').length
-            const slHits      = fceTrades.filter(t => t.why === 'sl').length
-            return (
-              <div className="an__fce-section">
-                <div className="an__fce-header">
-                  <span className="an__fce-badge">FCE</span>
-                  <span className="an__fce-title">First Candle Exception Results</span>
-                  <span className="an__fce-count">{fceDays.length} triggered of {results.filter(r => !r.noTrade).length} trading days</span>
-                </div>
-                <div className="an__fce-stats">
-                  <div className="an__fce-stat">
-                    <span className="an__fce-stat-lbl">Wins</span>
-                    <strong className="an__pnl--up">{wins.length}</strong>
-                  </div>
-                  <div className="an__fce-stat">
-                    <span className="an__fce-stat-lbl">Losses</span>
-                    <strong className="an__pnl--dn">{losses.length}</strong>
-                  </div>
-                  <div className="an__fce-stat">
-                    <span className="an__fce-stat-lbl">Total P&amp;L</span>
-                    <strong className={totalPnl >= 0 ? 'an__pnl--up' : 'an__pnl--dn'}>{fmtRs(totalPnl)}</strong>
-                  </div>
-                  <div className="an__fce-stat">
-                    <span className="an__fce-stat-lbl">Avg P&amp;L</span>
-                    <strong className={avgPnl >= 0 ? 'an__pnl--up' : 'an__pnl--dn'}>{fmtRs(avgPnl)}</strong>
-                  </div>
-                  <div className="an__fce-stat">
-                    <span className="an__fce-stat-lbl">Best day</span>
-                    <strong className="an__pnl--up">{bestDay?.date} ({fmtRs(bestDay?.pnl)})</strong>
-                  </div>
-                  <div className="an__fce-stat">
-                    <span className="an__fce-stat-lbl">Worst day</span>
-                    <strong className="an__pnl--dn">{worstDay?.date} ({fmtRs(worstDay?.pnl)})</strong>
-                  </div>
-                  {slHits > 0 && (
-                    <div className="an__fce-stat">
-                      <span className="an__fce-stat-lbl">SL hits</span>
-                      <strong>{slHits}</strong>
-                    </div>
-                  )}
-                  {protectHits > 0 && (
-                    <div className="an__fce-stat">
-                      <span className="an__fce-stat-lbl">30% protect exits</span>
-                      <strong className="an__pnl--up">{protectHits}</strong>
-                    </div>
-                  )}
-                </div>
-                <div className="an__fce-rows">
-                  {fceDays.map((r, i) => {
-                    const t = r.live.trades[0]
-                    return (
-                      <div key={i} className={`an__fce-row ${t.pnl > 0 ? 'an__fce-row--win' : t.pnl < 0 ? 'an__fce-row--loss' : ''}`}>
-                        <span className="an__fce-row-date">{r.date}</span>
-                        <span className={`an__ft-type an__ft-type--${t.type?.toLowerCase()}`}>{t.type}</span>
-                        <span className="an__fce-row-spot">@ {fmtLevel(t.spot)}</span>
-                        <span className="an__fce-row-ep">₹{t.ep?.toFixed(2)} ep</span>
-                        <span className="an__fce-row-exit">→ ₹{t.xprem?.toFixed(2)} ({t.why})</span>
-                        <span className={`an__fce-row-pnl ${t.pnl > 0 ? 'an__pnl--up' : t.pnl < 0 ? 'an__pnl--dn' : ''}`}>{fmtRs(t.pnl)}</span>
-                      </div>
-                    )
-                  })}
-                </div>
-              </div>
-            )
-          })()}
-
           {/* ── Target Mode Summary ── */}
           {simTargetMode && (() => {
             const tradeDays  = results.filter(r => !r.noTrade && r.live)
@@ -1259,7 +1341,6 @@ function OptionsPnL() {
             const allTrades  = tradeDays.flatMap(r => r.live.trades ?? [])
             const tmTargets  = tradeDays.filter(r => (r.live.trades ?? []).some(t => t.why === 'tm_target'))
             const slHits     = allTrades.filter(t => t.why === 'sl').length
-            const fceCount   = tradeDays.filter(r => r.live.trades?.[0]?.isFce).length
             const expiryTgt  = tradeDays.filter(r => r.isExpiryDay && (r.live.trades ?? []).some(t => t.why === 'tm_target'))
             const avgInitCap = (() => {
               const vals = tradeDays.map(r => r.targetMeta?.initialCapital).filter(v => v != null)
@@ -1270,7 +1351,7 @@ function OptionsPnL() {
                 <div className="an__tm-sim-hdr">
                   <span className="an__tm-sim-badge">TARGET SIM</span>
                   <span className="an__tm-sim-title">Target Mode Results</span>
-                  <span className="an__tm-sim-count">30% capital · FCE on · 2 SL max</span>
+                  <span className="an__tm-sim-count">30% capital · 2 SL max</span>
                 </div>
                 <div className="an__tm-sim-stats">
                   {[
@@ -1278,7 +1359,6 @@ function OptionsPnL() {
                     ['Target exits',    <strong className="an__pnl--up">{tmTargets.length}</strong>],
                     ['Non-expiry 10%',  <strong className="an__pnl--up">{tmTargets.filter(r => !r.isExpiryDay).length}</strong>],
                     ['Expiry 20%',      <strong className="an__pnl--up">{expiryTgt.length}</strong>],
-                    ['FCE days',        <strong>{fceCount}</strong>],
                     ['Total SL hits',   <strong className={slHits > 0 ? 'an__pnl--dn' : ''}>{slHits}</strong>],
                     ...(data?.tmCap != null ? [['Trading capital', <strong>₹{data.tmCap.toLocaleString('en-IN')}</strong>]] : []),
                     ...(avgInitCap != null ? [['Avg initial cap', <strong>₹{avgInitCap.toLocaleString('en-IN')}</strong>]] : []),
@@ -1407,12 +1487,6 @@ function OptionsPnL() {
                         <div className="an__date">{row.date}</div>
                         <div className="an__dayname">{DAY_NAMES[new Date(row.date+'T00:00:00').getDay()]}</div>
                         {row.isExpiryDay && <span className="an__expiry-badge">EXPIRY</span>}
-                        {fce && liveMode && !simTargetMode && row.live?.trades?.[0]?.isFce && (
-                          <span className="an__fce-day-badge">FCE</span>
-                        )}
-                        {simTargetMode && row.live?.trades?.[0]?.isFce && (
-                          <span className="an__target-day-badge">FCE</span>
-                        )}
                       </td>
                       <td className="an__ft-cell">
                         {row.noTrade
@@ -1545,7 +1619,7 @@ function OptionsPnL() {
       {popup && <TradePopup trades={popup.trades} onClose={() => setPopup(null)} />}
 
       {/* Live trading panel lives below the simulation section */}
-      <LiveTradingPanel lots={lots} slType={slType} otm={otm} capitalMode={capitalMode} fce={fce} onFceToggle={setFce} lockProfit={lockProfit} onLockProfitToggle={setLockProfit} capMode={capMode} capAmount={capAmount} onCapModeChange={setCapMode} onCapAmountChange={setCapAmount} onLotsChange={setLots} />
+      <LiveTradingPanel lots={lots} slType={slType} otm={otm} capitalMode={capitalMode} lockProfit={lockProfit} onLockProfitToggle={setLockProfit} capMode={capMode} capAmount={capAmount} onCapModeChange={setCapMode} onCapAmountChange={setCapAmount} onLotsChange={setLots} />
     </div>
   )
 }
@@ -1557,7 +1631,7 @@ function capMult(slCount) {
   return 0.5
 }
 
-function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', fce = false, onFceToggle, lockProfit = true, onLockProfitToggle, capMode = 'amount', capAmount = 10000, onCapModeChange, onCapAmountChange, onLotsChange }) {
+function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', lockProfit = true, onLockProfitToggle, capMode = 'amount', capAmount = 10000, onCapModeChange, onCapAmountChange, onLotsChange }) {
   const [liveData,     setLiveData]     = useState(null)
   const [pending,      setPending]      = useState(null)  // touchInfo from server pendingTrigger
   const [countdown,    setCountdown]    = useState(0)     // display only — actual timer is server-side
@@ -1572,6 +1646,13 @@ function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', 
 
   const [customLevel,      setCustomLevel]      = useState('')
   const [customLevelLoading, setCustomLevelLoading] = useState(false)
+
+  const [atmEnabled,       setAtmEnabled]       = useState(false)
+  const [atmToggleLoading, setAtmToggleLoading] = useState(false)
+  const [atmCloseLoading,  setAtmCloseLoading]  = useState(false)
+
+  const [tmCloseLoading,   setTmCloseLoading]   = useState(false)
+  const [weeklyData,       setWeeklyData]       = useState(null)
 
   const [cachedCap, setCachedCap] = useState(() => {
     const k = `an_pnl_cap_${new Date().toLocaleDateString('en-CA')}`
@@ -1631,6 +1712,7 @@ function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', 
         if (d.error) { setLiveErr(d.error); return }
         setLiveErr(null)
         setLiveData(d)
+        fetch('/api/live/weekly-state').then(r => r.ok ? r.json() : null).then(w => { if (active && w) setWeeklyData(w) }).catch(() => {})
         if (d.initialCapital != null) {
           const k = `an_pnl_cap_${new Date().toLocaleDateString('en-CA')}`
           localStorage.setItem(k, d.initialCapital)
@@ -1663,10 +1745,9 @@ function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', 
         }
         // ──────────────────────────────────────────────────────────────────
 
-        // Sync FCE state from server if parent hasn't updated yet
-        if (d.firstCandleException !== undefined && d.firstCandleException !== fce) {
-          onFceToggle?.(d.firstCandleException)
-        }
+        // Sync ATM enabled state
+        if (d.atm?.enabled !== undefined) setAtmEnabled(d.atm.enabled)
+
         // Sync lock profit state from server
         if (d.lockProfit !== undefined && d.lockProfit !== lockProfit) {
           onLockProfitToggle?.(d.lockProfit)
@@ -1830,6 +1911,39 @@ function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', 
     } catch (e) { setLiveErr(e.message) }
   }
 
+  const toggleAtmEnabled = async () => {
+    setAtmToggleLoading(true)
+    try {
+      const newVal = !atmEnabled
+      await fetch('/api/live/atm-enable', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: newVal }),
+      })
+      setAtmEnabled(newVal)
+    } catch (e) { setLiveErr(e.message) }
+    finally { setAtmToggleLoading(false) }
+  }
+
+  const closeAtmTrade = async () => {
+    setAtmCloseLoading(true)
+    try {
+      const r = await fetch('/api/live/atm-close', { method: 'POST' })
+      const d = await r.json()
+      if (d.error) setLiveErr(d.error)
+    } catch (e) { setLiveErr(e.message) }
+    finally { setAtmCloseLoading(false) }
+  }
+
+  const closeTmTrade = async () => {
+    setTmCloseLoading(true)
+    try {
+      const r = await fetch('/api/live/tm-close', { method: 'POST' })
+      const d = await r.json()
+      if (d.error) setLiveErr(d.error)
+    } catch (e) { setLiveErr(e.message) }
+    finally { setTmCloseLoading(false) }
+  }
+
   const cancelPending = async () => {
     setPending(null); setCountdown(0)
     try {
@@ -1895,7 +2009,7 @@ function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', 
   }
 
   const toggleFCELive = async () => {
-    const next = !(liveData?.firstCandleException ?? fce)
+    const next = !liveData?.firstCandleException
     try {
       const r = await fetch('/api/live/pdhl-enable', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1904,7 +2018,6 @@ function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', 
       const d = await r.json()
       if (!d.error) {
         setLiveData(prev => ({ ...prev, firstCandleException: d.firstCandleException }))
-        onFceToggle?.(d.firstCandleException)
       }
     } catch (e) { setLiveErr(e.message) }
   }
@@ -1945,6 +2058,18 @@ function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', 
       })
       const d = await r.json()
       if (!d.error) setLiveData(prev => ({ ...prev, targetMode: d.targetMode }))
+    } catch (e) { setLiveErr(e.message) }
+  }
+
+  const toggleStopAfterFirstLoss = async () => {
+    const next = !(liveData?.stopAfterFirstLoss ?? false)
+    try {
+      const r = await fetch('/api/live/pdhl-enable', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stopAfterFirstLoss: next }),
+      })
+      const d = await r.json()
+      if (!d.error) setLiveData(prev => ({ ...prev, stopAfterFirstLoss: d.stopAfterFirstLoss }))
     } catch (e) { setLiveErr(e.message) }
   }
 
@@ -2043,7 +2168,7 @@ function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', 
   const targetMode       = liveData?.targetMode ?? false
 
   const displayPnl  = liveData?.kiteDayPnl ?? liveData?.dayPnl ?? 0
-  const displayCap  = liveData?.initialCapital ?? cachedCap ?? (capMode === 'amount' && capAmount > 0 ? capAmount : null)
+  const displayCap  = (targetMode ? liveData?.tm?.dayCapital : null) ?? liveData?.initialCapital ?? cachedCap ?? (capMode === 'amount' && capAmount > 0 ? capAmount : null)
   const pnlPct      = displayCap > 0 ? (displayPnl / displayCap * 100) : null
 
   const totalMargin  = liveData?.funds?.total ?? 0
@@ -2096,14 +2221,14 @@ function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', 
         )}
         {liveData && (
           <button
-            className={`an__live-criteria-btn ${(liveData.firstCandleException ?? fce) ? 'an__live-criteria-btn--fce' : ''} ${liveData.fceDone ? 'an__live-criteria-btn--fce-done' : ''}`}
+            className={`an__live-criteria-btn ${liveData.firstCandleException ? 'an__live-criteria-btn--fce' : ''} ${liveData.fceDone ? 'an__live-criteria-btn--fce-done' : ''}`}
             onClick={toggleFCELive}
             disabled={['active', 'pending_fill', 'placing', 'closing'].includes(status)}
-            title={(liveData.firstCandleException ?? fce)
+            title={liveData.firstCandleException
               ? 'FCE ON — 9:15–9:20: level touch + 10pt move → instant entry. SL 20 pts. Max 2 trades. 20% gain→ floor at 5%; 60% gain→ trail to 50%. After 9:20: holds open with standard lock-profit + 5% carried floor.'
               : 'FCE OFF — normal criteria applies from open'}
           >
-            {(liveData.firstCandleException ?? fce)
+            {liveData.firstCandleException
               ? liveData.fceDone
                 ? `FCE DONE (${liveData.fceSlCount ?? 0} SL)`
                 : `FCE ON${liveData.fceSlCount > 0 ? ` (${liveData.fceSlCount}/2 SL)` : ''}`
@@ -2133,14 +2258,25 @@ function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', 
             {(liveData.indexLockEnabled) ? 'IDX LOCK ON' : 'IDX LOCK OFF'}
           </button>
         )}
+        {liveData && targetMode && (
+          <button
+            className={`an__live-criteria-btn ${(liveData.stopAfterFirstLoss) ? 'an__live-criteria-btn--on' : ''}`}
+            onClick={toggleStopAfterFirstLoss}
+            title={(liveData.stopAfterFirstLoss)
+              ? '1-SL ON — bot stops after first losing trade. Manual trades still managed by server.'
+              : '1-SL OFF — bot allows up to 2 SLs before stopping for the day.'}
+          >
+            {(liveData.stopAfterFirstLoss) ? '1-SL ON' : '1-SL OFF'}
+          </button>
+        )}
         {liveData && (
           <button
             className={`an__live-criteria-btn ${targetMode ? 'an__live-criteria-btn--target' : ''}`}
             onClick={toggleTargetMode}
             disabled={['active', 'pending_fill', 'placing', 'closing'].includes(status)}
             title={targetMode
-              ? 'Target Mode ON — 30% capital, 10% (20% expiry) cumulative P&L target, 2-SL hard stop, FCE on. Click to disable.'
-              : 'Target Mode OFF — click to enable 10% (20% expiry) cumulative P&L target mode with 30% capital'}
+              ? 'Target Mode ON — ATM option, 30% capital (10% expiry), PDH/PDL 0.11% zone breakout, 0.12% index SL, profit lock at 100pts, 2-SL max. Click to disable.'
+              : 'Target Mode OFF — click to enable PDH/PDL 0.11% zone breakout: ATM option, 30% capital, 0.12% SL, 2 SL max'}
           >
             {targetMode ? 'TARGET ON' : 'TARGET OFF'}
           </button>
@@ -2287,16 +2423,58 @@ function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', 
               <span className="an__live-mlbl">PDH</span>
               <span className="an__live-mval an__live-mval--pdh">{fmtLevel(liveData.pdh)}</span>
               {liveData.pdh != null && (
-                <span className="an__live-mbuf">candle-close</span>
+                <span className="an__live-mbuf">{liveData.pdhDate ? fmtShortDate(liveData.pdhDate) + ' · ' : ''}candle-close</span>
               )}
             </div>
             <div className="an__live-mitem">
               <span className="an__live-mlbl">PDL</span>
               <span className="an__live-mval an__live-mval--pdl">{fmtLevel(liveData.pdl)}</span>
               {liveData.pdl != null && (
-                <span className="an__live-mbuf">candle-close</span>
+                <span className="an__live-mbuf">{liveData.pdhDate ? fmtShortDate(liveData.pdhDate) + ' · ' : ''}candle-close</span>
               )}
             </div>
+            {liveData.nextDayPdh != null && (
+              <div className="an__live-mitem" style={{ opacity: 0.75 }}>
+                <span className="an__live-mlbl" style={{ color: '#94a3b8' }}>Next PDH</span>
+                <span className="an__live-mval an__live-mval--pdh">{fmtLevel(liveData.nextDayPdh)}</span>
+                <span className="an__live-mbuf">{fmtShortDate(liveData.nextDayDate)} · session H</span>
+              </div>
+            )}
+            {liveData.nextDayExtraHigh != null && (
+              <div className="an__live-mitem" style={{ opacity: 0.75 }}>
+                <span className="an__live-mlbl" style={{ color: '#fbbf24' }}>Next High+</span>
+                <span className="an__live-mval an__live-mval--pdh" style={{ color: '#fbbf24' }}>{fmtLevel(liveData.nextDayExtraHigh)}</span>
+                <span className="an__live-mbuf">{fmtShortDate(liveData.nextDayDate)} · above PDH</span>
+              </div>
+            )}
+            {liveData.nextDayPdl != null && (
+              <div className="an__live-mitem" style={{ opacity: 0.75 }}>
+                <span className="an__live-mlbl" style={{ color: '#94a3b8' }}>Next PDL</span>
+                <span className="an__live-mval an__live-mval--pdl">{fmtLevel(liveData.nextDayPdl)}</span>
+                <span className="an__live-mbuf">{fmtShortDate(liveData.nextDayDate)} · session L</span>
+              </div>
+            )}
+            {liveData.nextDayExtraLow != null && (
+              <div className="an__live-mitem" style={{ opacity: 0.75 }}>
+                <span className="an__live-mlbl" style={{ color: '#fbbf24' }}>Next Low−</span>
+                <span className="an__live-mval an__live-mval--pdl" style={{ color: '#fbbf24' }}>{fmtLevel(liveData.nextDayExtraLow)}</span>
+                <span className="an__live-mbuf">{fmtShortDate(liveData.nextDayDate)} · below PDL</span>
+              </div>
+            )}
+            {liveData.nextDayHistAbove != null && (
+              <div className="an__live-mitem" style={{ opacity: 0.75 }}>
+                <span className="an__live-mlbl" style={{ color: '#a78bfa' }}>Next Hist H</span>
+                <span className="an__live-mval an__live-mval--pdh" style={{ color: '#a78bfa' }}>{fmtLevel(liveData.nextDayHistAbove)}</span>
+                <span className="an__live-mbuf">{fmtShortDate(liveData.nextDayHistAboveDate)} · old level above range</span>
+              </div>
+            )}
+            {liveData.nextDayHistBelow != null && (
+              <div className="an__live-mitem" style={{ opacity: 0.75 }}>
+                <span className="an__live-mlbl" style={{ color: '#a78bfa' }}>Next Hist L</span>
+                <span className="an__live-mval an__live-mval--pdl" style={{ color: '#a78bfa' }}>{fmtLevel(liveData.nextDayHistBelow)}</span>
+                <span className="an__live-mbuf">{fmtShortDate(liveData.nextDayHistBelowDate)} · old level below range</span>
+              </div>
+            )}
             {liveData.isExpiry && <span className="an__expiry-badge">EXPIRY DAY</span>}
           </div>
 
@@ -2323,7 +2501,7 @@ function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', 
             </span>
             <span className="an__live-fsep">·</span>
             <span className="an__live-flbl">Trades</span>
-            <span className="an__live-fval">{liveData.dayTrades}</span>
+            <span className="an__live-fval">{targetMode ? (liveData?.tm?.tradeHistory?.length ?? 0) : liveData.dayTrades}</span>
           </div>
 
           {/* ─ Capital settings ─ */}
@@ -2331,7 +2509,7 @@ function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', 
             <span className="an__live-cap-lbl">Capital:</span>
             {targetMode ? (
               <span className="an__live-cap-info an__live-cap-info--target">
-                30% of margin = ₹{totalMargin > 0 ? Math.max(5000, Math.floor(totalMargin * 0.30 / 5000) * 5000).toLocaleString('en-IN') : '—'} (server-set)
+                {weeklyData ? `${weeklyData.lots ?? 1} lot${(weeklyData.lots ?? 1) > 1 ? 's' : ''} · ATM · ₹${(weeklyData.dailyTarget ?? 1000).toLocaleString('en-IN')}/day target` : '— lots · ATM'} (server-set)
               </span>
             ) : (
               <>
@@ -2521,10 +2699,16 @@ function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', 
               {!targetMode && (liveData.slCount ?? 0) >= 4 ? ' — switched to Day H/L levels' : ''}
             </div>
           )}
-          {targetMode && liveData.initialCapital != null && (
+          {targetMode && !liveData.dayProfitBooked && status !== 'disabled_profit' && status !== 'disabled_loss' && (
             <div className="an__live-note an__live-note--profit">
-              Target: {fmtRs(displayPnl)} / {fmtRs(Math.round(liveData.initialCapital * (liveData.isExpiry ? 0.20 : 0.10)))}
-              {pnlPct != null ? ` (${pnlPct.toFixed(1)}%)` : ''}
+              P&amp;L: {fmtRs(displayPnl)} · Day target: {fmtRs(weeklyData?.dailyTarget ?? 1000)}
+              {pnlPct != null ? ` (${pnlPct.toFixed(1)}% on capital)` : ''}
+            </div>
+          )}
+          {targetMode && (liveData.dayProfitBooked || status === 'disabled_profit') && (
+            <div className="an__live-note an__live-note--profit">
+              Day done · P&amp;L: {fmtRs(displayPnl)} · Target was: {fmtRs(weeklyData?.dailyTarget ?? 1000)}
+              {pnlPct != null ? ` (${pnlPct.toFixed(1)}% on capital)` : ''}
             </div>
           )}
           {liveData.pdhTouchWindow && (
@@ -2539,14 +2723,14 @@ function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', 
             <div className="an__live-note an__live-note--dayhl">
               <span className="an__live-dayhl-icon">⚠</span>
               <span className="an__live-dayhl-msg">4 SL hits — next trade only when NIFTY touches:</span>
-              <span className="an__live-dayhl-h">Day High {fmtLevel(dayHLWait.dayHigh)}</span>
+              <span className="an__live-dayhl-h">Day High {fmtLevel(dayHLWait.dayHigh)}{liveData?.today ? <span style={{ fontSize: 10, opacity: 0.65, marginLeft: 4 }}>{fmtShortDate(liveData.today)}</span> : null}</span>
               <span className="an__live-dayhl-sep"> or </span>
-              <span className="an__live-dayhl-l">Day Low {fmtLevel(dayHLWait.dayLow)}</span>
+              <span className="an__live-dayhl-l">Day Low {fmtLevel(dayHLWait.dayLow)}{liveData?.today ? <span style={{ fontSize: 10, opacity: 0.65, marginLeft: 4 }}>{fmtShortDate(liveData.today)}</span> : null}</span>
             </div>
           )}
 
           {/* ─ Day notes ─ */}
-          {liveData.dayProfitBooked && riskRulesEnabled && (
+          {liveData.dayProfitBooked && riskRulesEnabled && !targetMode && (
             <div className="an__live-note an__live-note--profit">
               Profit booked today — no new automated trades will be initiated.
             </div>
@@ -2592,16 +2776,26 @@ function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', 
                       <th className="an__r">Nifty In / Out</th>
                       <th>Out</th>
                       <th className="an__r">P&amp;L</th>
+                      <th>Entry Tag</th>
+                      <th>Exit Tag</th>
                       <th>Reason / Action</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {rows.map((t, i) => {
+                    {(() => {
+                      const AUTO_EXIT_REASONS = new Set(['sl','trail_sl','lock_profit','index_lock','fce_trail','fce_floor','target_exit','tm_target','tm_loss_lock','auto_sl','auto_target','gg_auto','emergency_sl_expiry','emergency_sl_final','eod','target'])
+                      return rows.map((t, i) => {
                       const moneyUsed = Math.round((t.lots ?? 0) * (t.lotSize ?? 65) * (t.entryPremium ?? 0))
                       const pnlVal   = t._isActive ? (t.pnl ?? 0) : (t.closedPnl ?? 0)
                       const rowCls   = t._isActive
                         ? 'an__live-hist-active'
                         : pnlVal > 0 ? 'an__live-hist-win' : pnlVal < 0 ? 'an__live-hist-loss' : ''
+                      const entryTag = t.source === 'auto' ? 'AUTO' : t.source === 'manual' ? 'MANUAL' : null
+                      const exitTag  = t._isActive ? null
+                        : AUTO_EXIT_REASONS.has(t.closeReason) ? 'AUTO'
+                        : t.closeReason === 'sync' ? 'KITE'
+                        : t.closeReason === 'manual' ? 'MANUAL'
+                        : null
                       return (
                         <tr key={i} className={rowCls}>
                           <td className="an__live-hist-num">{i + 1}</td>
@@ -2635,6 +2829,16 @@ function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', 
                             {fmtRs(pnlVal)}
                           </td>
                           <td>
+                            {entryTag
+                              ? <span className={`an__trade-tag an__trade-tag--${entryTag.toLowerCase()}`}>{entryTag}</span>
+                              : <span className="an__live-hist-reason">—</span>}
+                          </td>
+                          <td>
+                            {exitTag
+                              ? <span className={`an__trade-tag an__trade-tag--${exitTag.toLowerCase()}`}>{exitTag}</span>
+                              : <span className="an__live-hist-reason">—</span>}
+                          </td>
+                          <td>
                             {t._isActive
                               ? <button className="an__live-hist-sell" onClick={closeTrade} disabled={closeLoading}>
                                   {closeLoading ? '…' : 'SELL'}
@@ -2643,7 +2847,8 @@ function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', 
                           </td>
                         </tr>
                       )
-                    })}
+                    })
+                    })()}
                   </tbody>
                 </table>
               </div>
@@ -2759,6 +2964,271 @@ function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', 
         )
       })()}
 
+      {/* ─ Target Mode panel ─ */}
+      {liveData?.targetMode && (() => {
+        const tm     = liveData?.tm
+        const pdh    = liveData?.pdh
+        const pdl    = liveData?.pdl
+        const nifty  = liveData?.niftyLtp
+        const statusColor = {
+          idle: '#64748b', done: '#64748b',
+          placing: '#fbbf24', pending_fill: '#fbbf24',
+          active: '#34d399', closing: '#f87171',
+        }[tm?.status] ?? '#94a3b8'
+        const fmtRs2 = v => v != null ? `₹${Math.round(v).toLocaleString('en-IN')}` : '—'
+
+        const ZoneBox = ({ name, level, inZone, touched, dateLabel, dimmed, accentColor }) => {
+          const zonePts = Math.ceil(level * 0.0012)
+          const lo = level - zonePts, hi = level + zonePts
+          const ac = accentColor ?? null
+          const nameColor = touched ? '#fde047' : inZone ? '#38bdf8' : (ac ?? '#64748b')
+          const border = touched ? '2px solid #fde047' : inZone ? '2px solid #38bdf8' : ac ? `1px solid ${ac}44` : '1px solid #374151'
+          const bg     = touched ? 'rgba(253,224,71,0.07)' : inZone ? 'rgba(56,189,248,0.07)' : 'transparent'
+          return (
+            <div style={{ border, background: bg, borderRadius: 6, padding: '3px 8px', display: 'inline-flex', flexDirection: 'column', gap: 1, opacity: dimmed ? 0.7 : 1 }}>
+              <span style={{ fontSize: 10, color: nameColor, fontWeight: 600 }}>
+                {name}{dateLabel ? <span style={{ fontWeight: 400, marginLeft: 4, opacity: 0.75 }}>{dateLabel}</span> : null}
+              </span>
+              <span style={{ fontSize: 12, color: '#e2e8f0', fontWeight: 700, letterSpacing: '0.02em' }}>{level}</span>
+              <span style={{ fontSize: 10, color: '#475569' }}>{lo} – {hi}</span>
+            </div>
+          )
+        }
+
+        const pdhDate      = liveData?.pdhDate
+        const todayDate    = liveData?.today
+        const nextDayPdh   = liveData?.nextDayPdh
+        const nextDayPdl   = liveData?.nextDayPdl
+        const nextDayDate  = liveData?.nextDayDate
+
+        const zoneBoxes = (() => {
+          if (tm?.touchedLevel) {
+            const { name, level } = tm.touchedLevel
+            const dl = pdhDate ? fmtShortDate(pdhDate) : null
+            return [<ZoneBox key={name} name={name} level={level} inZone={false} touched={true} dateLabel={dl} />]
+          }
+          // prefer post-10:15 day H/L; fall back to PDH/PDL when candle data absent (weekend/holiday)
+          const post1015Levels = tm?.post1015
+            ? [tm?.post1015Hi != null && { name: 'Day High', level: tm.post1015Hi, dl: todayDate ? fmtShortDate(todayDate) : null },
+               tm?.post1015Lo != null && { name: 'Day Low',  level: tm.post1015Lo, dl: todayDate ? fmtShortDate(todayDate) : null }].filter(Boolean)
+            : []
+          const pdhDl = pdhDate ? fmtShortDate(pdhDate) : null
+          const levels = post1015Levels.length > 0
+            ? post1015Levels
+            : [pdh != null && { name: 'PDH', level: pdh, dl: pdhDl },
+               pdl != null && { name: 'PDL', level: pdl, dl: pdhDl }].filter(Boolean)
+          return levels.map(({ name, level, dl }) => {
+            const zonePts = Math.ceil(level * 0.0012)
+            const inZone  = nifty != null && nifty >= level - zonePts && nifty <= level + zonePts
+            return <ZoneBox key={name} name={name} level={level} inZone={inZone} touched={false} dateLabel={dl} />
+          })
+        })()
+
+        const nextDayZoneBoxes = (() => {
+          const nextDayExtraHigh    = liveData?.nextDayExtraHigh
+          const nextDayExtraLow     = liveData?.nextDayExtraLow
+          const nextDayHistAbove    = liveData?.nextDayHistAbove
+          const nextDayHistAboveDate = liveData?.nextDayHistAboveDate
+          const nextDayHistBelow    = liveData?.nextDayHistBelow
+          const nextDayHistBelowDate = liveData?.nextDayHistBelowDate
+          if (nextDayPdh == null && nextDayPdl == null && nextDayExtraHigh == null && nextDayExtraLow == null
+              && nextDayHistAbove == null && nextDayHistBelow == null) return []
+          const dl = nextDayDate ? fmtShortDate(nextDayDate) : null
+          return [
+            nextDayHistAbove != null && { name: 'Hist H', level: nextDayHistAbove, dl: nextDayHistAboveDate ? fmtShortDate(nextDayHistAboveDate) : dl, accent: '#a78bfa' },
+            nextDayPdh       != null && { name: 'PDH',    level: nextDayPdh,       dl },
+            nextDayExtraHigh != null && { name: 'High+',  level: nextDayExtraHigh, dl, accent: '#fbbf24' },
+            nextDayPdl       != null && { name: 'PDL',    level: nextDayPdl,       dl },
+            nextDayExtraLow  != null && { name: 'Low−',   level: nextDayExtraLow,  dl, accent: '#fbbf24' },
+            nextDayHistBelow != null && { name: 'Hist L', level: nextDayHistBelow, dl: nextDayHistBelowDate ? fmtShortDate(nextDayHistBelowDate) : dl, accent: '#a78bfa' },
+          ].filter(Boolean).map(({ name, level, dl: dateLabel, accent }) => {
+            const zonePts = Math.ceil(level * 0.0012)
+            const inZone  = nifty != null && nifty >= level - zonePts && nifty <= level + zonePts
+            return <ZoneBox key={'next-' + name} name={name} level={level} inZone={inZone} touched={false} dateLabel={dateLabel} dimmed={!accent} accentColor={accent} />
+          })
+        })()
+
+        // Extra levels active TODAY in TM engine (computed yesterday, before 10:15 AM)
+        const tmExtraLevels = tm?.extraLevels ?? []
+        const extraZoneBoxes = (() => {
+          if (tmExtraLevels.length === 0 || tm?.post1015) return []
+          return tmExtraLevels.map(({ name, level, date: srcDate }) => {
+            const zonePts = Math.ceil(level * 0.0012)
+            const inZone  = nifty != null && nifty >= level - zonePts && nifty <= level + zonePts
+            const isTouch = tm?.touchedLevel?.level === level
+            const isHist  = name === 'HistH' || name === 'HistL'
+            const accent  = isHist ? '#a78bfa' : '#fbbf24'
+            const label   = isHist ? (name === 'HistH' ? 'Hist H' : 'Hist L') : name
+            const dl      = srcDate ? fmtShortDate(srcDate) : null
+            return <ZoneBox key={'extra-' + name} name={label} level={level} inZone={inZone} touched={isTouch} accentColor={accent} dateLabel={dl} />
+          })
+        })()
+
+        return (
+          <div className="an__gg-panel">
+            <div className="an__gg-header">
+              <span className="an__gg-title">Target Mode — PDH/PDL Breakout</span>
+              {tm?.status && (
+                <span className="an__gg-status" style={{ color: statusColor }}>
+                  {tm.dayDone ? 'DONE' : (tm.status || 'idle').replace(/_/g, ' ').toUpperCase()}
+                </span>
+              )}
+            </div>
+
+            {/* Zone boxes */}
+            <div className="an__gg-row" style={{ alignItems: 'flex-start' }}>
+              <span className="an__gg-k" style={{ paddingTop: 4 }}>Zone</span>
+              <span className="an__gg-v" style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {zoneBoxes.length > 0
+                  ? zoneBoxes
+                  : <span style={{ color: '#64748b', fontSize: 12 }}>Waiting for PDH/PDL…</span>
+                }
+                {tm?.waitForReentry && (
+                  <span style={{ color: '#fbbf24', fontSize: 11, alignSelf: 'center' }}>waiting re-entry</span>
+                )}
+                {tm?.zonesOverlap && (
+                  <span style={{ color: '#f87171', fontSize: 11, alignSelf: 'center', fontWeight: 600 }}>⚠ zones overlap — outer boundary only</span>
+                )}
+                {extraZoneBoxes.length > 0 && (
+                  <>
+                    <span style={{ color: '#475569', fontSize: 11, alignSelf: 'center', margin: '0 2px' }}>|</span>
+                    {extraZoneBoxes}
+                  </>
+                )}
+                {nextDayZoneBoxes.length > 0 && (
+                  <>
+                    <span style={{ color: '#475569', fontSize: 11, alignSelf: 'center', margin: '0 2px' }}>|</span>
+                    <span style={{ color: '#94a3b8', fontSize: 10, alignSelf: 'center', marginRight: 2 }}>next day</span>
+                    {nextDayZoneBoxes}
+                  </>
+                )}
+              </span>
+            </div>
+
+            {/* Weekly target & min capital */}
+            {weeklyData && (
+              <div className="an__gg-row">
+                <span className="an__gg-k">Weekly Target</span>
+                <span className="an__gg-v" style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'baseline' }}>
+                  <span style={{ color: '#e2e8f0' }}>
+                    ₹{(weeklyData.dailyTarget ?? 1000).toLocaleString('en-IN')}/day
+                    <span style={{ color: '#64748b', marginLeft: 4 }}>· ₹{(weeklyData.weekTarget ?? 5000).toLocaleString('en-IN')}/week</span>
+                  </span>
+                  <span style={{ fontSize: 11, color: '#64748b' }}>
+                    {weeklyData.lots ?? 1} lot{(weeklyData.lots ?? 1) > 1 ? 's' : ''} ATM
+                  </span>
+                </span>
+              </div>
+            )}
+
+            {/* SL count */}
+            <div className="an__gg-row">
+              <span className="an__gg-k">SLs</span>
+              <span className="an__gg-v">
+                <span style={{ color: (tm?.slCount ?? 0) >= 2 ? '#f87171' : (tm?.slCount ?? 0) === 1 ? '#fbbf24' : '#94a3b8' }}>
+                  {tm?.slCount ?? 0} / 2
+                </span>
+              </span>
+            </div>
+
+            {/* Capital & profit lock */}
+            {tm?.dayCapital != null && (
+              <div className="an__gg-row">
+                <span className="an__gg-k">Capital</span>
+                <span className="an__gg-v">
+                  {fmtRs2(tm.dayCapital)}
+                  {(tm.lockedPts ?? 0) > 0 && (
+                    <span style={{ marginLeft: 8, color: '#fbbf24', fontSize: 11 }}>
+                      {tm.lockedPts} pts locked &nbsp;
+                      <span style={{ color: '#94a3b8' }}>(peak {tm.peakFavorableMove ?? 0} pts)</span>
+                    </span>
+                  )}
+                  {tm.expiryProfitFloorArmed && (
+                    <span style={{ marginLeft: 8, color: '#34d399', fontSize: 11 }}>
+                      50% cumul floor armed
+                    </span>
+                  )}
+                </span>
+              </div>
+            )}
+
+            {/* Cumulative P&L */}
+            {tm?.dayCapital != null && (
+              <div className="an__gg-row">
+                <span className="an__gg-k">Cumul P&L</span>
+                <span className="an__gg-v" style={{ color: displayPnl >= 0 ? '#34d399' : '#f87171' }}>
+                  {fmtRs2(displayPnl)}
+                </span>
+              </div>
+            )}
+
+            {/* Active trade card */}
+            {tm?.trade && (
+              <div className="an__gg-trade-card">
+                <div className="an__gg-trade-row">
+                  <span className={`an__gg-type an__gg-type--${(tm.trade.type || '').toLowerCase()}`}>{tm.trade.type}</span>
+                  <span className="an__gg-trade-sym">{tm.trade.symbol}</span>
+                  <span className="an__gg-trade-lots">{tm.trade.lots} lots</span>
+                  {tm.status === 'active' && (
+                    <button
+                      className="an__live-close-btn"
+                      onClick={closeTmTrade}
+                      disabled={tmCloseLoading}
+                      style={{ marginLeft: 'auto', fontSize: 11, padding: '2px 8px' }}
+                    >
+                      {tmCloseLoading ? 'Closing…' : 'Close'}
+                    </button>
+                  )}
+                </div>
+                <div className="an__gg-trade-row" style={{ marginTop: 4 }}>
+                  {[
+                    ['Entry ₹', fmtLevel(tm.trade.entryPremium)],
+                    ['Spot',    fmtLevel(tm.trade.entrySpot)],
+                    ['Idx SL',  fmtLevel(tm.trade.slLevel)],
+                  ].map(([k, v]) => (
+                    <div className="an__gg-trade-stat" key={k}>
+                      <span className="an__gg-trade-sk">{k}</span>
+                      <span className="an__gg-trade-sv">{v ?? '—'}</span>
+                    </div>
+                  ))}
+                </div>
+                <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>
+                  Opened {tm.trade.openedAt}
+                </div>
+              </div>
+            )}
+
+            {/* Trade history */}
+            {tm?.tradeHistory && tm.tradeHistory.length > 0 && (
+              <div className="an__gg-hist">
+                <div className="an__gg-hist-hdr">History</div>
+                {[...tm.tradeHistory].reverse().map((h, i) => (
+                  <div className="an__gg-hist-row" key={i}>
+                    <span className={`an__gg-type an__gg-type--${(h.type || '').toLowerCase()}`} style={{ fontSize: 10 }}>{h.type}</span>
+                    <span className="an__gg-hist-sym">{h.symbol}</span>
+                    <span className="an__gg-hist-lots">{h.lots}L</span>
+                    <span className="an__gg-hist-reason">{(h.reason || '').replace(/_/g, ' ')}</span>
+                    <span className={`an__gg-hist-pnl ${(h.pnl ?? 0) >= 0 ? 'an__gg-hist-pnl--up' : 'an__gg-hist-pnl--dn'}`}>
+                      {(h.pnl ?? 0) >= 0 ? '+' : ''}{fmtRs(h.pnl ?? 0)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {tm?.dayDone && (
+              <div className="an__gg-row" style={{ color: '#64748b', fontSize: 12, marginTop: 4 }}>
+                {(() => {
+                  const lastH = (tm.tradeHistory ?? []).slice(-1)[0]
+                  const wasProfit = tm.profitBooked || (lastH && lastH.reason !== 'sl' && lastH.pnl != null && lastH.pnl >= 0) || displayPnl > 0
+                  return wasProfit ? 'Day done — profit booked.' : tm.slCount >= 2 ? 'Day done — 2 SLs hit.' : 'Day done — loss limit hit.'
+                })()}
+              </div>
+            )}
+          </div>
+        )
+      })()}
+
       {/* ─ 15-second confirmation popup (auto-trade only) ─ */}
       {pending && (
         <div className="an__popup-overlay" onClick={placing ? undefined : cancelPending}>
@@ -2850,6 +3320,14 @@ function LiveTradingPanel({ lots = 1, slType, otm = 0, capitalMode = 'default', 
 const MONTH_NAMES = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']
 
 // ── Sub-tab 4: Chart View ─────────────────────────────────────────────
+// Convert IST trade timestamp "YYYY-MM-DD HH:MM:SS" → lightweight-charts Unix seconds
+function tradeTimeToChart(ts) {
+  const [d, t] = ts.split(' ')
+  const [Y, Mo, D] = d.split('-').map(Number)
+  const [H, Mi]    = t.split(':').map(Number)
+  return Math.floor(Date.UTC(Y, Mo - 1, D, H, Mi) / 1000)
+}
+
 function ChartView() {
   const containerRef = useRef(null)
   const chartRef     = useRef(null)
@@ -2858,6 +3336,7 @@ function ChartView() {
   const [loading,    setLoading]    = useState(false)
   const [error,      setError]      = useState(null)
   const [data,       setData]       = useState(null)
+  const [tmDay,      setTmDay]      = useState(null)
 
   const nowIST   = getISTNow()
   const curYear  = nowIST.getFullYear()
@@ -2905,15 +3384,78 @@ function ChartView() {
   const DAY_TYPE_CLASS = { pdhl: 'an__cal-cell--pdhl', gap: 'an__cal-cell--gap', range: 'an__cal-cell--range', none: 'an__cal-cell--none', holiday: 'an__cal-cell--holiday' }
   const DAY_TYPE_LABEL = { pdhl: 'PDH/PDL', gap: 'Gap', range: 'Range', none: 'No trade', holiday: '' }
 
+  // Compute TM zone data from API response — used by both chart effect and legend
+  const zoneData = useMemo(() => {
+    if (!data) return null
+
+    // Returns IST minutes-since-midnight for a candle timestamp
+    const istMin = iso => {
+      const d = new Date(new Date(iso).getTime() + 5.5 * 3600000)
+      return d.getUTCHours() * 60 + d.getUTCMinutes()
+    }
+    const pre1015 = data.selectedDayCandles.filter(c => istMin(c[0]) < 10 * 60 + 15)
+
+    let pdhZone = null, pdlZone = null, dayHLZone = null
+
+    if (data.prevDayHigh != null) {
+      const pts     = Math.floor(data.prevDayHigh * 0.0012)
+      const upper   = parseFloat((data.prevDayHigh + pts).toFixed(2))
+      const lower   = parseFloat((data.prevDayHigh - pts).toFixed(2))
+      // "touched" = candle straddled PDH from below (low <= PDH <= high); a gap-up open above PDH is NOT a touch
+      const touched = pre1015.some(c => c[3] <= data.prevDayHigh && c[2] >= data.prevDayHigh)
+      pdhZone = { level: data.prevDayHigh, pts, upper, lower, touched }
+    }
+    if (data.prevDayLow != null) {
+      const pts     = Math.floor(data.prevDayLow * 0.0012)
+      const upper   = parseFloat((data.prevDayLow + pts).toFixed(2))
+      const lower   = parseFloat((data.prevDayLow - pts).toFixed(2))
+      // "touched" = candle straddled PDL from above (low <= PDL <= high); a gap-down open below PDL is NOT a touch
+      const touched = pre1015.some(c => c[3] <= data.prevDayLow && c[2] >= data.prevDayLow)
+      pdlZone = { level: data.prevDayLow, pts, upper, lower, touched }
+    }
+
+    const neitherTouched = !pdhZone?.touched && !pdlZone?.touched
+    if (neitherTouched && pre1015.length > 0) {
+      const h    = parseFloat(Math.max(...pre1015.map(c => c[2])).toFixed(2))
+      const l    = parseFloat(Math.min(...pre1015.map(c => c[3])).toFixed(2))
+      const hPts = Math.floor(h * 0.0012)
+      const lPts = Math.floor(l * 0.0012)
+      dayHLZone = {
+        high: h, hPts, hUpper: parseFloat((h + hPts).toFixed(2)), hLower: parseFloat((h - hPts).toFixed(2)),
+        low:  l, lPts, lUpper: parseFloat((l + lPts).toFixed(2)), lLower: parseFloat((l - lPts).toFixed(2)),
+      }
+    }
+
+    // Hist levels: nearest unvisited old H/L above PDH and below PDL
+    const histZones = (data.histLevels ?? []).map(h => {
+      const pts   = Math.ceil(h.level * 0.0012)
+      const side  = h.level > (data.prevDayHigh ?? 0) ? 'high' : 'low'
+      return {
+        level: h.level,
+        date:  h.date,
+        side,
+        pts,
+        upper: parseFloat((h.level + pts).toFixed(2)),
+        lower: parseFloat((h.level - pts).toFixed(2)),
+      }
+    })
+
+    return { pdhZone, pdlZone, dayHLZone, histZones }
+  }, [data])
+
   const run = async () => {
     if (!date) { setError('Please select a date.'); return }
-    setLoading(true); setError(null); setData(null)
+    setLoading(true); setError(null); setData(null); setTmDay(null)
     try {
-      const r = await fetch(`/api/analysis/chart?date=${date}`)
-      const d = await r.json()
-      if (!d.connected) throw new Error('Zerodha not connected. Please log in first.')
-      if (d.error)      throw new Error(d.error)
-      setData(d)
+      const [chartRes, simRes] = await Promise.all([
+        fetch(`/api/analysis/chart?date=${date}`).then(r => r.json()),
+        fetch(`/api/simulation/tm-backtest?start=${date}&end=${date}&slMode=total`)
+          .then(r => r.ok ? r.json() : null).catch(() => null),
+      ])
+      if (!chartRes.connected) throw new Error('Zerodha not connected. Please log in first.')
+      if (chartRes.error)      throw new Error(chartRes.error)
+      setData(chartRes)
+      if (simRes && !simRes.error && simRes.days?.length) setTmDay(simRes.days[0])
     } catch (e) {
       setError(e.message)
     } finally {
@@ -2975,22 +3517,65 @@ function ChartView() {
         time: toChartTime(c[0]), open: c[1], high: c[2], low: c[3], close: c[4],
       }))
     )
+    // Build markers: day label + TM trade entries/exits
+    const markers = []
     if (data.selectedDayCandles[0]) {
-      selSeries.setMarkers([{
+      markers.push({
         time: toChartTime(data.selectedDayCandles[0][0]),
         position: 'aboveBar', color: '#4f8ef7', shape: 'arrowDown',
         text: `Selected  ${data.date}`,
-      }])
+      })
     }
+    for (const t of (tmDay?.trades ?? [])) {
+      markers.push({
+        time:     tradeTimeToChart(t.entryTime),
+        position: t.type === 'CE' ? 'belowBar' : 'aboveBar',
+        color:    t.type === 'CE' ? '#22c55e' : '#f43f5e',
+        shape:    t.type === 'CE' ? 'arrowUp' : 'arrowDown',
+        text:     `${t.type} ${t.strike} @${t.entryPrem}`,
+      })
+      markers.push({
+        time:     tradeTimeToChart(t.exitTime),
+        position: t.type === 'CE' ? 'aboveBar' : 'belowBar',
+        color:    t.reason === 'sl' ? '#ef4444' : t.pnl >= 0 ? '#22c55e' : '#94a3b8',
+        shape:    'circle',
+        text:     `Exit @${t.exitPrem} · ${t.reason} · ${t.pnl >= 0 ? '+' : ''}₹${Math.round(t.pnl)}`,
+      })
+    }
+    markers.sort((a, b) => a.time - b.time)
+    if (markers.length) selSeries.setMarkers(markers)
 
-    if (data.prevDayHigh != null)
-      selSeries.createPriceLine({ price: data.prevDayHigh, color: '#ef4444', lineWidth: 2, lineStyle: LineStyle.Solid, axisLabelVisible: true, title: `PDH  ₹${fmtLevel(data.prevDayHigh)}` })
-    if (data.prevDayLow != null)
-      selSeries.createPriceLine({ price: data.prevDayLow, color: '#22c55e', lineWidth: 2, lineStyle: LineStyle.Solid, axisLabelVisible: true, title: `PDL  ₹${fmtLevel(data.prevDayLow)}` })
-    if (data.first15High != null)
-      selSeries.createPriceLine({ price: data.first15High, color: '#f59e0b', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: `15M H  ₹${fmtLevel(data.first15High)}` })
-    if (data.first15Low != null)
-      selSeries.createPriceLine({ price: data.first15Low, color: '#60a5fa', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: `15M L  ₹${fmtLevel(data.first15Low)}` })
+    if (zoneData?.pdhZone) {
+      const { level, pts, upper, lower } = zoneData.pdhZone
+      selSeries.createPriceLine({ price: level, color: '#ef4444', lineWidth: 2, lineStyle: LineStyle.Solid,  axisLabelVisible: true, title: `PDH  ${fmtLevel(level)}` })
+      selSeries.createPriceLine({ price: upper, color: '#f97316', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: `CE ≥${fmtLevel(upper)}  (+${pts}pts)` })
+      selSeries.createPriceLine({ price: lower, color: '#fbbf24', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: `PDH zone −${pts}pts` })
+    }
+    if (zoneData?.pdlZone) {
+      const { level, pts, upper, lower } = zoneData.pdlZone
+      selSeries.createPriceLine({ price: level, color: '#22c55e', lineWidth: 2, lineStyle: LineStyle.Solid,  axisLabelVisible: true, title: `PDL  ${fmtLevel(level)}` })
+      selSeries.createPriceLine({ price: upper, color: '#34d399', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: `PDL zone +${pts}pts` })
+      selSeries.createPriceLine({ price: lower, color: '#06b6d4', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: `PE ≤${fmtLevel(lower)}  (−${pts}pts)` })
+    }
+    if (zoneData?.dayHLZone) {
+      const { high, hPts, hUpper, hLower, low, lPts, lUpper, lLower } = zoneData.dayHLZone
+      selSeries.createPriceLine({ price: high,   color: '#8b5cf6', lineWidth: 2, lineStyle: LineStyle.Solid,  axisLabelVisible: true, title: `10:15 H  ${fmtLevel(high)}` })
+      selSeries.createPriceLine({ price: hUpper, color: '#a78bfa', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: `CE ≥${fmtLevel(hUpper)}  (+${hPts}pts)` })
+      selSeries.createPriceLine({ price: hLower, color: '#c4b5fd', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: `H zone −${hPts}pts` })
+      selSeries.createPriceLine({ price: low,    color: '#f43f5e', lineWidth: 2, lineStyle: LineStyle.Solid,  axisLabelVisible: true, title: `10:15 L  ${fmtLevel(low)}` })
+      selSeries.createPriceLine({ price: lUpper, color: '#fb7185', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: `L zone +${lPts}pts` })
+      selSeries.createPriceLine({ price: lLower, color: '#fda4af', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: `PE ≤${fmtLevel(lLower)}  (−${lPts}pts)` })
+    }
+    for (const h of (zoneData?.histZones ?? [])) {
+      const isAbove  = h.side === 'high'
+      const [cLine, cUpper, cLower] = isAbove
+        ? ['#d97706', '#f59e0b', '#92400e']   // amber family — resistance above PDH
+        : ['#4f46e5', '#818cf8', '#3730a3']   // indigo family — support below PDL
+      const label = isAbove ? 'HistH' : 'HistL'
+      selSeries.createPriceLine({ price: h.level, color: cLine,  lineWidth: 2, lineStyle: LineStyle.Solid,  axisLabelVisible: true, title: `${label} ${fmtLevel(h.level)}  (${h.date})` })
+      selSeries.createPriceLine({ price: h.upper, color: cUpper, lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: true, title: `${label} +${h.pts}pts` })
+      selSeries.createPriceLine({ price: h.lower, color: cLower, lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: true, title: `${label} −${h.pts}pts` })
+    }
 
     chart.timeScale().fitContent()
 
@@ -3003,7 +3588,7 @@ function ChartView() {
       window.removeEventListener('resize', onResize)
       if (chartRef.current) { chartRef.current.remove(); chartRef.current = null }
     }
-  }, [data])
+  }, [data, zoneData, tmDay])
 
   return (
     <div className="an__chartview">
@@ -3079,25 +3664,509 @@ function ChartView() {
         <div className="an__empty">Select a trading date and click RUN to view the chart.</div>
       )}
 
-      {data && (
+      {data && zoneData && (
         <div className="an__chart-legend">
-          {data.prevDate    && <span className="an__leg an__leg--prev">▪ {data.prevDate} (prev day)</span>}
-          {data.date        && <span className="an__leg an__leg--sel">▪ {data.date} (selected)</span>}
-          {data.prevDayHigh != null && <span className="an__leg an__leg--pdh">━ PDH ₹{fmt(data.prevDayHigh)}</span>}
-          {data.prevDayLow  != null && <span className="an__leg an__leg--pdl">━ PDL ₹{fmt(data.prevDayLow)}</span>}
-          {data.first15High != null && <span className="an__leg an__leg--15h">┄ 15M High ₹{fmt(data.first15High)}</span>}
-          {data.first15Low  != null && <span className="an__leg an__leg--15l">┄ 15M Low ₹{fmt(data.first15Low)}</span>}
+          <div className="an__leg-row">
+            {data.prevDate && <span className="an__leg an__leg--prev">▪ {data.prevDate} (prev day)</span>}
+            {data.date     && <span className="an__leg an__leg--sel">▪ {data.date} (selected)</span>}
+          </div>
+          <div className="an__leg-zones">
+            <span className="an__leg-zone-label">TM ZONES</span>
+            {zoneData.pdhZone && (
+              <span className="an__leg-zone-group">
+                <span className="an__leg an__leg--pdh">━ PDH {fmtLevel(zoneData.pdhZone.level)}</span>
+                <span className="an__leg an__leg--pdh-upper">┄ CE ≥{fmtLevel(zoneData.pdhZone.upper)} (+{zoneData.pdhZone.pts})</span>
+                <span className="an__leg an__leg--pdh-lower">┄ Lower {fmtLevel(zoneData.pdhZone.lower)} (−{zoneData.pdhZone.pts})</span>
+              </span>
+            )}
+            {zoneData.pdlZone && (
+              <span className="an__leg-zone-group">
+                <span className="an__leg an__leg--pdl">━ PDL {fmtLevel(zoneData.pdlZone.level)}</span>
+                <span className="an__leg an__leg--pdl-upper">┄ Upper {fmtLevel(zoneData.pdlZone.upper)} (+{zoneData.pdlZone.pts})</span>
+                <span className="an__leg an__leg--pdl-lower">┄ PE ≤{fmtLevel(zoneData.pdlZone.lower)} (−{zoneData.pdlZone.pts})</span>
+              </span>
+            )}
+            {zoneData.dayHLZone && (
+              <span className="an__leg-zone-group an__leg-zone-group--dayhl">
+                <span className="an__leg-zone-group-title">10:15 H/L (PDH/PDL not touched)</span>
+                <span className="an__leg an__leg--dh">━ Day H {fmtLevel(zoneData.dayHLZone.high)}</span>
+                <span className="an__leg an__leg--dh-upper">┄ CE ≥{fmtLevel(zoneData.dayHLZone.hUpper)} (+{zoneData.dayHLZone.hPts})</span>
+                <span className="an__leg an__leg--dh-lower">┄ H lower {fmtLevel(zoneData.dayHLZone.hLower)} (−{zoneData.dayHLZone.hPts})</span>
+                <span className="an__leg an__leg--dl">━ Day L {fmtLevel(zoneData.dayHLZone.low)}</span>
+                <span className="an__leg an__leg--dl-upper">┄ L upper {fmtLevel(zoneData.dayHLZone.lUpper)} (+{zoneData.dayHLZone.lPts})</span>
+                <span className="an__leg an__leg--dl-lower">┄ PE ≤{fmtLevel(zoneData.dayHLZone.lLower)} (−{zoneData.dayHLZone.lPts})</span>
+              </span>
+            )}
+            {zoneData.histZones?.length > 0 && (
+              <span className="an__leg-zone-group an__leg-zone-group--hist">
+                <span className="an__leg-zone-group-title">Hist Levels</span>
+                {zoneData.histZones.map((h, i) => (
+                  <span key={i} className={`an__leg-hist-item an__leg-hist-item--${h.side}`}>
+                    <span className={`an__leg ${h.side === 'high' ? 'an__leg--histh' : 'an__leg--histl'}`}>
+                      ━ {h.side === 'high' ? 'H' : 'L'} {fmtLevel(h.level)}
+                    </span>
+                    <span className={`an__leg ${h.side === 'high' ? 'an__leg--histh-z' : 'an__leg--histl-z'}`}>
+                      ±{h.pts}pts
+                    </span>
+                    <span className="an__leg-hist-date">{h.date}</span>
+                  </span>
+                ))}
+              </span>
+            )}
+          </div>
         </div>
       )}
 
       <div ref={containerRef} className="an__chart" />
+
+      {/* ── TM Trade Details ── */}
+      {tmDay && (
+        <div className="an__tm">
+          <div className="an__tm-hdr">
+            <span className="an__tm-title">Target Mode — {date}</span>
+            <span className="an__tm-meta">
+              {tmDay.isExpiry && <span className="an__tm-exp">EXPIRY</span>}
+              <span>Trades: {tmDay.tradeCount}</span>
+              <span>SLs: {tmDay.slCount}</span>
+              {tmDay.profitBooked && <span className="an__tm-profit">Profit booked</span>}
+            </span>
+            <span className={`an__tm-pnl ${tmDay.totalPnl >= 0 ? 'an__tm-pnl--up' : 'an__tm-pnl--dn'}`}>
+              {tmDay.totalPnl >= 0 ? '+' : ''}₹{Math.abs(Math.round(tmDay.totalPnl)).toLocaleString('en-IN')}
+            </span>
+          </div>
+
+          {tmDay.tradeCount === 0 ? (
+            <div className="an__tm-empty">No trades on this day</div>
+          ) : (
+            <table className="an__tm-tbl">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Type</th>
+                  <th>Strike</th>
+                  <th>Entry Time</th>
+                  <th>Entry ₹</th>
+                  <th>Exit Time</th>
+                  <th>Exit ₹</th>
+                  <th>Reason</th>
+                  <th>P&amp;L</th>
+                </tr>
+              </thead>
+              <tbody>
+                {tmDay.trades.map((t, i) => (
+                  <tr key={i} className={t.pnl >= 0 ? 'an__tm-row--win' : 'an__tm-row--loss'}>
+                    <td className="an__tm-idx">{i + 1}</td>
+                    <td>
+                      <span className={`an__tm-chip an__tm-chip--${t.type.toLowerCase()}`}>{t.type}</span>
+                    </td>
+                    <td className="an__tm-num">{t.strike}</td>
+                    <td className="an__tm-time">{t.entryTime.slice(11, 16)}</td>
+                    <td className="an__tm-num">{t.entryPrem}</td>
+                    <td className="an__tm-time">{t.exitTime.slice(11, 16)}</td>
+                    <td className="an__tm-num">{t.exitPrem}</td>
+                    <td>
+                      <span className={`an__tm-reason an__tm-reason--${t.reason}`}>{t.reason.toUpperCase()}</span>
+                    </td>
+                    <td className={`an__tm-num ${t.pnl >= 0 ? 'an__tm-pnl--up' : 'an__tm-pnl--dn'}`}>
+                      {t.pnl >= 0 ? '+' : ''}₹{Math.abs(Math.round(t.pnl)).toLocaleString('en-IN')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
     </div>
   )
 }
 
 // ── Main component ────────────────────────────────────────────────────
+// ── Sub-tab 4: Weekly Target Tracker ─────────────────────────────────
+function WeeklyTracker() {
+  const [data,    setData]    = useState(null)
+  const [error,   setError]   = useState(null)
+  const intervalRef = useRef(null)
+
+  const load = async () => {
+    try {
+      const r = await fetch('/api/live/weekly-state')
+      if (!r.ok) throw new Error(`HTTP ${r.status}`)
+      setData(await r.json())
+      setError(null)
+    } catch (e) {
+      setError(e.message)
+    }
+  }
+
+  useEffect(() => {
+    load()
+    intervalRef.current = setInterval(load, 5000)
+    return () => clearInterval(intervalRef.current)
+  }, [])
+
+  const fmtRs = (n) => {
+    if (n == null) return '—'
+    const abs = Math.abs(Math.round(n))
+    return (n < 0 ? '−' : '') + '₹' + abs.toLocaleString('en-IN')
+  }
+
+  const fmtDate = (iso) => {
+    if (!iso) return '—'
+    const [, m, d] = iso.split('-')
+    return `${parseInt(d)} ${SHORT_MONTHS[parseInt(m) - 1]}`
+  }
+
+  // Week ends on Tuesday expiry = Wednesday start + 6 days
+  const weekEnd = (wednesdayISO) => {
+    if (!wednesdayISO) return null
+    const d = new Date(wednesdayISO + 'T00:00:00Z')
+    d.setDate(d.getDate() + 6)
+    return d.toISOString().slice(0, 10)
+  }
+
+  if (error) return <div className="an__error">{error}</div>
+  if (!data)  return <div className="an__spinner" style={{ margin: '48px auto' }} />
+
+  const grossPnl   = data.weekCumulPnl ?? 0
+  const pnl        = data.weekNetPnl ?? grossPnl  // net P&L after charges
+  const charges    = data.weekCharges ?? 0
+  const target     = data.weekTarget   ?? 5000
+  const remaining  = data.remaining    ?? target
+  const pct        = target > 0 ? Math.min(100, Math.max(0, Math.round(pnl / target * 100))) : 0
+  const pnlClass   = pnl > 0 ? 'wt__val--pos' : pnl < 0 ? 'wt__val--neg' : ''
+  const remClass   = remaining <= 0 ? 'wt__val--pos' : ''
+
+  const lots     = data.lots ?? 1
+  const nextLots = data.nextWeekLots ?? lots
+
+  let statusText, statusClass
+  if (data.expiryEvalDone) {
+    if (data.inauguralEvalDone) {
+      statusText = `Inaugural week — ${lots} lot${lots > 1 ? 's' : ''} continues next week`
+      statusClass = 'wt__status--ok'
+    } else if (nextLots > lots) {
+      statusText = `Target achieved — adding 1 lot next week (${nextLots} lots)`
+      statusClass = 'wt__status--hit'
+    } else if (pnl < 0) {
+      statusText = `Week ended in loss — dropping to ${nextLots} lot${nextLots > 1 ? 's' : ''} next week`
+      statusClass = 'wt__status--loss'
+    } else {
+      statusText = `Target missed — continuing with ${lots} lot${lots > 1 ? 's' : ''} next week`
+      statusClass = 'wt__status--miss'
+    }
+  } else {
+    if (pnl >= target)      { statusText = 'Target reached'; statusClass = 'wt__status--hit' }
+    else if (pnl < 0)       { statusText = 'Week in loss'; statusClass = 'wt__status--loss' }
+    else if (pct >= 50)     { statusText = 'On track'; statusClass = 'wt__status--ok' }
+    else                    { statusText = 'Below pace'; statusClass = 'wt__status--miss' }
+  }
+
+  const friday = weekEnd(data.weekStartDate)
+
+  return (
+    <div className="wt">
+      <div className="wt__toprow">
+        <div className="wt__weekinfo">
+          Week of {fmtDate(data.weekStartDate)} – {fmtDate(friday)}, {data.weekStartDate?.slice(0, 4) ?? '—'}
+        </div>
+        <div className="wt__level">{lots} Lot{lots > 1 ? 's' : ''} ATM</div>
+      </div>
+
+      <div className="wt__lot-plan">
+        <div className="wt__lot-plan-row">
+          <span className="wt__lot-plan-label">This week</span>
+          <span className="wt__lot-plan-lots">{lots} lot{lots > 1 ? 's' : ''} ATM</span>
+          <span className="wt__lot-plan-daily">₹{(data.dailyTarget ?? 1000).toLocaleString('en-IN')}/day</span>
+        </div>
+        <div className="wt__lot-plan-row">
+          <span className="wt__lot-plan-label">Next week</span>
+          <span className={`wt__lot-plan-lots${nextLots > lots ? ' wt__lot-plan-lots--up' : nextLots < lots ? ' wt__lot-plan-lots--down' : ''}`}>
+            {nextLots} lot{nextLots > 1 ? 's' : ''} ATM
+          </span>
+          <span className="wt__lot-plan-daily">₹{(data.nextWeekDailyTarget ?? data.dailyTarget ?? 1000).toLocaleString('en-IN')}/day</span>
+          {data.expiryEvalDone
+            ? <span className="wt__lot-plan-badge wt__lot-plan-badge--set">confirmed</span>
+            : <span className="wt__lot-plan-badge">pending eval</span>
+          }
+        </div>
+      </div>
+
+      <div className="wt__cards">
+        <div className="wt__card">
+          <div className="wt__card-label">Daily Target</div>
+          <div className="wt__card-val">₹{(data.dailyTarget ?? 1000).toLocaleString('en-IN')}</div>
+        </div>
+        <div className="wt__card">
+          <div className="wt__card-label">Weekly Target</div>
+          <div className="wt__card-val">₹{(target).toLocaleString('en-IN')}</div>
+        </div>
+        <div className="wt__card">
+          <div className="wt__card-label">Lot Size</div>
+          <div className="wt__card-val">{lots} Lot{lots > 1 ? 's' : ''}</div>
+        </div>
+        <div className="wt__card">
+          <div className="wt__card-label">Week P&amp;L (net)</div>
+          <div className={`wt__card-val ${pnlClass}`}>{fmtRs(pnl)}</div>
+          {charges > 0 && <div className="wt__card-sub">gross {fmtRs(grossPnl)} · charges {fmtRs(charges)}</div>}
+        </div>
+        <div className="wt__card">
+          <div className="wt__card-label">Still Needed</div>
+          <div className={`wt__card-val ${remClass}`}>{remaining <= 0 ? 'Target met' : fmtRs(remaining)}</div>
+        </div>
+        <div className="wt__card">
+          <div className="wt__card-label">Current Margin</div>
+          <div className="wt__card-val">{fmtRs(data.lastKiteMargin)}</div>
+        </div>
+      </div>
+
+      <div className="wt__progress-wrap">
+        <div className="wt__progress-bar">
+          <div
+            className={`wt__progress-fill ${pnl < 0 ? 'wt__progress-fill--neg' : ''}`}
+            style={{ width: `${pnl < 0 ? Math.min(100, Math.round(Math.abs(pnl) / target * 100)) : pct}%` }}
+          />
+        </div>
+        <span className="wt__progress-pct">{pnl < 0 ? `-${Math.round(Math.abs(pnl) / target * 100)}%` : `${pct}%`}</span>
+      </div>
+
+      <div className="wt__footer">
+        <span className={`wt__status ${statusClass}`}>{statusText}</span>
+      </div>
+
+      {data.lastKiteMarginTime && (
+        <div className="wt__updated">
+          Last synced: {new Date(data.lastKiteMarginTime).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', second: '2-digit' })} IST
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ── TM Simulation Section ─────────────────────────────────────────────────
+const SL_MODE_OPTIONS = [
+  { value: 'total',   label: '2 SLs per day (total)' },
+  { value: 'split22', label: '2 SLs before 12 PM  +  2 SLs after 12 PM' },
+  { value: 'split21', label: '2 SLs before 12 PM  +  1 SL after 12 PM' },
+]
+
+function fmtSimRs(v) {
+  if (v == null) return '—'
+  const abs = Math.abs(Math.round(v))
+  return (v < 0 ? '-' : '+') + '₹' + abs.toLocaleString('en-IN')
+}
+
+function TMSimulation() {
+  const [simStart,  setSimStart]  = useState('2026-01-01')
+  const [simEnd,    setSimEnd]    = useState('2026-10-23')
+  const [slMode,    setSlMode]    = useState('total')
+  const [loading,   setLoading]   = useState(false)
+  const [error,     setError]     = useState(null)
+  const [data,      setData]      = useState(null)
+  const [showDays,  setShowDays]  = useState(false)
+
+  const run = async () => {
+    if (!simStart || !simEnd || simStart > simEnd) { setError('Select a valid date range.'); return }
+    setLoading(true); setError(null); setData(null)
+    try {
+      const r = await fetch(`/api/simulation/tm-backtest?start=${simStart}&end=${simEnd}&slMode=${slMode}`)
+      const d = await r.json()
+      if (d.error) throw new Error(d.error)
+      setData(d)
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const s = data?.summary
+
+  return (
+    <div className="sim__wrap">
+      <div className="sim__hdr">
+        <span className="sim__title">Target Mode Simulation</span>
+        <span className="sim__badge">
+          PARQUET DATA · {data?.coverageStart?.slice(0,7).replace('-',' ').toUpperCase() ?? 'JAN 2026'} – {data?.coverageEnd?.slice(0,7).replace('-',' ').toUpperCase() ?? 'OCT 2026'}
+        </span>
+      </div>
+
+      {/* Controls */}
+      <div className="sim__controls">
+        <span className="an__label">From</span>
+        <input type="date" className="an__dateinput" value={simStart}
+          min="2026-01-01" max={simEnd}
+          onChange={e => { setSimStart(e.target.value); setData(null); setError(null) }} />
+        <span className="an__label">To</span>
+        <input type="date" className="an__dateinput" value={simEnd}
+          min={simStart} max="2026-10-23"
+          onChange={e => { setSimEnd(e.target.value); setData(null); setError(null) }} />
+        <div className="sim__sl-group">
+          {SL_MODE_OPTIONS.map(opt => (
+            <label key={opt.value} className={`sim__sl-opt${slMode === opt.value ? ' sim__sl-opt--on' : ''}`}>
+              <input type="radio" name="simSlMode" value={opt.value}
+                checked={slMode === opt.value}
+                onChange={() => { setSlMode(opt.value); setData(null); setError(null) }} />
+              <span>{opt.label}</span>
+            </label>
+          ))}
+        </div>
+        <button className="an__btn" onClick={run} disabled={loading}>
+          {loading ? <><span className="an__spinner" /> Running…</> : 'RUN'}
+        </button>
+      </div>
+
+      {error && <div className="an__error">{error}</div>}
+      {!data && !loading && !error && (
+        <div className="an__empty">
+          Select a date range within Jan–Sep 2026, choose an SL mode, and click RUN.<br />
+          Uses real NIFTY 1-min + actual options premiums (parquet). Dynamic lot sizing + mid-week protection included.
+        </div>
+      )}
+      {loading && <div className="an__empty">Running backtest…</div>}
+
+      {data && s && (
+        <>
+          {/* Summary cards */}
+          <div className="sim__summary">
+            {[
+              { lbl: 'Total P&L',       val: fmtSimRs(s.totalPnl),      cls: s.totalPnl >= 0 ? 'sim__card--up' : 'sim__card--dn' },
+              { lbl: 'Win Rate',         val: `${s.winRate}%  (${s.wins}W/${s.losses}L)`, cls: '' },
+              { lbl: 'Profit Factor',    val: s.profitFactor ?? '—',     cls: '' },
+              { lbl: 'Avg Win',          val: fmtSimRs(s.avgWin),        cls: 'sim__card--up' },
+              { lbl: 'Avg Loss',         val: fmtSimRs(s.avgLoss),       cls: 'sim__card--dn' },
+              { lbl: 'Best Day',         val: fmtSimRs(s.bestDay),       cls: 'sim__card--up' },
+              { lbl: 'Worst Day',        val: fmtSimRs(s.worstDay),      cls: 'sim__card--dn' },
+              { lbl: 'Peak Lots',        val: s.peakLots,                cls: '' },
+              { lbl: 'Non-Expiry P&L',   val: fmtSimRs(s.nonExpiryPnl), cls: s.nonExpiryPnl >= 0 ? 'sim__card--up' : 'sim__card--dn' },
+              { lbl: 'Expiry P&L',       val: `${fmtSimRs(s.expiryPnl)} (${s.expiryW}W/${s.expiryL}L)`, cls: s.expiryPnl >= 0 ? 'sim__card--up' : 'sim__card--dn' },
+            ].map(({ lbl, val, cls }) => (
+              <div key={lbl} className={`sim__card ${cls}`}>
+                <div className="sim__card-lbl">{lbl}</div>
+                <div className="sim__card-val">{val}</div>
+              </div>
+            ))}
+          </div>
+
+          {/* Lot breakdown */}
+          {s.lotDist && (
+            <div className="sim__lot-dist">
+              <span className="sim__lot-hdr">Lot Breakdown</span>
+              {Object.entries(s.lotDist).map(([lot, { days, pnl }]) => (
+                <span key={lot} className="sim__lot-item">
+                  <span className="sim__lot-n">{lot}L</span>
+                  <span className="sim__lot-days">{days}d</span>
+                  <span className={`sim__lot-pnl ${pnl >= 0 ? 'sim__card--up' : 'sim__card--dn'}`}>{fmtSimRs(pnl)}</span>
+                </span>
+              ))}
+            </div>
+          )}
+
+          {/* Monthly breakdown */}
+          {data.monthly?.length > 0 && (
+            <div className="sim__monthly">
+              <div className="sim__section-hdr">Monthly Breakdown</div>
+              <table className="sim__tbl">
+                <thead>
+                  <tr><th>Month</th><th className="sim__r">Days</th><th className="sim__r">Trades</th><th className="sim__r">P&L</th><th className="sim__r">W</th><th className="sim__r">L</th></tr>
+                </thead>
+                <tbody>
+                  {data.monthly.map(m => (
+                    <tr key={m.month} className={m.pnl >= 0 ? 'sim__row--up' : 'sim__row--dn'}>
+                      <td>{m.month}</td>
+                      <td className="sim__r">{m.days}</td>
+                      <td className="sim__r">{m.trades}</td>
+                      <td className={`sim__r sim__bold ${m.pnl >= 0 ? 'sim__card--up' : 'sim__card--dn'}`}>{fmtSimRs(m.pnl)}</td>
+                      <td className="sim__r sim__card--up">{m.wins}</td>
+                      <td className="sim__r sim__card--dn">{m.losses}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* Weekly breakdown */}
+          {data.weeks?.length > 0 && (
+            <div className="sim__monthly">
+              <div className="sim__section-hdr">Weekly Breakdown</div>
+              <table className="sim__tbl">
+                <thead>
+                  <tr>
+                    <th>Wk</th><th>Expiry</th>
+                    <th className="sim__r">Lots</th><th className="sim__r">Threshold</th>
+                    <th className="sim__r">Week P&L</th>
+                    <th className="sim__r">Prot</th><th className="sim__r">Next Lots</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.weeks.map(w => (
+                    <tr key={w.week} className={w.weekPnl >= 0 ? 'sim__row--up' : 'sim__row--dn'}>
+                      <td>{w.week}</td>
+                      <td>{w.expiry || '—'}</td>
+                      <td className="sim__r">{w.lots}</td>
+                      <td className="sim__r">+{(w.threshold ?? 0).toLocaleString('en-IN')}</td>
+                      <td className={`sim__r sim__bold ${w.weekPnl >= 0 ? 'sim__card--up' : 'sim__card--dn'}`}>{fmtSimRs(w.weekPnl)}</td>
+                      <td className="sim__r">{w.protected ? <span className="sim__prot-badge">P</span> : ''}</td>
+                      <td className="sim__r">{w.nextLots}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* Day-by-day table */}
+          <div className="sim__monthly">
+            <div className="sim__section-hdr" style={{ cursor: 'pointer' }} onClick={() => setShowDays(d => !d)}>
+              Day-by-Day Results {showDays ? '▲' : '▼'}
+            </div>
+            {showDays && (
+              <table className="sim__tbl sim__tbl--days">
+                <thead>
+                  <tr>
+                    <th>Date</th><th>E</th><th className="sim__r">Lots</th>
+                    <th className="sim__r">SL</th><th className="sim__r">P&L</th>
+                    <th>Trades</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(data.days ?? []).map(r => (
+                    <tr key={r.date} className={`${r.isExpiry ? 'sim__row--expiry' : ''} ${r.totalPnl >= 0 ? 'sim__row--up' : 'sim__row--dn'}`}>
+                      <td className="sim__mono">{r.date}</td>
+                      <td>{r.isExpiry ? <span className="sim__exp-badge">E</span> : ''}</td>
+                      <td className="sim__r">{r.lots}</td>
+                      <td className="sim__r sim__mono">
+                        {slMode === 'total'
+                          ? r.slCount
+                          : `${r.slAm}+${r.slPm}`}
+                      </td>
+                      <td className={`sim__r sim__bold ${r.totalPnl >= 0 ? 'sim__card--up' : 'sim__card--dn'}`}>
+                        {fmtSimRs(r.totalPnl)}
+                      </td>
+                      <td className="sim__trades-cell">
+                        {(r.trades ?? []).map((t, i) => (
+                          <span key={i} className={`sim__trade-chip sim__trade-chip--${t.type.toLowerCase()}`}>
+                            {t.type}@{Math.round(t.entrySpot)} [{t.session}]
+                            {' '}{t.entryPrem.toFixed(1)}&rarr;{t.exitPrem.toFixed(1)}
+                            {' '}<span className={t.pnl >= 0 ? 'sim__card--up' : 'sim__card--dn'}>{t.reason}</span>
+                          </span>
+                        ))}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
 export default function Analysis() {
-  const [subTab, setSubTab] = useState('pdhl')
+  const [subTab, setSubTab] = useState('options')
 
   return (
     <div className="an">
@@ -3122,12 +4191,19 @@ export default function Analysis() {
           >
             Chart View
           </button>
+          <button
+            className={`an__subtab${subTab === 'weekly' ? ' an__subtab--active' : ''}`}
+            onClick={() => setSubTab('weekly')}
+          >
+            Weekly Target
+          </button>
         </div>
       </div>
 
       {subTab === 'pdhl'    && <PDHLAnalysis />}
-      {subTab === 'options' && <OptionsPnL />}
+      {subTab === 'options' && <><OptionsPnL /><TMSimulation /></>}
       {subTab === 'chart'   && <ChartView />}
+      {subTab === 'weekly'  && <WeeklyTracker />}
     </div>
   )
 }

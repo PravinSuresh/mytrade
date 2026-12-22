@@ -956,7 +956,20 @@
   text-align: right;
 }
 
+.position-actions {
+  display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between;
+  gap:10px; padding:12px; margin:10px 0; border:1px solid #354157;
+  background:#101824; color:#dbe4f4; border-radius:9px; font-size:14px; line-height:1.55;
+}
+.position-buttons { display:flex; gap:10px; }
+.position-buttons button {
+  flex:1; min-height:46px; min-width:90px; border-radius:8px; font-weight:750;
+  cursor:pointer; color:#ffbdc4; background:#491b25; border:1px solid #ee6575;
+}
+.position-buttons button[aria-pressed] { color:#ffdf97; background:#362910; border-color:#d8a849; }
+.position-buttons button:disabled { opacity:.6; cursor:default; }
 @media (max-width:760px) {
+  .position-buttons { width:100%; }
   .app .tab-bar { align-items:center; justify-content:space-between; gap:6px; padding:10px 12px; }
   .app .zerodha-status { margin:0; padding:0; gap:4px; }
   .app .z-dot,.an .an__title { display:none; }

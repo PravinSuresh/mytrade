@@ -2,7 +2,7 @@ import {sizeATM,validLots,marginLots} from './lotSizing.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {newDay, dailyLevels, observe, protect, entry, finish, blocked, since} from './ch.js'
-import {controller,entryEnabled,autoChoice,autoDecision} from './chExecution.js'
+import {controller,entryEnabled,autoChoice,autoDecision,holdMetrics} from './chExecution.js'
 
 const date = '2026-12-21'
 const at = time => Date.parse(date+'T'+time+'+05:30')
@@ -337,6 +337,201 @@ test('stale and out of order ticks cannot activate a level',async()=>{
   await m.tick('09:17',25000)
   await m.e.tick({price:25040,at:at('09:16:59')})
   assert.equal(m.orders.length,0)
+})
+function quote(m,price) {
+  const snapshot=m.io.snapshot
+  m.io.snapshot=t=>{
+    const book=snapshot(t)
+    book.positions[0].last_price=price
+    return book
+  }
+}
+test('strict per-position HOLD thresholds and unavailable prices',()=>{
+  const t={entryPremium:100,confirmedQty:65}
+  for(const expiry of [true,false]){
+    const last_price=expiry?120:110
+    assert.equal(holdMetrics(t,{quantity:65,last_price},expiry).eligible,false)
+    assert.equal(holdMetrics(t,{quantity:65,last_price:last_price+0.05},expiry).eligible,true)
+    assert.equal(holdMetrics(t,null,expiry).eligible,false)
+  }
+})
+test('HOLD persists and ignores locks until CE entry touch, without reversal',async()=>{
+  const m=await active()
+  quote(m,115)
+  await m.tick('09:16:03',25070)
+  assert.equal(await m.e.setHold(m.s.trade,true,false),true)
+  m.restart()
+  await m.tick('09:17',25150)
+  await m.tick('09:17:01',25020)
+  assert.equal(m.s.trade.stage,1)
+  assert.equal(m.orders.length,1)
+  await m.tick('09:17:02',25015)
+  assert.equal(m.s.exit.reason,'hold_entry')
+  m.fill()
+  await m.beat('09:17:04')
+  assert.equal(m.s.trade,null)
+  assert.equal(m.orders.length,2)
+})
+test('LEAVE requires profit and restores previous lock',async()=>{
+  const m=await active()
+  quote(m,121)
+  await m.tick('09:16:03',25070)
+  assert.equal(await m.e.setHold(m.s.trade,true,true),true)
+  quote(m,120)
+  assert.equal(await m.e.setHold(m.s.trade,false,true),false)
+  assert.equal(m.s.trade.held,true)
+  quote(m,122)
+  assert.equal(await m.e.setHold(m.s.trade,false,true),true)
+  assert.equal(m.orders.length,1)
+  await m.tick('09:17',25040)
+  assert.equal(m.s.exit.reason,'lock_profit')
+})
+test('manual PE returns to entry, SELL and EOD override HOLD',async()=>{
+  for(const reason of ['hold_entry','manual','eod']){
+    const m=await active()
+    Object.assign(m.s.trade,{manualPosition:true,type:'PE'})
+    quote(m,115)
+    await m.tick('09:16:03',24980)
+    assert.equal(await m.e.setHold(m.s.trade,true,false),true)
+    if(reason==='manual') await m.e.manual()
+    else if(reason==='eod') await m.beat('15:15')
+    else await m.tick('09:17',25016)
+    assert.equal(m.s.exit.reason,reason)
+    assert.equal(m.orders.length,2)
+  }
+})
+test('external Kite close clears held manual position without a sell',async()=>{
+  const m=await active()
+  m.s.trade.manualPosition=true
+  quote(m,115)
+  await m.tick('09:16:03',25030)
+  assert.equal(await m.e.setHold(m.s.trade,true,false),true)
+  m.restart()
+  kiteStop(m)
+  m.fill()
+  await m.beat('09:17')
+  assert.equal(m.s.trade,null)
+  assert.equal(m.orders.length,2)
+  assert.equal(m.s.tradeHistory.at(-1).reason,'external close')
+})
+test('held EOD exit handles a replacement Kite stop without duplicate selling',async()=>{
+  const m=await active()
+  quote(m,115)
+  await m.tick('09:16:03',25030)
+  await m.e.setHold(m.s.trade,true,false)
+  const stop=kiteStop(m)
+  await m.beat('15:15')
+  assert.equal(m.s.exit.cancelStop.id,stop.order_id)
+  assert.equal(m.orders.length,2)
+  stop.status='CANCELLED'
+  await m.beat('15:15:02')
+  assert.equal(m.orders.length,3)
+})
+test('HOLD waits for cancellation before entry exit or accepts an external fill',async()=>{
+  for(const filled of [true,false]){
+    const m=await active(), stop=kiteStop(m)
+    quote(m,115)
+    let count=0
+    m.io.cancel=()=>count++
+    await m.tick('09:16:03',25030)
+    assert.equal(await m.e.setHold(m.s.trade,true,false),true)
+    assert.equal(count,1)
+    await m.tick('09:17',25015)
+    assert.equal(m.orders.length,2)
+    if(filled) m.fill()
+    else stop.status='CANCELLED'
+    await m.beat('09:17:02')
+    assert.equal(m.orders.length,filled?2:3)
+    if(filled) assert.equal(m.s.trade,null)
+  }
+})
+function kiteStop(m) {
+  const o={order_id:'manual',tradingsymbol:m.s.trade.symbol,exchange:'NFO',product:'MIS',
+    variety:'regular',transaction_type:'SELL',order_type:'SL',status:'TRIGGER PENDING',
+    trigger_price:80,quantity:65,filled_quantity:0}
+  m.orders.push(o)
+  return o
+}
+test('Kite stop suppresses initial breach, cancellation uses current spot',async()=>{
+  const m=await active(), o=kiteStop(m)
+  await m.tick('09:17',24980)
+  assert.equal(m.s.status,'active')
+  assert.equal(m.s.trade.kiteStopId,o.order_id)
+  await m.tick('09:17:02',25015)
+  o.status='CANCELLED'
+  await m.beat('09:17:03')
+  assert.equal(m.orders.length,2)
+  assert.equal(m.s.trade.kiteStopId,undefined)
+  await m.tick('09:17:04',24980)
+  assert.equal(m.orders.length,3)
+  assert.equal(m.s.exit.reason,'sl')
+})
+test('cancelling below initial stop rechecks fresh spot immediately',async()=>{
+  const m=await active(), o=kiteStop(m)
+  await m.beat('09:17')
+  await m.tick('09:17:01',24980)
+  o.status='CANCELLED'
+  await m.beat('09:17:02')
+  assert.equal(m.orders.length,3)
+  assert.equal(m.s.exit.reason,'sl')
+})
+test('missing or cancelling Kite stop does not imply a cancelled order',async()=>{
+  const m=await active(), o=kiteStop(m)
+  await m.beat('09:17')
+  m.orders.pop()
+  await m.tick('09:17:01',24980)
+  assert.match(m.s.fault,/unconfirmed/)
+  assert.equal(m.orders.length,1)
+  m.orders.push(o)
+  o.status='CANCEL PENDING'
+  await m.beat('09:17:02')
+  assert.equal(m.orders.length,2)
+  o.status='CANCELLED'
+  await m.beat('09:17:03')
+  assert.equal(m.orders.length,3)
+  assert.equal(m.s.fault,null)
+})
+test('profit lock cancels only once and needs explicit zero-fill confirmation',async()=>{
+  const m=await active(), o=kiteStop(m), cancelled=[]
+  m.io.cancel=x=>cancelled.push(x.order_id)
+  await m.beat('09:17')
+  await m.tick('09:17:01',25070)
+  assert.equal(m.s.trade.stage,1)
+  await m.tick('09:17:02',25040)
+  assert.equal(m.s.exit.reason,'lock_profit')
+  await m.beat('09:17:03')
+  assert.deepEqual(cancelled,['manual'])
+  m.orders.pop()
+  await m.beat('09:17:04')
+  assert.equal(m.orders.length,1)
+  m.orders.push(o)
+  o.status='CANCELLED'
+  await m.beat('09:17:05')
+  assert.equal(m.orders.length,3)
+  assert.equal(m.orders.at(-1).transaction_type,'SELL')
+})
+test('Kite fill during cancellation closes externally without a second sell',async()=>{
+  const m=await active()
+  kiteStop(m)
+  await m.tick('09:17',25070)
+  await m.tick('09:17:02',25040)
+  m.fill()
+  await m.beat('09:17:04')
+  assert.equal(m.orders.length,2)
+  assert.equal(m.s.tradeHistory.at(-1).reason,'external close')
+})
+test('partial or triggered stop is never automatically cancelled',async()=>{
+  for(const change of [{quantity:32},{status:'OPEN'},{product:'NRML'}]){
+    const m=await active()
+    Object.assign(kiteStop(m),change)
+    let count=0
+    m.io.cancel=()=>count++
+    await m.tick('09:17',25070)
+    await m.tick('09:17:02',25040)
+    assert.equal(count,0)
+    assert.match(m.s.fault,/GTT/)
+    assert.equal(m.orders.length,2)
+  }
 })
 test('GTT conflict blocks duplicate exit and reversal',async()=>{
   const m=await active()

@@ -1,7 +1,28 @@
-import {targetModeConfig as c, clock, dateIST, advance, blocked, observe, finish} from './ch.js'
+import {targetModeConfig as c, clock, dateIST, advance, blocked, observe, finish, protect} from './ch.js'
 
 const terminal = o => ['COMPLETE','REJECTED','CANCELLED'].includes(o.status)
 const conflict = 'Broker position or orders require review'
+const orderConflict = 'Broker orders or GTT on position. Manual review required'
+const unknownStop = 'Kite stop status unconfirmed. Check broker'
+
+export function holdMetrics(t,position,expiry) {
+  const threshold = expiry ? 20 : 10
+  const qty = t.confirmedQty
+  const entry = t.entryPremium
+  const price = position?.last_price
+  if (!(qty > 0 && entry > 0 && price > 0 && position.quantity === qty))
+    return {threshold,eligible:false}
+  const capital = Math.round(entry * qty * 100)
+  const profit = Math.round((price - entry) * qty * 100)
+  return {threshold,pnl:profit/100,percent:profit*100/capital,eligible:profit*100 > threshold*capital}
+}
+
+function pendingStop(o,t,net) {
+  return net > 0 && net === t.qty && o.status === 'TRIGGER PENDING' &&
+    o.exchange === 'NFO' && o.variety === 'regular' && o.product === t.product &&
+    o.transaction_type === 'SELL' && ['SL','SL-M'].includes(o.order_type) &&
+    o.quantity === net && o.filled_quantity === 0 && o.trigger_price > 0
+}
 
 // Each controller owns one trade. Price observation is synchronous, including while
 // a broker call is outstanding. Only the serialized worker may submit an order.
@@ -24,6 +45,7 @@ export function entryEnabled(paper, live, weeklyReady) {
 export function controller(s, io) {
   const {now,log,save} = io
   let busy = null, nextCheck = 0
+  let holdCommand = null
   function persist() {
     try { save(s) }
     catch { s.fault = 'State write failed'; log('state failure'); throw Error(s.fault) }
@@ -96,6 +118,7 @@ export function controller(s, io) {
     if (s.lastTick === t.at && t.price === s.spot) return
     if (clock(now()) >= c.squareOffTime) return heartbeat()
     const action = observe(s,t,log,io.enabled() && !io.occupied())
+    if (action?.reason === 'sl' && s.trade?.kiteStopId) return pump()
     if (action?.reason) requestExit(action.reason,action.at,action.price)
     else if (action) start(action)
     persist()
@@ -217,10 +240,85 @@ export function controller(s, io) {
       if (reversal && allowed(reversal)) { start(reversal); return reconcile() }
       return
     }
+    const same = outstanding.filter(o=>o.tradingsymbol===t.symbol)
+    const gtt = protectedSymbols.includes(t.symbol)
+    const stop = !gtt && same.length === 1 && pendingStop(same[0],t,net) ? same[0] : null
+    if (t.holdCancel) {
+      const previous = orders.find(o=>o.order_id===t.holdCancel.id)
+      if (previous?.status !== 'CANCELLED' || previous.filled_quantity !== 0) {
+        if (now()-t.holdCancel.at >= c.orderTimeoutMs) fail(unknownStop)
+        return
+      }
+      delete t.holdCancel
+      delete t.kiteStopId
+      if (s.fault === unknownStop) s.fault = null
+      persist()
+    }
+    if (holdCommand && !s.exit && s.status === 'active' && !s.fault &&
+        clock(now()) < c.squareOffTime && dateIST(now()) === s.date &&
+        holdMetrics(t,matching[0],holdCommand.expiry).eligible &&
+        !gtt && (!same.length || stop) && (!t.kiteStopId || stop || orders.some(o=>
+          o.order_id === t.kiteStopId && o.status === 'CANCELLED' && !o.filled_quantity))) {
+      t.held = holdCommand.value
+      holdCommand.applied = true
+      log(t.held ? 'hold activated' : 'hold released',{symbol:t.symbol})
+      if (t.held && stop) t.holdCancel = {id:stop.order_id,at:now()}
+      persist()
+      if (t.held && fresh() && protect(t,s.spot,log)) requestExit('hold_entry')
+      if (t.holdCancel) {
+        await io.cancel(stop)
+        return
+      }
+    }
+    if (t.kiteStopId && !s.exit?.cancelStop) {
+      const previous = orders.find(o=>o.order_id===t.kiteStopId)
+      if (!previous || previous.filled_quantity !== 0 || previous.status === 'COMPLETE')
+        return fail(unknownStop)
+      if (s.fault === unknownStop) { s.fault = null; persist() }
+      // Keep the ID through trigger, modification and cancellation transitions.
+      if (!terminal(previous) && !stop) return fail(orderConflict)
+      if (s.fault === orderConflict && !s.exit) { s.fault = null; persist() }
+    }
+    // A successful DELETE only acknowledges the request. Recheck both books before selling.
+    if (s.exit?.cancelStop) {
+      const {id,at} = s.exit.cancelStop
+      const previous = orders.find(o=>o.order_id===id)
+      if (previous?.status !== 'CANCELLED' || previous.filled_quantity !== 0) {
+        if (now()-at >= c.orderTimeoutMs) fail('Kite stop cancellation unconfirmed. Check broker')
+        return
+      }
+      delete s.exit.cancelStop
+      if (s.fault === 'Kite stop cancellation unconfirmed. Check broker') s.fault = null
+      persist()
+    }
+    if (stop && (!s.exit || s.exit.reason === 'sl')) {
+      // The first breach can arrive before the first snapshot showing the Kite stop.
+      if (s.exit || t.kiteStopId !== stop.order_id) {
+        t.kiteStopId = stop.order_id
+        s.exit = null
+        s.status = 'active'
+        if (s.fault === orderConflict) s.fault = null
+        log('initial SL paused',{id:t.kiteStopId})
+        persist()
+      }
+      return
+    }
+    if (t.kiteStopId && !stop) {
+      delete t.kiteStopId
+      log('initial SL resumed')
+      if (!s.exit && fresh() && protect(t,s.spot,log) === 'sl') requestExit('sl',s.lastTick,s.spot)
+      persist()
+    }
     if (s.exit) {
       if (!net) return drop('Cancelled before submission')
-      if (outstanding.some(o=>o.tradingsymbol===t.symbol) || protectedSymbols.includes(t.symbol))
-        return fail('Broker orders or GTT on position. Manual review required')
+      if (stop && (s.exit.reason === 'lock_profit' || t.held)) {
+        s.exit.cancelStop = {id:stop.order_id,at:now()}
+        persist()
+        await io.cancel(stop)
+        log('exit requested Kite stop cancellation',{id:stop.order_id,reason:s.exit.reason})
+        return
+      }
+      if (same.length || gtt) return fail(orderConflict)
       if (t.attempts >= c.maxExitAttempts) return fail('Exit retry limit. Manual close required')
       return submit(t,'SELL',net)
     }
@@ -268,5 +366,14 @@ export function controller(s, io) {
     return {...s,blocked:reason || null, morningLeft:Math.max(0,c.maxSLBeforeNoon-s.slCountPreNoon),
       afternoonLeft:Math.max(0,c.maxSLAfterNoon-s.slCountPostNoon)}
   }
-  return {tick,heartbeat,manual,view}
+  async function setHold(t,value,expiry) {
+    if (busy) await busy
+    if (busy || !t || s.trade !== t || s.status !== 'active' || s.pending || s.exit ||
+        !!t.held === value || t.holdCancel || !(t.entrySpot > 0)) return false
+    const cmd = {value,expiry,applied:false}
+    holdCommand = cmd
+    try { await pump(true); return cmd.applied }
+    finally { holdCommand = null }
+  }
+  return {tick,heartbeat,manual,view,setHold}
 }

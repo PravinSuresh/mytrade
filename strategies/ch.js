@@ -109,6 +109,8 @@ export function entry(s, type, spot, at, reversal = false) {
 
 export function protect(t, price, log) {
   const sign = t.type === 'CE' ? 1 : -1
+  if (t.held) return (price - t.entrySpot) * sign <= 0 ? 'hold_entry' : undefined
+  if (t.manualPosition) return
   const move = clean((price - t.entrySpot) * sign)
   if (t.expiry ? c.profitLockOnExpiry : c.profitLockOnNonExpiry) {
     const stage = move >= clean(pct(t.entrySpot,c.secondProfitTriggerPercentage)) ? 2

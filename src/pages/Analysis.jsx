@@ -58,6 +58,31 @@ function PaperTrades({paper, readOnly}) {
   </section>
 }
 
+function PositionActions({data,saving,update}) {
+  if (!data?.connected || data.readOnly) return null
+  return data.controls?.map(p=>{
+    const {source,symbol,product,at,qty} = p
+    const act = action=>update('position-action',{action,source,symbol,product,at,qty})
+    const active = p.status === 'active'
+    const leave = p.held && p.eligible
+    return <div className="position-actions" key={[source,symbol,product,at].join('-')}>
+      <div><strong>{symbol} · {product}</strong> · {qty} qty · {source.toUpperCase()}
+        <div className={p.pnl >= 0 ? 'gain' : 'loss'}>
+          {p.percent == null ? 'Waiting for Kite price' : fmtRs(p.pnl)+' ('+p.percent.toFixed(2)+'%)'}
+        </div>
+        {p.held && <div>HOLD active · NIFTY exit {fmtLevel(p.entrySpot)}</div>}
+        {p.cancelling && <div>Waiting for Kite stop cancellation</div>}
+        {p.fault && <div role="alert">{p.fault}</div>}
+      </div>
+      {active ? <div className="position-buttons">
+        <button disabled={saving} onClick={()=>act('sell')}>SELL</button>
+        {(p.eligible || p.held) && <button disabled={saving || !p.eligible || p.cancelling}
+          aria-pressed={p.held} onClick={()=>act(leave?'leave':'hold')}>{leave?'LEAVE':'HOLD'}</button>}
+      </div> : <strong>{p.status}</strong>}
+    </div>
+  })
+}
+
 function MobileOptions({data, saving, toggle, update, error, controls}) {
   const bot = data?.tm?.trade
   const active = bot ?? data?.trade
@@ -84,6 +109,7 @@ function MobileOptions({data, saving, toggle, update, error, controls}) {
       </div>
       {(error || data?.autoError || data?.tm?.fault) && <div role="alert" className="an__error">
         {error || data.tm?.fault || 'AUTO disabled. Check server storage.'}</div>}
+      <PositionActions data={data} saving={saving} update={update}/>
       {data?.connected && !enabled && !active
         ? <PaperTrades paper={data.paper} readOnly={data.readOnly}/>
         : <div className="mob-result">
@@ -93,7 +119,7 @@ function MobileOptions({data, saving, toggle, update, error, controls}) {
             <strong>{fmtRs(pnl)}</strong>
           </div>
           {active && <><span>{active.symbol ?? active.type} · {status?.replaceAll('_',' ')}</span>
-            {status === 'active' && !data.readOnly && <button className="mob-sell" disabled={locked} onClick={sell}>SELL</button>}
+            {status === 'active' && !data.readOnly && (!bot || !data.controls) && <button className="mob-sell" disabled={locked} onClick={sell}>SELL</button>}
           </>}
         </div>}
       <h2>Session Trades</h2>
@@ -156,6 +182,11 @@ function OptionsPnL({mobile,controls,hidden}) {
       })
       const d = await r.json()
       if (!r.ok || d.error) throw Error(d.error || 'Request failed')
+      if (path === 'position-action') {
+        const refresh = await fetch('/api/live/pdhl-state')
+        if (!refresh.ok) throw Error('Refresh failed. Check Kite.')
+        setLiveData(await refresh.json())
+      }
       if (path === 'pdhl-enable' || path === 'lots') setLiveData(prev => ({...prev, ...d}))
     } catch(e) { setLiveErr(e.message) }
     finally { revision.current++; setSaving(false) }
@@ -203,6 +234,7 @@ function OptionsPnL({mobile,controls,hidden}) {
         <div className="an__error">Unavailable: {liveData.unavailable.join(', ')}</div>
       )}
       {liveErr && <div className="an__error">{liveErr}</div>}
+      <PositionActions data={liveData} saving={saving} update={update}/>
       {liveData && (
         <>
           {/* ─ Market overview ─ */}
@@ -443,7 +475,7 @@ function OptionsPnL({mobile,controls,hidden}) {
             <span className="an__gg-title">Target Mode · {tm.strategy}</span>
             <strong>{tm.status.toUpperCase()}</strong>
             <span>{tm.phase ?? 'Pre-market'} · {tm.opening ?? 'Awaiting open'}</span>
-            {t && <button className="an__live-close-btn" disabled={tmCloseLoading} onClick={closeTmTrade}>
+            {t && !liveData.controls && <button className="an__live-close-btn" disabled={tmCloseLoading} onClick={closeTmTrade}>
               {tmCloseLoading ? 'Checking…' : 'Close'}
             </button>}
           </div>

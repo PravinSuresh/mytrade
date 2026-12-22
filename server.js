@@ -1,7 +1,7 @@
 import { sessionTrades } from './strategies/sessionTrades.js'
 ﻿import { validLots, sizeATM, marginLots } from './strategies/lotSizing.js'
 import { targetModeConfig as ch, dailyLevels, newDay, since, clock, dateIST, ist } from './strategies/ch.js'
-import { controller, entryEnabled, autoChoice, autoDecision } from './strategies/chExecution.js'
+import { controller, entryEnabled, autoChoice, autoDecision, holdMetrics } from './strategies/chExecution.js'
 import dns from 'dns'
 dns.setDefaultResultOrder('ipv4first')
 
@@ -4760,6 +4760,27 @@ let _tmPaperState = newDay(null)
 
 let _manualTrades     = []    // { symbol, type, netQty, entryPrem, entrySpot, product, mode, slLevel, slPrem, targetPrem, peakFavorableMove, lockedPts, openedAt }
 let _manualTradesDate = null
+const manualFile = path.join(__dirname,'manual_positions.json')
+const manualEngines = new WeakMap()
+function saveManual() {
+  const trades = _manualTrades.filter(t=>t.state?.trade && (t.state.trade.held || t.state.exit || t.state.pending))
+  fs.writeFileSync(manualFile+'.tmp',JSON.stringify({date:_manualTradesDate,trades}))
+  fs.renameSync(manualFile+'.tmp',manualFile)
+}
+function manualEngine(t) {
+  if (!manualEngines.has(t)) manualEngines.set(t,makeCH(t.state,false,saveManual))
+  return manualEngines.get(t)
+}
+function manualControlled(t) {
+  return t.busy || t.state?.trade?.held || t.state?.exit || t.state?.pending || t.state?.dayDone
+}
+function manualDay(today) {
+  if (_manualTradesDate === today) return
+  const saved = fs.existsSync(manualFile) ? JSON.parse(fs.readFileSync(manualFile,'utf8')) : null
+  _manualTrades = saved?.date === today ? saved.trades : []
+  for (const t of _manualTrades) delete t.busy
+  _manualTradesDate = today
+}
 
 function atmNewDay(today) {
   _atmState = {
@@ -4982,7 +5003,7 @@ async function brokerBook() {
       .map(g=>g.condition.tradingsymbol)}
 }
 
-function makeCH(s,paper) {
+function makeCH(s,paper,saveOverride) {
   const file = paper ? TM_PAPER_DAY_STATE_FILE : TM_DAY_STATE_FILE
   const log = (event,fields) => auditCH(event,{paper,...fields})
   const enabled = () => entryEnabled(paper, _pdhlLiveState,
@@ -4994,6 +5015,7 @@ function makeCH(s,paper) {
     occupied:() => !paper && otherBusy(), freeze:OPT_FREEZE,
     tag:() => 'ch'+crypto.randomBytes(8).toString('hex'),
     save(state) {
+      if (saveOverride) return saveOverride()
       fs.writeFileSync(file+'.tmp',JSON.stringify(state))
       fs.renameSync(file+'.tmp',file)
     },
@@ -5131,6 +5153,15 @@ function driveCH(tick) {
   if (!getAccessToken()) return
   ensureCH(date)
   syncAuto(date,tick)
+  try { manualDay(date) } catch { auditCH('manual state unreadable') }
+  for (const t of _manualTrades) {
+    if (!t.state?.trade || !(t.state.trade.held || t.state.exit || t.state.pending)) continue
+    const engine = manualEngine(t)
+    try {
+      const result = tick ? engine.tick({...tick,live:true}) : engine.heartbeat()
+      result?.catch(()=>auditCH('manual worker error'))
+    } catch { auditCH('manual state error') }
+  }
   for (const [state,engine] of [[_tmState,liveCH],[_tmPaperState,paperCH]]) {
     if (state.invalid || (!state.trade && state.dayDone) || (engine === liveCH && !state.trade && !_pdhlLiveState.targetMode)) continue
     try {
@@ -7266,7 +7297,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
     // Detects manual NIFTY option positions and applies zone or far-mode rules.
     // Detection requires AUTO on; monitoring runs regardless of AUTO state.
     if (_pdhlLiveState.targetMode && niftyLtp != null && _istMins >= 555 && _istMins < 930) {
-      if (_manualTradesDate !== today) { _manualTrades = []; _manualTradesDate = today }
+      manualDay(today)
 
       // Phase A: detect new manual positions (always runs — observation only)
       {
@@ -7280,11 +7311,11 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
           if ([autoSymbol,_pdhlLiveState.trade?.symbol,_gapGoState.trade?.symbol,_atmState.trade?.symbol].includes(sym)) continue
           // Skip for 30 s after auto-close: Kite position snapshot may still show the trade open
           if (sym === _tmState.lastClosedSymbol && Date.now() - (_tmState.lastClosedAt ?? 0) < 30000) continue
-          if (_manualTrades.some(t => t.symbol === sym)) continue
+          if (_manualTrades.some(t => t.symbol === sym && t.product === pos.product)) continue
           const netQty = pos.day_buy_quantity - pos.day_sell_quantity
           if (netQty <= 0) continue
 
-          const entryPrem = parseFloat((pos.average_buy_price || 0).toFixed(2))
+          const entryPrem = parseFloat((pos.average_price || pos.buy_price || pos.average_buy_price || 0).toFixed(2))
           const entrySpot = niftyLtp
           const product   = pos.product || 'MIS'
           const isInZone = _tmState.zones.some(z => entrySpot >= z.lower && entrySpot <= z.upper)
@@ -7304,7 +7335,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
           }
 
           _manualTrades.push({
-            symbol: sym, type, netQty, entryPrem, entrySpot, product, mode,
+            symbol: sym, type, netQty, entryPrem, entrySpot, product, mode, at:Date.now(),
             slLevel, slPrem, targetPrem, peakFavorableMove: 0, lockedPts: 0,
             managing: _pdhlLiveState.enabled,  // true if AUTO was already on at detection
             openedAt: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' }),
@@ -7318,22 +7349,33 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
         let t = _manualTrades[i]
 
         // Activate management the first tick AUTO is on — stays active permanently after that
-        if (!t.managing && _pdhlLiveState.enabled) {
+        if (t.busy) continue
+        if (!manualControlled(t) && !t.managing && _pdhlLiveState.enabled) {
           t = { ...t, managing: true }
           _manualTrades[i] = t
           console.log(`[mt] management activated: ${t.symbol} entrySpot=${t.entrySpot} mode=${t.mode} sl=${t.slLevel ?? t.slPrem}`)
         }
 
-        const pos    = dayPos.find(p => p.tradingsymbol === t.symbol)
+        const pos    = dayPos.find(p => p.tradingsymbol === t.symbol && p.product === t.product)
         if (!pos) continue
         const netQty = pos.day_buy_quantity - pos.day_sell_quantity
         if (netQty <= 0) {
           const closedPnl = Math.round(pos.pnl ?? 0)
           console.log(`[mt] external close: ${t.symbol} pnl=${closedPnl} (weekly P&L tracked via Kite sync)`)
           _manualTrades.splice(i, 1)
+          saveManual()
           continue
         }
 
+        if (manualControlled(t)) {
+          // A REST spot quote backs up HOLD monitoring when the ticker is stale.
+          if (t.state?.trade?.held && !t.state.exit && Date.now()-t.state.lastTick > ch.maxTickAgeMs) {
+            manualEngine(t).tick({price:niftyLtp,at:Date.now()})?.catch(()=>auditCH('manual worker error'))
+          }
+          continue
+        }
+        t.netQty = netQty
+        if (pos.average_price > 0) t.entryPrem = pos.average_price
         // No server action until management is activated
         if (!t.managing) continue
 
@@ -7380,11 +7422,14 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
 
         if (exitReason) {
           try {
-            await pdhlSellPosition(t.symbol, netQty, isExpiry)
+            t.busy = true
+            await pdhlSellPosition(t.symbol, netQty, isExpiry,t.product)
             console.log(`[mt] closed ${t.type} ${t.symbol} reason=${exitReason} pnl=${Math.round(livePnl)} (weekly P&L tracked via Kite sync)`)
             _manualTrades.splice(i, 1)
+            saveManual()
             bustFundsCache(); bustDayActivityCache()
           } catch (e) {
+            delete t.busy
             console.error(`[mt] close error ${t.symbol}:`, e.message)
           }
         }
@@ -7882,7 +7927,22 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
         if (_nssBelowR.length > 0) { nextDayHistBelow = _nssBelowR[_nssBelowR.length - 1].level; nextDayHistBelowDate = _nssBelowR[_nssBelowR.length - 1].date }
       }
     }
+    const controls = []
+    function addControl(t,source,status,fault) {
+      const position = posR.value?.data?.net?.find(p=>p.tradingsymbol===t.symbol && p.product===t.product)
+      if (position?.quantity === 0) return
+      controls.push({source,status,fault,symbol:t.symbol,at:t.at,product:t.product,
+        entrySpot:t.entrySpot,qty:t.confirmedQty,held:!!t.held,cancelling:!!t.holdCancel,
+        ...holdMetrics(t,position,isExpiry)})
+    }
+    if (_tmState.trade?.confirmedQty) addControl(_tmState.trade,'auto',_tmState.status,_tmState.fault)
+    if (_manualTradesDate === today) for (const t of _manualTrades) {
+      if (t.state?.dayDone && !t.state.trade) continue
+      addControl(t.state?.trade ?? {...t,confirmedQty:t.netQty,entryPremium:t.entryPrem},
+        'manual',t.state?.status ?? 'active',t.state?.fault)
+    }
     return {
+      controls,
       connected: true, today, pdh, pdl, pdhDate,
       nextDayPdh, nextDayPdl, nextDayDate, nextDayExtraHigh, nextDayExtraLow,
       nextDayHistAbove, nextDayHistAboveDate, nextDayHistBelow, nextDayHistBelowDate,
@@ -8309,6 +8369,54 @@ app.post('/api/live/atm-close', async (req, res) => {
 })
 
 // ── POST /api/live/tm-close ───────────────────────────────────────────
+app.post('/api/live/position-action', async (req,res)=>{
+  if (!getAccessToken()) return res.status(401).json({error:'Not connected'})
+  const {action,source,symbol,product,at,qty} = req.body ?? {}
+  if (!['hold','leave','sell'].includes(action) || !['manual','auto'].includes(source) || !symbol || !at)
+    return res.status(400).json({error:'Invalid position action'})
+  const date = dateIST(Date.now())
+  let manual
+  try {
+    const expiry = await isLiveExpiryDay(date)
+    const matches = t=>t && t.symbol===symbol && t.product===product && t.at===at
+    let engine = liveCH, state = _tmState
+    if (source === 'manual') {
+      const t = _manualTradesDate === date && _manualTrades.find(matches)
+      if (!t || t.busy || t.netQty !== qty || t.state?.dayDone)
+        return res.status(409).json({error:'Manual position changed. Refresh before retrying.'})
+      manual = t
+      t.busy = true
+      if (!t.state) {
+        t.state = {...newDay(date),status:'active',lastTick:_tmState.lastTick,spot:_tmState.spot,
+          trade:{manualPosition:true,symbol,product,at,qty,confirmedQty:qty,bought:qty,
+            type:t.type,entryPremium:t.entryPrem,entrySpot:t.entrySpot,expiry,openedAt:t.openedAt}}
+      }
+      state = t.state
+      engine = manualEngine(t)
+    }
+    if (!matches(state.trade) || state.trade.confirmedQty !== qty || state.status !== 'active')
+      return res.status(409).json({error:'Position changed. Refresh and check Kite.'})
+    if (action === 'sell') {
+      await engine.manual()
+    } else {
+      const applied = await engine.setHold(state.trade,action==='hold',expiry)
+      if (!applied) return res.status(409).json({error:state.fault || 'Action unavailable. Check live profit, position and pending Kite orders.'})
+    }
+    res.json({ok:true})
+  } catch {
+    res.status(503).json({error:'Action unconfirmed. Check Kite and refresh.'})
+  } finally {
+    if (manual) {
+      delete manual.busy
+      if (!manualControlled(manual)) {
+        delete manual.state
+        manualEngines.delete(manual)
+      }
+      saveManual()
+    }
+  }
+})
+
 app.post('/api/live/tm-close', async (req, res) => {
   if (!getAccessToken()) return res.status(401).json({ connected: false, error: 'Not connected' })
   ensureCH(dateIST(Date.now()))

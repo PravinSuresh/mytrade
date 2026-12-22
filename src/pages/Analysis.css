@@ -959,7 +959,9 @@
 @media (max-width:760px) {
   .app .tab-bar { align-items:center; justify-content:space-between; gap:6px; padding:10px 12px; }
   .app .zerodha-status { margin:0; padding:0; gap:4px; }
-  .app .z-logout,.app .z-dot,.an .an__title { display:none; }
+  .app .z-dot,.an .an__title { display:none; }
+  .app .zerodha-status .z-connect { min-height:44px; padding-inline:12px; }
+  .app .z-connect.z-connected { color:#4ade80; border-color:#226341; background:#0d2c20; }
   .app .z-connect,.mob-auto { padding:8px; min-height:38px; font-size:12px; white-space:nowrap; }
   .app .z-error { position:absolute; top:60px; right:6px; z-index:5; background:#13151f; }
   .mob-auto { background:#1d2432; color:#cbd5e1; border:1px solid #394960; border-radius:7px; font-weight:700; }

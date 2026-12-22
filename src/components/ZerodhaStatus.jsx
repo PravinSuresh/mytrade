@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
 import './ZerodhaStatus.css'
 
-function ZerodhaStatus() {
+function ZerodhaStatus({ mobile }) {
   const [status, setStatus] = useState(null)   // null = loading
   const [connecting, setConnecting] = useState(false)
 
@@ -54,13 +54,23 @@ function ZerodhaStatus() {
   }, [connecting])
 
   const handleConnect = async () => {
+    if (!window.confirm('Continue to Zerodha? Signing in may affect your existing Kite session.')) return
     setError('')
+    // Open during the tap, before the network request consumes user activation.
+    const tab = window.open('about:blank', '_blank',
+      mobile ? '' : 'width=520,height=680,top=100,left=200,resizable=yes,scrollbars=yes')
+    if (!tab) {
+      setError('Allow pop-ups for this site and try again.')
+      return
+    }
+    popup.current = tab
     setConnecting(true)
     try {
       const res = await fetch('/api/zerodha/login-url', { signal: AbortSignal.timeout(10000) })
       if (!res.ok) throw Error()
       const data = await res.json()
       if (data.connected === false && data.enabled === false && !data.loginUrl) {
+        tab.close()
         setError('Offline preview. Zerodha login is disabled.')
         setConnecting(false)
         return
@@ -68,25 +78,23 @@ function ZerodhaStatus() {
       const url = new URL(data.loginUrl)
       if (url.origin !== 'https://kite.trade' || url.pathname !== '/connect/login' ||
           !url.searchParams.get('api_key')) throw Error()
-      if (!window.confirm('Continue to Zerodha? Signing in may affect your existing Kite session.')) {
-        setConnecting(false)
-        return
-      }
-      popup.current = window.open(url.href, 'zerodha_login',
-        'width=520,height=680,top=100,left=200,resizable=yes,scrollbars=yes')
-      if (!popup.current) {
-        setError('Allow pop-ups for this site and try again.')
-        setConnecting(false)
-      }
+      if (!tab.closed) tab.location.replace(url.href)
     } catch {
+      tab.close()
       setError('Zerodha login unavailable. Check the API server and login configuration.')
       setConnecting(false)
     }
   }
 
   const handleLogout = async () => {
-    await fetch('/api/zerodha/logout', { method: 'POST' })
-    setStatus({ connected: false })
+    if (mobile && !window.confirm('Disconnect Zerodha from this dashboard on all devices?')) return
+    try {
+      const res = await fetch('/api/zerodha/logout', { method: 'POST' })
+      if (!res.ok || !(await res.json()).ok) throw Error()
+      setStatus({ connected: false })
+    } catch {
+      window.alert('Could not confirm logout. Check your connection and try again.')
+    }
   }
 
   if (status === null) return <div className="zerodha-status zerodha-status--loading" />
@@ -95,8 +103,12 @@ function ZerodhaStatus() {
     return (
       <div className="zerodha-status">
         <span className="z-dot z-dot--on" />
+        {mobile ? (
+          <button className="z-connect z-connected" onClick={handleLogout} aria-label="Log out of Zerodha">Log out</button>
+        ) : <>
         <button className="z-connect z-connected" disabled title={status.userName}>Connected</button>
         <button className="z-logout" onClick={handleLogout} title="Disconnect">✕</button>
+        </>}
       </div>
     )
   }
@@ -110,7 +122,7 @@ function ZerodhaStatus() {
         onClick={handleConnect}
         disabled={connecting}
       >
-        {connecting ? 'Connecting…' : 'Connect Zerodha'}
+        {connecting ? 'Connecting…' : mobile ? 'Connect' : 'Connect Zerodha'}
       </button>
     </div>
   )

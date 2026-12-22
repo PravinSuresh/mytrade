@@ -33,7 +33,7 @@ function App() {
             {tab.label}
           </button>
         ))}
-        <ZerodhaStatus />
+        <ZerodhaStatus mobile={mobile} />
       </nav>
       <main className="content">
         {mobile ? <Analysis mobile controls={controls} /> : current.component}

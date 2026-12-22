@@ -1,7 +1,7 @@
 import {sizeATM,validLots,marginLots} from './lotSizing.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {newDay, dailyLevels, observe, protect, entry, finish, blocked, since} from './ch.js'
+import {newDay, dailyLevels, observe, protect, entry, finish, blocked, since, applyExpiryStop, protectPremium} from './ch.js'
 import {controller,entryEnabled,autoChoice,autoDecision,holdMetrics} from './chExecution.js'
 
 const date = '2026-12-21'
@@ -138,11 +138,11 @@ test('19 afternoon termination and idempotence',()=>{
   assert.equal(s.slCountPostNoon,2)
   assert.ok(s.dayDone)
 })
-for (const [name,move,want] of [['20 stage one',50,30],['21 stage two',87.5,67.5],['22 direct jump',120,67.5],['32 expiry parity',90,67.5]]) {
+for (const [name,move,want] of [['20 stage one',50,30],['21 stage two',87.5,67.5],['22 direct jump',120,67.5]]) {
   test(name,()=>{
-    for(const expiry of [true,false]) for(const type of ['CE','PE']){
+    for(const type of ['CE','PE']){
       const sign=type==='CE'?1:-1
-      const t={entrySpot:25000,slLevel:25000-25*sign,type,stage:0,expiry}
+      const t={entrySpot:25000,slLevel:25000-25*sign,type,stage:0,expiry:false}
       protect(t,25000+sign*move,noop)
       protect(t,25000+sign*200,noop)
       assert.equal(t.slLevel,25000+sign*67.5)
@@ -154,6 +154,30 @@ for (const [name,move,want] of [['20 stage one',50,30],['21 stage two',87.5,67.5
     }
   })
 }
+test('expiry spot SL uses signal time and remains independent of premium locks',()=>{
+  for(const type of ['CE','PE']) for(const opening of [true,false]){
+    const sign=type==='CE'?1:-1
+    const t=entry({touchedLevel:{name:'test'}},type,25000,at(opening?'09:19':'09:20'))
+    Object.assign(t,{expiry:true,entryPremium:20})
+    applyExpiryStop(t)
+    protect(t,25000+sign*120,noop)
+    protectPremium(t,120,noop)
+    assert.equal(t.slLevel,25000-sign*(opening?22.5:30))
+    assert.equal(protect(t,t.slLevel,noop),'sl')
+  }
+})
+test('expiry premium ladder uses peak, ignores missing quotes and respects HOLD',()=>{
+  const t={expiry:true,entryPremium:20}
+  for(const [price,floor] of [[39.95,undefined],[40,30],[60,40],[80,60],[100,70],[120,80],[260,150]]){
+    assert.equal(protectPremium(t,price,noop),undefined)
+    assert.equal(t.premiumFloor,floor)
+  }
+  for(const price of [151,0,null,NaN]) assert.equal(protectPremium(t,price,noop),undefined)
+  t.held=true
+  assert.equal(protectPremium(t,140,noop),undefined)
+  t.held=false
+  assert.equal(protectPremium(t,150,noop),'lock_profit')
+})
 function won() {
   const s=day()
   s.cumulPnl=-500
@@ -253,6 +277,34 @@ async function active(){
   assert.equal(m.s.status,'active')
   return m
 }
+for(const paper of [true,false]) test('expiry lock survives restart and exits without a spot tick, paper='+paper,async()=>{
+  const m=mock()
+  m.io.enabled=()=>entryEnabled(paper,{targetMode:true,enabled:!paper},true)
+  m.io.prepare=()=>({symbol:'NIFTYCE',qty:65,expiry:true,product:'NRML'})
+  const snapshot=m.io.snapshot
+  let premium=120
+  m.io.snapshot=t=>{
+    const book=snapshot(t)
+    book.positions[0].last_price=premium
+    return book
+  }
+  await m.tick('09:15',25000)
+  await m.tick('09:16',25015)
+  m.fill(65,'COMPLETE',20)
+  await m.beat('09:16:02')
+  assert.equal(m.s.trade.premiumFloor,80)
+  m.restart()
+  premium=81
+  await m.beat('09:21')
+  assert.equal(m.s.trade.premiumFloor,80)
+  premium=79
+  await m.beat('09:21:02')
+  assert.equal(m.s.exit.reason,'lock_profit')
+  assert.equal(m.orders.at(-1).transaction_type,'SELL')
+  m.fill(65,'COMPLETE',79)
+  await m.beat('09:21:04')
+  assert.equal(m.s.dayDone,true)
+})
 test('25 square-off verifies exit',async()=>{
   const m=await active()
   await m.beat('15:15')

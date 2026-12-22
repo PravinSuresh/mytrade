@@ -490,7 +490,9 @@ function OptionsPnL({mobile,controls,hidden}) {
               ['Realised',fmtRs(tm.cumulPnl)],
               ...(t ? [['Position',t.symbol || t.type],['Quantity',t.confirmedQty],['Entry spot',number(t.entrySpot)],
                 ['Entry premium',number(t.entryPremium)],['Initial SL',number(t.initialSL)],['Current SL',number(t.slLevel)],
-                ['Lock stage',t.stage],['Reason',t.entryReason],['Exit',tm.exit?.reason ?? '—']] : [])
+                ...(t.expiry ? [['Peak premium',number(t.peakPremium)],['Profit lock',t.lockedPct ? '+'+t.lockedPct+'%' : '—'],
+                  ['Premium floor',number(t.premiumFloor)]] : [['Lock stage',t.stage]]),
+                ['Reason',t.entryReason],['Exit',tm.exit?.reason ?? '—']] : [])
             ].map(([name,v])=><div className="an__live-mitem" key={name}>
               <span className="an__live-mlbl">{name}</span><span>{v}</span>
             </div>)}

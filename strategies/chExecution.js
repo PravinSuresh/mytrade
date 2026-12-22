@@ -1,4 +1,4 @@
-import {targetModeConfig as c, clock, dateIST, advance, blocked, observe, finish, protect} from './ch.js'
+import {targetModeConfig as c, clock, dateIST, advance, blocked, observe, finish, protect, applyExpiryStop, protectPremium} from './ch.js'
 
 const terminal = o => ['COMPLETE','REJECTED','CANCELLED'].includes(o.status)
 const conflict = 'Broker position or orders require review'
@@ -162,6 +162,7 @@ export function controller(s, io) {
       const info = await io.prepare(t)
       if (!info?.symbol || !Number.isSafeInteger(info.qty) || info.qty <= 0) return drop('No instrument')
       Object.assign(t,info)
+      applyExpiryStop(t)
       persist()
     }
     const {positions,orders,protectedSymbols=[]} = await io.snapshot(t)
@@ -290,6 +291,13 @@ export function controller(s, io) {
       delete s.exit.cancelStop
       if (s.fault === 'Kite stop cancellation unconfirmed. Check broker') s.fault = null
       persist()
+    }
+    if (t.expiry && !t.held && !t.manualPosition && !s.exit && net > 0 && net === t.qty) {
+      const price = matching[0]?.last_price
+      const peak = t.peakPremium
+      const reason = protectPremium(t,price,log)
+      if (reason) requestExit(reason)
+      else if (peak !== t.peakPremium) persist()
     }
     if (stop && (!s.exit || s.exit.reason === 'sl')) {
       // The first breach can arrive before the first snapshot showing the Kite stop.

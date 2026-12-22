@@ -1,10 +1,11 @@
-// Pure spot rules. All prices are index points, never premium or account P&L.
+// Entry and initial protection use spot. Expiry profit locks use option premiums.
 export const targetModeConfig = Object.freeze({
   strategy: 'C-H', historicalLevelsEnabled: true, historicalLookbackYears: 1,
   marketOpenTime: '09:15', openingStrategyEndTime: '09:20', levelSelectionCutoff: '10:15',
   afternoonSessionStart: '12:00', lastEntryTime: '14:30', squareOffTime: '15:15',
   openingZonePercentage: 0.045, openingSLPercentage: 0.09,
   regularZonePercentage: 0.12, regularSLPercentage: 0.10,
+  expirySLPercentage: 0.12,
   immediateReversalEnabled: true, maxImmediateReversals: 1,
   maxSLBeforeNoon: 2, maxSLAfterNoon: 2,
   profitLockOnExpiry: true, profitLockOnNonExpiry: true,
@@ -107,12 +108,32 @@ export function entry(s, type, spot, at, reversal = false) {
     entryReason:reversal ? 'Opening reversal' : s.touchedLevel.name + (type === 'CE' ? ' upper breakout' : ' lower breakout')}
 }
 
+export function applyExpiryStop(t) {
+  if (!t.expiry || t.opening || t.manualPosition) return
+  const distance = pct(t.entrySpot,c.expirySLPercentage)
+  t.initialSL = t.slLevel = clean(t.entrySpot + (t.type === 'CE' ? -distance : distance))
+}
+
+export function protectPremium(t, price, log) {
+  if (!t.expiry || !c.profitLockOnExpiry || t.held || t.manualPosition ||
+      !(t.entryPremium > 0) || !Number.isFinite(price) || price <= 0) return
+  t.peakPremium = Math.max(t.peakPremium ?? t.entryPremium, price)
+  const stage = Math.floor(clean(t.peakPremium / t.entryPremium)) - 1
+  if (stage > (t.premiumStage ?? 0)) {
+    t.premiumStage = stage
+    t.lockedPct = stage <= 2 ? stage * 50 : 200 + (stage - 3) * 50
+    t.premiumFloor = clean(t.entryPremium + pct(t.entryPremium,t.lockedPct))
+    log('expiry profit lock',{stage,lockedPct:t.lockedPct,floor:t.premiumFloor})
+  }
+  if (price <= t.premiumFloor) return 'lock_profit'
+}
+
 export function protect(t, price, log) {
   const sign = t.type === 'CE' ? 1 : -1
   if (t.held) return (price - t.entrySpot) * sign <= 0 ? 'hold_entry' : undefined
   if (t.manualPosition) return
   const move = clean((price - t.entrySpot) * sign)
-  if (t.expiry ? c.profitLockOnExpiry : c.profitLockOnNonExpiry) {
+  if (!t.expiry && c.profitLockOnNonExpiry) {
     const stage = move >= clean(pct(t.entrySpot,c.secondProfitTriggerPercentage)) ? 2
       : move >= c.firstProfitTriggerPoints ? 1 : 0
     if (stage > t.stage) {

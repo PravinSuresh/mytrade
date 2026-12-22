@@ -5041,7 +5041,9 @@ function makeCH(s,paper,saveOverride) {
       const p = s.pending
       const quantity = t.confirmedQty + (!p ? 0 : p.side==='BUY' ? p.qty : -p.qty)
       const key = {tradingsymbol:t.symbol,product:t.product}
-      return {positions:[{...key,quantity}],orders:!p ? [] : [{...key,order_id:p.tag,tag:p.tag,
+      const last_price = t.expiry && quantity > 0 && !s.exit && !t.held
+        ? await pdhlGetOptLtp(t.symbol,AbortSignal.timeout(1000)) : null
+      return {positions:[{...key,quantity,last_price}],orders:!p ? [] : [{...key,order_id:p.tag,tag:p.tag,
         transaction_type:p.side,status:'COMPLETE',quantity:p.qty,filled_quantity:p.qty,average_price:p.paperPrice}]}
     },
     async send(t,side,quantity,price,tag) {

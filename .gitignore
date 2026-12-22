@@ -13,6 +13,8 @@ dist-ssr
 *.local
 
 zerodha_session.json
+ch_auto_state.json
+ch_auto_state.json.tmp
 .env
 
 # Claude Code memory

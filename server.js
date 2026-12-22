@@ -1,4 +1,8 @@
-﻿import dns from 'dns'
+import { sessionTrades } from './strategies/sessionTrades.js'
+﻿import { validLots, sizeATM, marginLots } from './strategies/lotSizing.js'
+import { targetModeConfig as ch, dailyLevels, newDay, since, clock, dateIST, ist } from './strategies/ch.js'
+import { controller, entryEnabled, autoChoice, autoDecision } from './strategies/chExecution.js'
+import dns from 'dns'
 dns.setDefaultResultOrder('ipv4first')
 
 import express from 'express'
@@ -6,8 +10,6 @@ import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
-import { spawn } from 'child_process'
-import Anthropic from '@anthropic-ai/sdk'
 import * as liveFeed from './liveTicker.js'
 
 const __dirname    = path.dirname(fileURLToPath(import.meta.url))
@@ -21,7 +23,6 @@ const LIVE_CONFIG_FILE    = path.join(__dirname, 'live_config.json')
 const WEEKLY_STATE_FILE      = path.join(__dirname, 'weekly_state.json')
 const NEXT_SESSION_FILE      = path.join(__dirname, 'next_session_levels.json')
 
-const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY })
 
 const app = express()
 app.use(express.json({ limit: '20mb' }))
@@ -54,8 +55,8 @@ function kiteHeaders() {
   }
 }
 
-async function kiteGet(path) {
-  const res  = await fetch(`https://api.kite.trade${path}`, { headers: kiteHeaders() })
+async function kiteGet(path, signal) {
+  const res  = await fetch(`https://api.kite.trade${path}`, { headers: kiteHeaders(), signal })
   const data = await res.json()
   if (!res.ok) throw new Error(data.message || `Kite API error ${res.status}`)
   return data
@@ -69,10 +70,10 @@ async function kiteGet(path) {
 const MARKET_PROTECTION_PCT = 0.01  // 1 % — same default as Zerodha UI
 const NFO_TICK               = 0.05
 
-async function protectedLimitPrice(exchange, tradingsymbol, transactionType) {
+async function protectedLimitPrice(exchange, tradingsymbol, transactionType, signal) {
   try {
     const key  = `${exchange}:${tradingsymbol}`
-    const d    = await kiteGet(`/quote?i=${encodeURIComponent(key)}`)
+    const d    = await kiteGet(`/quote?i=${encodeURIComponent(key)}`, signal)
     const ltp  = d.data?.[key]?.last_price
     if (!(ltp > 0)) return null
     if (transactionType === 'BUY')
@@ -1804,7 +1805,13 @@ function buildOptionsInfo(instruments, underlying, ltp) {
 }
 
 // ── POST /api/orders/place ───────────────────────────────────────────
-app.post('/api/orders/place', async (req, res) => {
+// Allow existing sell and non-NIFTY actions, never a competing NIFTY option entry.
+function guardManual(req,res,next) {
+  if (String(req.body.transaction_type).toUpperCase() === 'BUY' && niftyOption(req.body))
+    return res.status(409).json({error:'NIFTY entries are managed by C-H'})
+  next()
+}
+app.post('/api/orders/place', guardManual, async (req, res) => {
   if (!getAccessToken()) return res.status(401).json({ connected: false, error: 'Not connected' })
   const { tradingsymbol, exchange = 'NFO', transaction_type, quantity, product = 'NRML' } = req.body
   if (!tradingsymbol || !transaction_type || !quantity)
@@ -2666,95 +2673,6 @@ app.get('/api/options/info', async (req, res) => {
   }
 
   res.json({ connected: true, info })
-})
-
-// ── GET /api/analyze-stock/:symbol?date=YYYY-MM-DD ───────────────────
-// Replays a specific day's candles for a NIFTY50 stock, reconstructs the
-// watchlist / pullback / BUY timeline, then asks Claude to narrate it.
-// date defaults to the last trading day when omitted.
-
-app.get('/api/analyze-stock/:symbol', async (req, res) => {
-  const { symbol } = req.params
-  const { date }   = req.query   // optional YYYY-MM-DD
-
-  if (symbol !== 'NIFTY' && !NIFTY50_SYMBOLS.includes(symbol))
-    return res.status(400).json({ error: 'Symbol not in NIFTY 50 list' })
-  if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date))
-    return res.status(400).json({ error: 'Invalid date — use YYYY-MM-DD' })
-
-  try {
-    const rules    = parseRules(req.query)
-    const candles  = await fetchCandlesKite(symbol, date || null)
-    const timeline = reconstructTradingTimeline(candles, rules)
-    if (!timeline) return res.json({ symbol, error: `No intraday data available for ${symbol} on ${date || 'the last trading day'}.` })
-
-    const { date: tradeDate, events, openingOpen, openingHigh, openingLow, finalMa20, finalMa55, neverEnteredReasons } = timeline
-
-    // Build event description for Claude
-    const enteredWatchlist = events.some(e => e.type === 'watchlist_entry')
-
-    // Determine structural trend from MA20 vs MA55 at end of day
-    const dominantTrend = finalMa20 != null && finalMa55 != null
-      ? (finalMa20 > finalMa55 ? 'bullish' : 'bearish')
-      : 'neutral'
-
-    const eventLines = events.map(e => {
-      if (e.type === 'watchlist_entry') return `${e.time}: Entered watchlist (${e.trend})`
-      if (e.type === 'watchlist_exit')  return `${e.time}: Exited watchlist (${e.trend} conditions lost${e.reasons?.length ? ' — ' + e.reasons.join('; ') : ''})`
-      if (e.type === 'pullback_start')  return `${e.time}: ${e.trend === 'bullish' ? 'Bullish' : 'Bearish'} pullback started`
-      if (e.type === 'pullback_end')    return `${e.time}: Pullback ${e.reason}`
-      if (e.type === 'buy_signal')      return `${e.time}: BUY signal — price broke ${e.trend === 'bullish' ? 'above' : 'below'} pullback level ₹${e.level}`
-      return `${e.time}: ${e.type}`
-    }).join('\n')
-
-    const prompt = `You are helping an intraday trader review the day's activity for NSE:${symbol} on ${tradeDate}.
-
-Opening context (9:15 AM IST):
-  Opening price: ₹${openingOpen}
-  Opening range: High ₹${openingHigh} / Low ₹${openingLow}
-
-Strategy summary:
-  • Watchlist entry (bullish): MA20 > MA55; last 2 candles close above MA20 (a single candle closing below is tolerated — if followed by 2+ consecutive candles with BOTH open and close above MA20 the stock recovers, but if any candle body crosses below MA20 within the next 1 hour after recovery the stock is permanently excluded for the day); if 2 or more consecutive candles have their open OR close below MA20 at any point during the day, the stock is permanently excluded (wicks ignored; one crossing candle is tolerated); the current close must exceed the highest closing price of the last 4 candles — if it does not, the stock exits the watchlist and can only re-enter after making a new day's high followed by 4 consecutive candles each closing higher than the previous; close above the opening candle's body (max of opening open/close); price up ≥1.4% from prev day close OR up ≥1% with the last 3 five-minute candles all green and each successive candle having a higher close AND higher open than the previous one.
-  • Watchlist entry (bearish): mirror — MA20 < MA55; last 2 candles close below MA20 (same 1-candle tolerance and recovery rule); if 2+ consecutive candles have their open OR close above MA20, permanently excluded; the current close must be below the lowest closing price of the last 4 candles — if not, exits and can only re-enter after making a new day's low followed by 4 consecutive candles each closing lower than the previous; close below the opening candle's body (min of opening open/close); price down ≥1.4% from prev day close OR down ≥1% with 3 consecutive red candles each having a lower close AND lower open than the previous one.
-  • Pullback (bullish): starts when a red candle forms after a green candle, or a green candle closes below the previous green candle's close. Cancelled if a candle closes 0.2%+ below MA20, or 3+ consecutive red candles stay fully below MA20.
-  • Pullback (bearish): mirror — starts when a green candle forms after a red, or a red candle closes above the previous red candle's close. Cancelled if a candle closes 0.2%+ above MA20, or 3+ consecutive green candles stay fully above MA20.
-  • BUY signal (bullish): fires when (1) a green candle closes above the trigger candle's open (if the trigger was red) or above the trigger candle's close (if the trigger was green), OR (2) two consecutive green candles with higher highs form and the second candle's close falls inside the trigger candle's body (between its open and close).
-  • BUY signal (bearish): mirror — fires when (1) a red candle closes below the trigger candle's open (green trigger) or below the trigger candle's close (red trigger), OR (2) two consecutive red candles with lower lows and the second closes inside the trigger candle's body.
-
-Stock trend direction today: ${dominantTrend} (based on MA20 vs MA55 at end of session).
-Watchlist status: ${enteredWatchlist
-  ? 'Stock entered the watchlist at least once today.'
-  : `Stock NEVER entered the watchlist today. Failing conditions at end of session: ${neverEnteredReasons?.length ? neverEnteredReasons.join('; ') : 'unknown'}.`}
-
-Today's timeline (all times IST):
-${eventLines || '  No qualifying events detected.'}
-
-IMPORTANT:
-- Base your narrative strictly on the timeline events above — do NOT infer or guess anything not present in the events.
-- The stock trend direction is ${dominantTrend}. Write your entire narrative from that perspective. Do NOT mention or analyse the opposite direction.
-- If there is no watchlist_entry event, state clearly the stock never qualified — do not suggest it may have been on the watchlist.
-- "Cancelled due to closes below MA20" means a bearish pullback was cancelled (price moved too far below MA20 in the wrong direction for a bearish setup). Do not describe this as bearish weakness or a bullish failure.
-
-Write a concise trading narrative (4–6 sentences) covering:
-1. Whether the stock entered the ${dominantTrend} watchlist and when, OR that it never qualified.
-2. The number and quality of ${dominantTrend} pullbacks detected.
-3. When BUY/SELL signal opportunities arose and at what levels, or that none occurred.
-Keep it factual and clear — this is a post-session review.`
-
-    const msg = await anthropic.messages.create({
-      model: 'claude-sonnet-4-6',
-      max_tokens: 600,
-      messages: [{ role: 'user', content: prompt }],
-    })
-
-    const analysis   = msg.content[0]?.text ?? ''
-    const rvolStart  = candles.findIndex(c => c[0].startsWith(tradeDate))
-    const rvolSpike  = computeRvolSpike(candles, rvolStart)
-    return res.json({ symbol, date: tradeDate, events, analysis, rvolSpike })
-  } catch (err) {
-    console.error('[analyze-stock]', err.message)
-    return res.status(500).json({ error: err.message })
-  }
 })
 
 // ── GET /api/daily-report ────────────────────────────────────────────
@@ -4504,153 +4422,6 @@ app.get('/api/prevhl/backtest', async (req, res) => {
   }
 })
 
-// ── Analysis: PDH/PDL touch analysis ─────────────────────────────────
-let _pdhlCache = {}
-
-function calcAvgOppositeBefore(touches) {
-  if (touches.length < 2) return null
-  let maxPts = 0, maxIdx = 0
-  for (let i = 0; i < touches.length; i++) {
-    if (touches[i].points > maxPts) { maxPts = touches[i].points; maxIdx = i }
-  }
-  if (maxIdx === 0) return null
-  const winDir = touches[maxIdx].direction
-  const oppPts = touches.slice(0, maxIdx).filter(t => t.direction !== winDir).map(t => t.points)
-  if (!oppPts.length) return null
-  return Math.round(oppPts.reduce((a, b) => a + b, 0) / oppPts.length)
-}
-
-function anTrackMove(dayCandles, touchIdx, refLevel, endIdx = dayCandles.length) {
-  let maxUp = 0, maxDown = 0
-  for (let i = touchIdx + 1; i < endIdx; i++) {
-    const hi = dayCandles[i][2], lo = dayCandles[i][3], cl = dayCandles[i][4]
-    if (hi - refLevel > maxUp)   maxUp   = hi - refLevel
-    if (refLevel - lo > maxDown) maxDown = refLevel - lo
-    // Significant reversal: after 50+ pt move, price retraces 50%+ from peak
-    if (maxUp > maxDown && maxUp >= 50) {
-      if (maxUp - Math.max(0, cl - refLevel) >= maxUp * 0.5) break
-    } else if (maxDown >= maxUp && maxDown >= 50) {
-      if (maxDown - Math.max(0, refLevel - cl) >= maxDown * 0.5) break
-    }
-  }
-  const up  = Math.round(Math.max(0, maxUp))
-  const dn  = Math.round(Math.max(0, maxDown))
-  const dir = up >= dn ? 'UP' : 'DOWN'
-  const pts = Math.max(up, dn)
-  const cat = pts < 50 ? '<50' : pts < 100 ? '50-100' : pts < 150 ? '100-150' : '>150'
-  return { direction: dir, points: pts, category: cat, upPoints: up, downPoints: dn }
-}
-
-app.get('/api/analysis/pdhl', async (req, res) => {
-  if (!getAccessToken()) return res.json({ connected: false })
-  const { start, end } = req.query
-  if (!start || !end || start > end)
-    return res.status(400).json({ error: 'valid start and end dates required' })
-
-  const cacheKey = `${start}_${end}_v3`
-  const cached   = _pdhlCache[cacheKey]
-  if (cached && Date.now() - cached.at < 600_000) return res.json(cached.data)
-
-  try {
-    const r2 = v => parseFloat(v.toFixed(2))
-    const PDH_BUFFER = 5
-
-    const fromMs   = new Date(start).getTime() - 7 * 86400000
-    const fromDate = new Date(fromMs).toISOString().slice(0, 10)
-
-    const kiteRes = await kiteGet(
-      `/instruments/historical/${NIFTY_INDEX_TOKEN}/5minute?from=${fromDate}+09:00:00&to=${end}+15:30:00`
-    )
-    const rawC = kiteRes.data?.candles
-    if (!rawC?.length) return res.json({ connected: true, error: 'No NIFTY candle data available' })
-
-    const allCandles = rawC.map(c => [c[0], c[1], c[2], c[3], c[4], c[5]])
-    const allDates   = [...new Set(allCandles.map(c => c[0].slice(0, 10)))].sort()
-    const tradingDates = allDates.filter(d => d >= start && d <= end)
-    const { isExpirySet: pdhlExpirySet } = buildWeeklyExpiryMeta(allDates)
-
-    const results = []
-    for (const date of tradingDates) {
-      const dayIdx  = allDates.indexOf(date)
-      const prevDate = dayIdx > 0 ? allDates[dayIdx - 1] : null
-      if (!prevDate) continue
-
-      const dayCandles  = allCandles.filter(c => c[0].startsWith(date))
-      const prevCandles = allCandles.filter(c => c[0].startsWith(prevDate))
-      if (!dayCandles.length || !prevCandles.length) continue
-
-      const pdh = r2(Math.max(...prevCandles.map(c => c[2])))
-      const pdl = r2(Math.min(...prevCandles.map(c => c[3])))
-
-      const first3      = dayCandles.slice(0, 3)
-      const first15High = r2(Math.max(...first3.map(c => c[2])))
-      const first15Low  = r2(Math.min(...first3.map(c => c[3])))
-
-      const candleTouches = (c, level) =>
-        c[3] <= level + PDH_BUFFER && c[2] >= level - PDH_BUFFER
-
-      const findTouches = (candles, level) => {
-        // Pass 1: collect touch indices
-        const touchIndices = []; let lastIdx = -99
-        for (let i = 0; i < candles.length; i++) {
-          if (i - lastIdx < 3) continue
-          if (candleTouches(candles[i], level)) { touchIndices.push(i); lastIdx = i }
-        }
-        // Pass 2: measure move for each touch only until the next touch of the same level
-        return touchIndices.map((ti, k) => {
-          const endIdx = k + 1 < touchIndices.length ? touchIndices[k + 1] : candles.length
-          return { time: candles[ti][0].slice(11, 16), ...anTrackMove(candles, ti, level, endIdx) }
-        })
-      }
-
-      const pdhTouches = findTouches(dayCandles, pdh)
-      const pdlTouches = findTouches(dayCandles, pdl)
-
-      let rangeBreak = null
-      for (let i = 3; i < dayCandles.length; i++) {
-        const cl = dayCandles[i][4]
-        if (cl > first15High) {
-          rangeBreak = {
-            direction: 'UP', time: dayCandles[i][0].slice(11, 16),
-            breakLevel: first15High, ...anTrackMove(dayCandles, i, first15High),
-          }
-          break
-        }
-        if (cl < first15Low) {
-          rangeBreak = {
-            direction: 'DOWN', time: dayCandles[i][0].slice(11, 16),
-            breakLevel: first15Low, ...anTrackMove(dayCandles, i, first15Low),
-          }
-          break
-        }
-      }
-
-      const isExpiryDay = pdhlExpirySet.has(date)
-
-      const pdhOpp = calcAvgOppositeBefore(pdhTouches)
-      const pdlOpp = calcAvgOppositeBefore(pdlTouches)
-      const oppVals = [pdhOpp, pdlOpp].filter(v => v != null)
-      const avgOppBefore = oppVals.length
-        ? Math.round(oppVals.reduce((a, b) => a + b, 0) / oppVals.length)
-        : null
-
-      results.push({ date, pdh, pdl, pdhTouches, pdlTouches, first15High, first15Low, rangeBreak, isExpiryDay, avgOppBefore })
-    }
-
-    const data = { connected: true, results }
-    const todayIST = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10)
-    if (end < todayIST) _pdhlCache[cacheKey] = { data, at: Date.now() }
-    return res.json(data)
-  } catch (err) {
-    console.error('[analysis/pdhl]', err.message)
-    return res.status(500).json({ connected: true, error: err.message })
-  }
-})
-
-// ── Analysis: PDH/PDL Options P&L Simulation ─────────────────────────
-let _optPnlCache = {}
-
-const OPT_SL    = 25      // nifty pts → SL / trade reversal
 const OPT_LOT   = 65      // current NIFTY lot size
 
 function computeTradeCharges(ep, xp, lots) {
@@ -4666,60 +4437,10 @@ function computeTradeCharges(ep, xp, lots) {
   return Math.round(br + stt + nse + sebi + stmp + gst)
 }
 const OPT_CAP   = 50000   // Rs capital per trade
-const OPT_IV    = 0.15    // 15 % implied volatility
-const OPT_RF    = 0.065   // 6.5 % risk-free rate
-const OPT_BUF   = 5       // touch buffer (same as PDHL analysis)
 const OPT_TTRIG = 160     // pts move to activate trail SL
 const OPT_TSL   = 150     // locked-in pts once trail activates
 const OPT_SI    = 50      // NIFTY strike interval
 const OPT_FREEZE = 1755   // Zerodha single-order freeze qty for NIFTY options (27 lots × 65)
-
-// ── Historical options data (parquet) ─────────────────────────────────
-const HIST_DATA_DIR = path.join(__dirname, 'src', 'historicaldata')
-
-function historicalLotSize(dateStr) {
-  if (dateStr >= '2025-12-31') return 65
-  if (dateStr >= '2025-12-24') return 25
-  if (dateStr >= '2024-12-27') return 75
-  if (dateStr >= '2024-04-26') return 25
-  return 50
-}
-
-let _histFileIndex = null
-function getHistFileIndex() {
-  if (_histFileIndex) return _histFileIndex
-  _histFileIndex = new Map()
-  function scan(dir) {
-    let entries
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
-    for (const e of entries) {
-      if (e.isDirectory()) { scan(path.join(dir, e.name)); continue }
-      const m = e.name.match(/^NIFTY_OPT_1min_(\d{4}-\d{2}-\d{2})_exp(\d{4}-\d{2}-\d{2})\.parquet$/)
-      if (!m) continue
-      if (!_histFileIndex.has(m[1])) _histFileIndex.set(m[1], new Map())
-      _histFileIndex.get(m[1]).set(m[2], path.join(dir, e.name))
-    }
-  }
-  scan(HIST_DATA_DIR)
-  return _histFileIndex
-}
-
-async function loadHistPremiums(dayExpList) {
-  return new Promise((resolve, reject) => {
-    const py = spawn('python', [path.join(__dirname, 'parquet_reader.py')], { stdio: ['pipe', 'pipe', 'pipe'] })
-    let out = '', err = ''
-    const timer = setTimeout(() => { py.kill(); reject(new Error('parquet reader timed out after 180s')) }, 180000)
-    py.stdout.on('data', d => { out += d })
-    py.stderr.on('data', d => { err += d })
-    py.on('close', code => {
-      clearTimeout(timer)
-      if (code !== 0 && code !== null) return reject(new Error(`parquet_reader.py exited ${code}: ${err}`))
-      try { resolve(JSON.parse(out)) } catch (e) { reject(new Error(`parquet JSON parse: ${e.message}`)) }
-    })
-    py.stdin.write(JSON.stringify(dayExpList))
-    py.stdin.end()
-  })
-}
 
 function optExpiry(dateStr) {
   // Parse the date parts directly as UTC to avoid local-timezone skew.
@@ -4732,13 +4453,6 @@ function optExpiry(dateStr) {
   const diff = (tgt - date.getUTCDay() + 7) % 7
   date.setUTCDate(date.getUTCDate() + diff)
   return date.toISOString().slice(0, 10)
-}
-
-function optT(dateStr, timeStr, expiryDate = null) {
-  const exp  = expiryDate ?? optExpiry(dateStr)
-  const now  = new Date(`${dateStr}T${timeStr}:00+05:30`).getTime()
-  const end  = new Date(`${exp}T15:30:00+05:30`).getTime()
-  return Math.max(5 / (365 * 24 * 60), (end - now) / (365 * 24 * 60 * 60 * 1e3))
 }
 
 // N-OTM strike: CE rounds up then adds (N-1) steps; PE rounds down then subtracts (N-1) steps
@@ -4756,1237 +4470,6 @@ function capMultiplier(slCount) {
   if (slCount <= 2) return 1.0
   if (slCount <= 4) return 0.8
   return 0.5
-}
-
-// Simulate one full day of trading under the PDH/PDL touch strategy.
-// Returns null if neither PDH nor PDL is ever touched.
-function optSimDay(dayCandles, pdh, pdl, date, capital = OPT_CAP, slType = 'index', otm = 1, lossMode = 1, applyOnExpiry = false, isExpiryDay = false, expiryDate = null, premFn = null, lotSize = OPT_LOT, reducingCapital = false, fixedLots = null, firstCandleException = false) {
-  // FCE: check if first 5-min candle crosses PDH or PDL (overrides regular touch detection)
-  let si = -1, stype = null, sspot = 0, slevel = 0, isNearHigh = true, isFceEntry = false
-  if (firstCandleException && dayCandles.length > 0) {
-    const [, , fcH, fcL] = dayCandles[0]
-    // Candle must span the PDH/PDL level (fcL <= PDH <= fcH) — gap-opens that skip past the level
-    // entirely (fcL > PDH or fcH < PDL) are not a touch.
-    if (fcH >= pdh && fcL <= pdh) { si = 0; stype = 'CE'; sspot = pdh; slevel = pdh; isNearHigh = true;  isFceEntry = true }
-    else if (fcL <= pdl && fcH >= pdl) { si = 0; stype = 'PE'; sspot = pdl; slevel = pdl; isNearHigh = false; isFceEntry = true }
-  }
-  // Regular touch detection: candle-close based, touch required
-  // A candle "touches" PDH when its range spans the level: low <= PDH <= high.
-  // Gap-up candles that open entirely above PDH (low > PDH) are excluded.
-  //   touch PDH + close >= PDH → CE;  touch PDH + close < PDH → PE  (SL anchor = PDH)
-  //   touch PDL + close <= PDL → PE;  touch PDL + close > PDL → CE  (SL anchor = PDL)
-  if (si < 0) {
-    for (let i = 0; i < dayCandles.length; i++) {
-      const [, , h, l, c] = dayCandles[i]
-      const touchedPDH = h >= pdh && l <= pdh
-      const touchedPDL = h >= pdl && l <= pdl
-      if (touchedPDH) { si = i; stype = c >= pdh ? 'CE' : 'PE'; sspot = c; slevel = pdh; isNearHigh = true;  break }
-      if (touchedPDL) { si = i; stype = c <= pdl ? 'PE' : 'CE'; sspot = c; slevel = pdl; isNearHigh = false; break }
-    }
-  }
-  if (si < 0) return null
-  if (si + 1 >= dayCandles.length) return null   // no next candle to enter on
-  const getP = premFn ?? ((t, s, k, T, _tm) => bsPremium(t, s, k, T, OPT_RF, OPT_IV))
-
-  // Scenario rules:
-  //  Trade 1: entry at PDH/PDL (sspot), SL = sspot ± OPT_SL (index) OR 15% prem drop (pct)
-  //  On SL hit (at a loss): immediately enter reverse trade at the SL level.
-  //  Each trade's targets and trail are relative to that trade's own entry.
-  //  Chain terminates on: target hit / trail SL / EOD / SL exit at profit.
-  function scenario(tgtPts, trailTrig, trailSl) {
-    const MAX_TRADES = 10
-    let total = 0
-    const trades = []
-    let slCountPre = 0, slCountPost = 0
-
-    // Runs one trade chain from a starting candle index/type/spot/slLevel.
-    // slLevel = PDH or PDL; isNearHigh distinguishes which level. Both stay constant throughout
-    // the chain — SL is always measured from the original PDH/PDL, not from prior reversal levels.
-    // Mutates total, trades, slCountPre, slCountPost via closure.
-    function chainFrom(startIdx, startType, startSpot, startSlLevel, startIsNearHigh, fceInit = false) {
-      let type = startType, spot = startSpot, slLevel = startSlLevel, isNearHigh = startIsNearHigh, idx = startIdx
-      let isFceFirstTrade = fceInit
-      for (let _g = 0; _g < MAX_TRADES; _g++) {
-        const K      = otmK(spot, type, otm)
-        const tin    = dayCandles[idx][0].slice(11, 16)
-        if (simLossLimitHit(lossMode, isExpiryDay, applyOnExpiry, slCountPre, slCountPost, simMins(tin))) break
-        const T0     = optT(date, tin, expiryDate)
-        const ep     = Math.max(0.5, getP(type, spot, K, T0, tin))
-        const effCap = reducingCapital ? capital * capMultiplier(slCountPre + slCountPost) : capital
-        const lots   = fixedLots != null ? fixedLots : Math.max(1, Math.floor(effCap / (ep * lotSize)))
-
-        // SL — anchored to slLevel (PDH or PDL, fixed throughout the chain).
-        // Candle-close based: SL fires when a candle CLOSES past the level threshold.
-        // FCE first trade: always index 20 from slLevel (= PDH/PDL since sspot=pdh/pdl for FCE)
-        // PDH trades: CE SL = close <= slLevel-slPts; PE SL = close >= slLevel+revPts
-        // PDL trades: PE SL = close >= slLevel+slPts; CE SL = close <= slLevel-revPts
-        let sl = null, slPrem = null
-        if (isFceFirstTrade) {
-          sl = type === 'CE' ? slLevel - 20 : slLevel + 20
-        } else {
-          const slPct = slType.startsWith('pct') ? parseInt(slType.slice(3)) / 100 : null
-          const slPts = slPct != null ? null
-                      : slType === 'index' ? OPT_SL
-                      : /^idx\d+$/.test(slType) ? parseInt(slType.slice(3)) : OPT_SL
-          if (slPts != null) {
-            const revPts = Math.max(Math.floor(slPts / 2), 1)
-            sl = isNearHigh
-              ? (type === 'CE' ? slLevel - slPts : slLevel + revPts)
-              : (type === 'PE' ? slLevel + slPts : slLevel - revPts)
-          }
-          slPrem = slPct != null ? ep * (1 - slPct) : null
-        }
-        const tgt = tgtPts != null ? (type === 'CE' ? spot + tgtPts : spot - tgtPts) : null
-
-        // FCE 50% gain check: if premium peaked ≥50% during first candle, protect at 30%
-        let fcGain50 = false
-        if (isFceFirstTrade && idx === 0 && dayCandles.length > 0) {
-          const fc = dayCandles[0]
-          const fcFavSpot = type === 'CE' ? fc[2] : fc[3]
-          const fcT = optT(date, '09:20', expiryDate)
-          const premFav = Math.max(0.5, getP(type, fcFavSpot, K, fcT, '09:20'))
-          if (premFav >= ep * 1.5) fcGain50 = true
-        }
-
-        let xspot = null, xprem = null, xi = dayCandles.length - 1
-        let why = 'eod', ton = false, tslLvl = null
-
-        for (let i = idx + 1; i < dayCandles.length; i++) {
-          const [ts, , hi, lo, c] = dayCandles[i]
-          const T    = optT(date, ts.slice(11, 16), expiryDate)
-          const tStr = ts.slice(11, 16)
-
-          // FCE protection: if gained ≥50% in first candle, exit at 30% on reversal
-          if (fcGain50) {
-            const pWorse = getP(type, type === 'CE' ? lo : hi, K, T, tStr)
-            if (pWorse < ep * 1.3) {
-              xspot = type === 'CE' ? lo : hi; xi = i
-              xprem = ep * 1.3; why = 'fce_protect'; break
-            }
-          }
-
-          if (trailTrig != null && !ton) {
-            const trig = type === 'CE' ? spot + trailTrig : spot - trailTrig
-            if (type === 'CE' ? hi >= trig : lo <= trig) {
-              ton    = true
-              tslLvl = type === 'CE' ? spot + trailSl : spot - trailSl
-            }
-          }
-
-          if (ton) {
-            if (type === 'CE' ? lo <= tslLvl : hi >= tslLvl) {
-              xspot = tslLvl; xi = i
-              xprem = getP(type, xspot, K, T, tStr)
-              why   = 'trail'; break
-            }
-          } else if (sl != null) {
-            // Candle-close based SL: exit only when the candle CLOSES past the threshold
-            if (type === 'CE' ? c <= sl : c >= sl) {
-              xspot = c; xi = i
-              xprem = getP(type, c, K, T, tStr)
-              why   = 'sl'; break
-            }
-          } else {
-            const wc   = type === 'CE' ? lo : hi
-            const pCur = getP(type, wc, K, T, tStr)
-            if (pCur <= slPrem) {
-              xspot = wc; xi = i; xprem = pCur; why = 'sl'; break
-            }
-          }
-
-          const tHit = tgt != null && (type === 'CE' ? hi >= tgt : lo <= tgt)
-          if (tHit) {
-            xspot = tgt; xi = i
-            xprem = getP(type, xspot, K, T, tStr)
-            why   = 'target'; break
-          }
-        }
-
-        if (!xprem) {
-          const lc = dayCandles[dayCandles.length - 1]
-          xspot    = lc[4]; xi = dayCandles.length - 1
-          xprem    = getP(type, xspot, K, optT(date, lc[0].slice(11, 16), expiryDate), lc[0].slice(11, 16))
-          why      = 'eod'
-        }
-
-        const pnl  = Math.round((xprem - ep) * lots * lotSize)
-        const tout = dayCandles[xi][0].slice(11, 16)
-        total += pnl
-        trades.push({
-          seq: trades.length + 1,
-          type, spot, K, lots,
-          ep: +ep.toFixed(2), xprem: +xprem.toFixed(2),
-          xspot, pnl, why, tin, tout,
-        })
-        if (why === 'sl' || why === 'trail') {
-          if (simMins(tout) < 750) slCountPre++ ; else slCountPost++
-        }
-
-        // Reverse on SL: enter opposite type on the next candle.
-        // slLevel and isNearHigh stay fixed (always measured from the original PDH/PDL).
-        if (why === 'sl' && xi + 1 < dayCandles.length) {
-          type    = type === 'CE' ? 'PE' : 'CE'
-          spot    = dayCandles[xi + 1][1]   // open of candle after SL
-          idx     = xi + 1
-          isFceFirstTrade = false  // FCE protection only applies to the initial FCE trade
-        } else break
-      }
-    }
-
-    // Phase 1: enter at NEXT candle open after touch confirmation
-    chainFrom(si + 1, stype, dayCandles[si + 1][1], slevel, isNearHigh, isFceEntry)
-
-    // Phase 2 (mode 2 only): morning budget exhausted → find next PDH/PDL touch at/after 12:30
-    // In live trading the watchdog continues polling after 12:30; simulation must mirror this.
-    const isMode2Active = lossMode === 2 && !(isExpiryDay && !applyOnExpiry)
-    if (isMode2Active && slCountPre >= 4) {
-      const pmStart = dayCandles.findIndex(c => simMins(c[0].slice(11, 16)) >= 750)
-      if (pmStart >= 0) {
-        let si2 = -1, type2 = null, spot2 = null
-        for (let i = pmStart; i < dayCandles.length; i++) {
-          const [, , h, l] = dayCandles[i]
-          if (l <= pdh + OPT_BUF && h >= pdh - OPT_BUF) { si2 = i; type2 = 'CE'; spot2 = pdh; break }
-          if (l <= pdl + OPT_BUF && h >= pdl - OPT_BUF) { si2 = i; type2 = 'PE'; spot2 = pdl; break }
-        }
-        if (si2 >= 0 && si2 + 1 < dayCandles.length)
-          chainFrom(si2 + 1, type2, dayCandles[si2 + 1][1], spot2, type2 === 'CE')
-      }
-    }
-
-    return { pnl: total, n: trades.length, trades }
-  }
-
-  return {
-    ft: dayCandles[si][0].slice(11, 16),
-    ftype: stype,
-    fspot: sspot,
-    eod:   scenario(null,    null,       null),
-    t50:   scenario(50,      null,       null),
-    t100:  scenario(100,     null,       null),
-    trail: scenario(null,    OPT_TTRIG,  OPT_TSL),
-  }
-}
-
-// Simulate one day using the live trading criteria:
-//   trigger = candle CLOSE within 21 pts of PDH/PDL
-//   CE/PE   = green candle → CE, red → PE
-//   trail   = non-expiry: 100/150/200 pts → lock 50/75/120 pts from entry
-//             expiry: premium % milestones 100/200/300% → keep 30/50/100%
-//   reverse = always on initial SL hit (regardless of P&L)
-function optSimDayLive(dayCandles, pdh, pdl, date, capital, slType, isExpiry, otm = 0, lossMode = 1, applyOnExpiry = false, expiryDate = null, premFn = null, lotSize = OPT_LOT, reducingCapital = false, fixedLots = null, firstCandleException = false, dayCandles1m = null, lockProfit = true) {
-  const getP = premFn ?? ((t, s, k, T, _tm) => bsPremium(t, s, k, T, OPT_RF, OPT_IV))
-  const MAX_TRADES = 10
-  const trades = []
-  let total = 0, slCountPre = 0, slCountPost = 0
-
-  // Helper: simulate one trade leg from candles starting at idx
-  // fceEndStr: if set and isFceLeg, candles past this time return why='fce_handoff' (trade carries over)
-  function simLeg(candles, idx, type, spot, isFceLeg, fcSlCount, fceEndStr = null) {
-    const K    = otmK(spot, type, otm)
-    const tin  = candles[idx][0].slice(11, 16)
-    const T0   = optT(date, tin, expiryDate)
-    const ep   = Math.max(0.5, getP(type, spot, K, T0, tin))
-    const effCap = reducingCapital ? capital * capMultiplier(slCountPre + slCountPost) : capital
-    const lots   = fixedLots != null ? fixedLots : Math.max(1, Math.floor(effCap / (ep * lotSize)))
-
-    // SL: FCE legs use 25 pts from entry spot; normal uses slType
-    let sl = null, slPrem = null
-    if (isFceLeg) {
-      sl = type === 'CE' ? spot - 25 : spot + 25
-    } else {
-      const slPct = slType.startsWith('pct') ? parseInt(slType.slice(3)) / 100 : null
-      const slPts = slPct != null ? null : slType === 'index' ? OPT_SL : /^idx\d+$/.test(slType) ? parseInt(slType.slice(3)) : OPT_SL
-      sl     = slPts != null ? (type === 'CE' ? spot - slPts : spot + slPts) : null
-      slPrem = slPct != null ? ep * (1 - slPct) : null
-    }
-
-    let fcPeak20 = false, fcPeak60 = false
-    let xspot = null, xprem = null, xi = candles.length - 1, why = 'eod'
-    let peakMove = 0, peakProfitPct = 0, peakPremPct = 0, peakCumulPct = -Infinity
-
-    for (let i = idx + 1; i < candles.length; i++) {
-      const [ts, , hi, lo] = candles[i]
-      const T    = optT(date, ts.slice(11, 16), expiryDate)
-      const tStr = ts.slice(11, 16)
-
-      // FCE window end: trade hands off to normal phase
-      if (isFceLeg && fceEndStr && tStr >= fceEndStr) {
-        const hc = candles[i - 1] ?? candles[idx]
-        xspot = hc[4]
-        xprem = getP(type, xspot, K, optT(date, hc[0].slice(11,16), expiryDate), hc[0].slice(11,16))
-        xi = i - 1; why = 'fce_handoff'; break
-      }
-
-      // Track peak premium % and peak cumulative P&L %
-      const favPrem2     = getP(type, type === 'CE' ? hi : lo, K, T, tStr)
-      const premPct2     = (favPrem2 - ep) / ep
-      if (premPct2 > peakPremPct) peakPremPct = premPct2
-      const favLivePnl2  = (favPrem2 - ep) * lots * lotSize
-      const favCumulPct2 = capital > 0 ? (total + favLivePnl2) / capital : 0
-      if (favCumulPct2 > peakCumulPct) peakCumulPct = favCumulPct2
-
-      // Tighten SL to anchor ± 10 once 20% premium gain is reached (non-FCE only)
-      if (!isFceLeg && sl != null && peakPremPct >= 0.20) {
-        const tightened = type === 'CE' ? spot - 10 : spot + 10
-        if (type === 'CE' ? tightened > sl : tightened < sl) sl = tightened
-      }
-
-      // FCE gain thresholds (only during FCE leg)
-      if (isFceLeg) {
-        if (!fcPeak20 && favPrem2 >= ep * 1.20) fcPeak20 = true
-        if (!fcPeak60 && favPrem2 >= ep * 1.60) fcPeak60 = true
-      }
-
-      // FCE exits: 60% peak → trail to 50%; 20% peak → floor at 5%
-      if (isFceLeg) {
-        const wcPrem = getP(type, type === 'CE' ? lo : hi, K, T, tStr)
-        if (fcPeak60 && wcPrem < ep * 1.50) {
-          xspot = type === 'CE' ? lo : hi; xi = i; xprem = ep * 1.50; why = 'fce_trail'; break
-        }
-        if (fcPeak20 && wcPrem < ep * 1.05) {
-          xspot = type === 'CE' ? lo : hi; xi = i; xprem = ep * 1.05; why = 'fce_floor'; break
-        }
-      }
-
-      // Lock profit: cumulative P&L % based (non-FCE legs only)
-      if (!isFceLeg && lockProfit) {
-        const lockFloorPct = pdhlLockFloor(peakCumulPct)
-        if (lockFloorPct !== null) {
-          const wcPrem    = getP(type, type === 'CE' ? lo : hi, K, T, tStr)
-          const wcLivePnl = (wcPrem - ep) * lots * lotSize
-          if (capital > 0 && (total + wcLivePnl) / capital <= lockFloorPct) {
-            xspot = type === 'CE' ? lo : hi; xi = i
-            xprem = Math.max(0.01, ep + (lockFloorPct * capital - total) / (lots * lotSize))
-            why = 'lock_profit'; break
-          }
-        }
-      }
-
-      const move = type === 'CE' ? hi - spot : spot - lo
-      if (move > peakMove) peakMove = move
-
-      if (isExpiry) {
-        const bestPrem = getP(type, type === 'CE' ? hi : lo, K, T, tStr)
-        if ((bestPrem - ep) / ep > peakProfitPct) peakProfitPct = (bestPrem - ep) / ep
-        const minPct = peakProfitPct >= 3.0 ? 1.0 : peakProfitPct >= 2.0 ? 0.5 : peakProfitPct >= 1.0 ? 0.3 : null
-        if (minPct !== null) {
-          const wcPrem2 = getP(type, type === 'CE' ? lo : hi, K, T, tStr)
-          if ((wcPrem2 - ep) / ep < minPct) {
-            xspot = type === 'CE' ? lo : hi; xi = i; xprem = wcPrem2; why = 'trail'; break
-          }
-        }
-      } else {
-        const lock = peakMove >= 200 ? 120 : peakMove >= 150 ? 75 : peakMove >= 100 ? 50 : 0
-        if (lock > 0) {
-          const tLvl = type === 'CE' ? spot + lock : spot - lock
-          if (type === 'CE' ? lo <= tLvl : hi >= tLvl) {
-            xspot = tLvl; xi = i; xprem = getP(type, xspot, K, T, tStr); why = 'trail'; break
-          }
-        }
-      }
-
-      if (sl != null) {
-        if (type === 'CE' ? lo <= sl : hi >= sl) {
-          xspot = sl; xi = i; xprem = getP(type, xspot, K, T, tStr); why = 'sl'; break
-        }
-      } else if (slPrem != null) {
-        const wc = type === 'CE' ? lo : hi
-        const pc = getP(type, wc, K, T, tStr)
-        if (pc <= slPrem) { xspot = wc; xi = i; xprem = pc; why = 'sl'; break }
-      }
-    }
-
-    if (!xprem) {
-      const lc = candles[candles.length - 1]
-      xspot = lc[4]; xi = candles.length - 1
-      xprem = getP(type, xspot, K, optT(date, lc[0].slice(11, 16), expiryDate), lc[0].slice(11, 16))
-      why   = 'eod'
-    }
-    return { K, ep, lots, xspot, xprem, xi, why, tin, fcPeak20, fcPeak60, peakPremPct, peakMove }
-  }
-
-  // ── Phase 1: FCE (9:15–9:30 using 1-min candles) ───────────────────
-  let fceExitCandle5mIdx = -1   // 5-min candle index to resume normal phase from
-  let fceEntryInfo = null       // { ftype, fspot } for result header
-
-  let fceHandoffState = null  // { type, spot, K, ep, lots, fcPeak20, peakPremPct, peakMove } if trade open at 9:20
-
-  if (firstCandleException && dayCandles1m && dayCandles1m.length > 0) {
-    // Filter 1-min candles to 9:15–9:20 (first 5 minutes)
-    const fceCandles = dayCandles1m.filter(c => {
-      const t = c[0].slice(11, 16); return t >= '09:15' && t < '09:20'
-    })
-
-    let touchLevel = null, touchSide = null, touchIdx = -1
-
-    // Detect exact touch: candle range must span the PDH/PDL level (hi >= PDH AND lo <= PDH).
-    // A gap-open above PDH (lo > PDH) is NOT a touch — price never approached from the other side.
-    for (let i = 0; i < fceCandles.length; i++) {
-      const [, , hi, lo] = fceCandles[i]
-      if (hi >= pdh && lo <= pdh) { touchLevel = pdh; touchSide = 'PDH'; touchIdx = i; break }
-      if (lo <= pdl && hi >= pdl) { touchLevel = pdl; touchSide = 'PDL'; touchIdx = i; break }
-    }
-
-    if (touchLevel != null) {
-      // Direction: first 1-min candle where hi/lo moves 10 pts from touched level (matches live LTP rule)
-      let entryIdx = -1, entryType = null
-      for (let i = touchIdx; i < fceCandles.length; i++) {
-        const [, , hi, lo] = fceCandles[i]
-        if (hi >= touchLevel + 10) { entryIdx = i; entryType = 'CE'; break }
-        if (lo <= touchLevel - 10) { entryIdx = i; entryType = 'PE'; break }
-      }
-      if (entryIdx >= 0 && entryType) {
-        // Entry at level ± 10 — matches live where entry fires when LTP first reaches level ± 10
-        const entrySpot = entryType === 'CE' ? touchLevel + 10 : touchLevel - 10
-
-        fceEntryInfo = { ftype: entryType, fspot: touchLevel, ft: fceCandles[entryIdx][0].slice(11, 16) }
-
-        // Simulate up to 2 FCE trades using all 1-min candles from entryIdx; exits at 9:20
-        const allFce1m = dayCandles1m.filter(c => c[0].slice(11, 16) >= fceCandles[entryIdx][0].slice(11, 16))
-        let fceSlCount = 0, fType = entryType, fSpot = entrySpot, fIdx = 0
-        let fce50ProfitDone = false
-
-        for (let _g = 0; _g < 3; _g++) {  // max 3 iterations = 2 trades (initial + 1 reversal)
-          if (fceSlCount >= 2) break       // max 2 FCE trades
-          const tin1m = allFce1m[fIdx]?.[0].slice(11, 16) ?? '09:15'
-          if (simLossLimitHit(lossMode, isExpiry, applyOnExpiry, slCountPre, slCountPost, simMins(tin1m))) break
-          const leg = simLeg(allFce1m, fIdx, fType, fSpot, true, fceSlCount, '09:20')
-          const { ep, lots, xspot, xprem, xi, why, tin, K, fcPeak20, peakPremPct, peakMove } = leg
-
-          if (why === 'fce_handoff') {
-            // Trade still open at 9:20 — carry over to normal phase
-            fceHandoffState = { type: fType, spot: fSpot, K, ep, lots, fcPeak20, peakPremPct, peakMove }
-            break
-          }
-
-          const pnl = Math.round((xprem - ep) * lots * lotSize)
-          total += pnl
-          trades.push({
-            seq: trades.length + 1, type: fType, spot: fSpot, K, lots,
-            ep: +ep.toFixed(2), xprem: +xprem.toFixed(2),
-            xspot, pnl, why, tin, tout: allFce1m[xi]?.[0].slice(11, 16) ?? tin,
-            isFce: true,
-          })
-          if (why === 'sl' || why === 'trail') {
-            if (simMins(allFce1m[xi]?.[0].slice(11, 16) ?? '') < 750) slCountPre++; else slCountPost++
-          }
-          // 50% profit rule: any FCE trade that exits with ≥50% premium gain → day done
-          if (why !== 'sl' && ep > 0 && (xprem - ep) / ep >= 0.50) {
-            fce50ProfitDone = true
-          }
-          if (why === 'sl') {
-            fceSlCount++
-            if (fceSlCount >= 2) break  // max 2 FCE trades
-            fType = fType === 'CE' ? 'PE' : 'CE'
-            fSpot = xspot; fIdx = xi + 1
-            if (fIdx >= allFce1m.length) break
-          } else break  // fce_trail / fce_floor / eod → FCE chain ends
-        }
-
-        // Find which 5-min candle to resume from after FCE chain
-        const lastFceTout = fceHandoffState
-          ? '09:20'
-          : (trades.length > 0 ? trades[trades.length - 1].tout : fceEntryInfo.ft)
-        fceExitCandle5mIdx = dayCandles.findIndex(c => c[0].slice(11, 16) > lastFceTout)
-        if (fceExitCandle5mIdx < 0) fceExitCandle5mIdx = dayCandles.length
-
-        if (fce50ProfitDone) return { trades, total, slCountPre, slCountPost }  // day done
-      }
-    }
-  }
-
-  // ── Phase 1.5: FCE handoff continuation — trade open at 9:20, switch to normal exit criteria ──
-  if (fceHandoffState) {
-    const { type: hType, spot: hSpot, K: hK, ep: hEp, lots: hLots, fcPeak20: hFcPeak20, peakMove: hPeakMoveInit } = fceHandoffState
-    const hSl = hType === 'CE' ? hSpot - 25 : hSpot + 25
-    let hPeakPremPct  = fceHandoffState.peakPremPct  ?? 0
-    let hPeakCumulPct = fceHandoffState.peakCumulPct ?? -Infinity
-    let hPeakMove     = hPeakMoveInit ?? 0
-    let hXspot = null, hXprem = null, hXi = -1, hWhy = 'eod'
-    const startIdx = fceExitCandle5mIdx >= 0 ? fceExitCandle5mIdx : 0
-
-    for (let i = startIdx; i < dayCandles.length; i++) {
-      const [ts, , hi, lo] = dayCandles[i]
-      const T = optT(date, ts.slice(11, 16), expiryDate)
-      const tStr = ts.slice(11, 16)
-
-      const favPrem     = getP(hType, hType === 'CE' ? hi : lo, hK, T, tStr)
-      const premPct     = (favPrem - hEp) / hEp
-      if (premPct > hPeakPremPct) hPeakPremPct = premPct
-      const favLivePnl  = (favPrem - hEp) * hLots * lotSize
-      const favCumulPct = capital > 0 ? (total + favLivePnl) / capital : 0
-      if (favCumulPct > hPeakCumulPct) hPeakCumulPct = favCumulPct
-
-      const move = hType === 'CE' ? hi - hSpot : hSpot - lo
-      if (move > hPeakMove) hPeakMove = move
-
-      // FCE carried floor (5%, per-trade premium-based) + main lock (cumulative P&L based)
-      const carriedFloor = hFcPeak20 ? 0.05 : null
-      const stdFloor     = lockProfit ? pdhlLockFloor(hPeakCumulPct) : null
-      const wcPremNeeded = carriedFloor !== null || stdFloor !== null
-      if (wcPremNeeded) {
-        const wcPrem = getP(hType, hType === 'CE' ? lo : hi, hK, T, tStr)
-        if (carriedFloor !== null && wcPrem <= hEp * (1 + carriedFloor)) {
-          hXspot = hType === 'CE' ? lo : hi; hXi = i; hXprem = hEp * (1 + carriedFloor); hWhy = 'lock_profit'; break
-        }
-        if (stdFloor !== null) {
-          const wcLivePnl = (wcPrem - hEp) * hLots * lotSize
-          if (capital > 0 && (total + wcLivePnl) / capital <= stdFloor) {
-            hXspot = hType === 'CE' ? lo : hi; hXi = i
-            hXprem = Math.max(0.01, hEp + (stdFloor * capital - total) / (hLots * lotSize))
-            hWhy = 'lock_profit'; break
-          }
-        }
-      }
-
-      // Normal trail SL (non-expiry)
-      if (!isExpiry) {
-        const lock = hPeakMove >= 200 ? 120 : hPeakMove >= 150 ? 75 : hPeakMove >= 100 ? 50 : 0
-        if (lock > 0) {
-          const tLvl = hType === 'CE' ? hSpot + lock : hSpot - lock
-          if ((hType === 'CE' ? lo <= tLvl : hi >= tLvl)) {
-            hXspot = tLvl; hXi = i; hXprem = getP(hType, hXspot, hK, T, tStr); hWhy = 'trail'; break
-          }
-        }
-      }
-
-      // 20-pt SL (carried from FCE)
-      if (hType === 'CE' ? lo <= hSl : hi >= hSl) {
-        hXspot = hSl; hXi = i; hXprem = getP(hType, hXspot, hK, T, tStr); hWhy = 'sl'; break
-      }
-    }
-
-    if (!hXprem) {
-      const lc = dayCandles[dayCandles.length - 1]
-      hXspot = lc[4]; hXprem = getP(hType, hXspot, hK, optT(date, lc[0].slice(11,16), expiryDate), lc[0].slice(11,16))
-      hWhy = 'eod'
-    }
-    const hPnl = Math.round((hXprem - hEp) * hLots * lotSize)
-    total += hPnl
-    const hTout = hXi >= 0 ? dayCandles[hXi]?.[0].slice(11,16) ?? '09:20' : '09:20'
-    trades.push({
-      seq: trades.length + 1, type: hType, spot: hSpot, K: hK, lots: hLots,
-      ep: +hEp.toFixed(2), xprem: +hXprem.toFixed(2),
-      xspot: hXspot, pnl: hPnl, why: hWhy, tin: '09:20', tout: hTout,
-      isFce: true, fceHandoff: true,
-    })
-    if (hWhy === 'sl' || hWhy === 'trail') {
-      const hMins = simMins(hTout)
-      if (hMins < 750) slCountPre++; else slCountPost++
-    }
-    // Update fceExitCandle5mIdx to after this continuation trade
-    if (hXi >= 0) fceExitCandle5mIdx = hXi + 1
-  }
-
-  // ── Phase 2: Normal live-mode criteria (from fceExitCandle5mIdx or start) ──
-  const normalCandles = fceExitCandle5mIdx >= 0 ? dayCandles.slice(fceExitCandle5mIdx) : dayCandles
-  // Normal phase always runs after FCE (SL or fce_floor exits resume normal trading)
-  // The fce50ProfitDone case returns early above, so it never reaches here
-  const skipNormal = false
-
-  let si = -1, stype = null, sspot = 0
-  if (!skipNormal) {
-    for (let i = 0; i < normalCandles.length; i++) {
-      const [, o, hi, lo, c] = normalCandles[i]
-      const nearPDH = hi >= pdh - 2
-      const nearPDL = lo <= pdl + 2
-      if (nearPDH || nearPDL) {
-        stype = c > o ? 'CE' : 'PE'
-        sspot = nearPDH ? pdh : pdl
-        si    = i; break
-      }
-    }
-  }
-
-  if (si >= 0) {
-    let type = stype, spot = sspot, idx = si
-    for (let _g = 0; _g < MAX_TRADES; _g++) {
-      const tin = normalCandles[idx][0].slice(11, 16)
-      if (simLossLimitHit(lossMode, isExpiry, applyOnExpiry, slCountPre, slCountPost, simMins(tin))) break
-      const leg = simLeg(normalCandles, idx, type, spot, false, 0)
-      const { ep, lots, xspot, xprem, xi, why, K } = leg
-      const pnl = Math.round((xprem - ep) * lots * lotSize)
-      total += pnl
-      trades.push({
-        seq: trades.length + 1, type, spot, K, lots,
-        ep: +ep.toFixed(2), xprem: +xprem.toFixed(2),
-        xspot, pnl, why, tin, tout: normalCandles[xi][0].slice(11, 16),
-      })
-      if (why === 'sl' || why === 'trail') {
-        if (simMins(normalCandles[xi][0].slice(11, 16)) < 750) slCountPre++; else slCountPost++
-      }
-      if (why === 'sl' && xi + 1 < normalCandles.length) {
-        type = type === 'CE' ? 'PE' : 'CE'; spot = xspot; idx = xi + 1
-      } else break
-    }
-  }
-
-  if (trades.length === 0) return null
-
-  // First touch/entry info for display
-  const firstTrade = trades[0]
-  const ft    = fceEntryInfo?.ft    ?? firstTrade.tin
-  const ftype = fceEntryInfo?.ftype ?? firstTrade.type
-  const fspot = fceEntryInfo?.fspot ?? firstTrade.spot
-  return { ft, ftype, fspot, pnl: total, n: trades.length, trades }
-}
-
-// Simulate one day under Target Mode rules:
-//   • 30% of capital (rounded down to nearest 5000, min 5000)
-//   • FCE always on (requires dayCandles1m)
-//   • 2 SL hard stop
-//   • Exit when cumulative P&L reaches 10% (non-expiry) or 17% (expiry) of initialCapital
-//   • Expiry: same lot sizing as non-expiry (30% of capital), initialCapital = lots × lotSize × entry premium
-function optSimDayTargetMode(dayCandles, pdh, pdl, date, capital, slType = 'index', otm = 0, isExpiry = false, expiryDate = null, premFn = null, lotSize = OPT_LOT, dayCandles1m = null, lockProfit = true, tmCapOverride = null, maxSlOverride = null) {
-  const getP     = premFn ?? ((t, s, k, T) => bsPremium(t, s, k, T, OPT_RF, OPT_IV))
-  const tmCap    = tmCapOverride ?? Math.max(5000, Math.floor(capital * 0.30 / 5000) * 5000)
-  const tgtPct   = isExpiry ? 0.17 : 0.10
-  const MAX_SL   = maxSlOverride ?? 2
-
-  const trades = []
-  let total = 0, slCount = 0
-  let sl2CumulPct = null  // cumulative P&L % (fraction) captured at 2nd SL exit — used for final-trade lock
-  let initialCapital = null
-
-  function getTmLots(ep) {
-    return Math.max(1, Math.round(tmCap / (ep * lotSize)))
-  }
-
-  function captureInitCap(ep, lots) {
-    if (initialCapital !== null) return
-    initialCapital = tmCap
-  }
-
-  // Returns the target-exit premium if achievable this candle, else null
-  function checkTmTarget(ep, lots, favPrem) {
-    if (initialCapital === null) return null
-    const targetRs = initialCapital * tgtPct
-    const neededRs = targetRs - total
-    if (neededRs <= 0) return ep
-    const exitPrem = ep + neededRs / (lots * lotSize)
-    return favPrem >= exitPrem ? exitPrem : null
-  }
-
-  function simLeg(candles, idx, type, spot, emergencySlThreshold = null) {
-    const K   = otmK(spot, type, otm)
-    const tin = candles[idx][0].slice(11, 16)
-    const T0  = optT(date, tin, expiryDate)
-    const ep  = Math.max(0.5, getP(type, spot, K, T0, tin))
-    const lots = getTmLots(ep)
-    captureInitCap(ep, lots)
-
-    // Final-trade loss lock state (fresh per simLeg call)
-    let tmLossLockFloor = null
-    let tmLossLockSlSuppressed = false
-    const isFinalTrade = !isExpiry && slCount === 2 && sl2CumulPct !== null
-
-    // Expiry: 0.12% from entry spot. Non-expiry: max/min 25/45pts from first touched level.
-    let sl
-    if (isExpiry) {
-      const slPts = Math.floor(spot * 0.0012)
-      sl = type === 'CE' ? spot - slPts : spot + slPts
-    } else {
-      const ref = firstTouchedLevel ?? spot
-      sl = type === 'CE' ? Math.max(ref - 25, spot - 45) : Math.min(ref + 25, spot + 45)
-    }
-
-    let xspot = null, xprem = null, xi = candles.length - 1, why = 'eod'
-    let peakPremPct = 0, peakMove = 0, peakCumulPct = -Infinity
-    let expiry100pctHit = false
-
-    for (let i = idx + 1; i < candles.length; i++) {
-      const [ts, , hi, lo] = candles[i]
-      const T    = optT(date, ts.slice(11, 16), expiryDate)
-      const tStr = ts.slice(11, 16)
-
-      const favSpot    = type === 'CE' ? hi : lo
-      const favPrem    = getP(type, favSpot, K, T, tStr)
-      const premPct    = (favPrem - ep) / ep
-      if (premPct > peakPremPct) peakPremPct = premPct
-      const refCap     = initialCapital ?? tmCap
-      const favLivePnl = (favPrem - ep) * lots * lotSize
-      const favCumPct  = refCap > 0 ? (total + favLivePnl) / refCap : 0
-      if (favCumPct > peakCumulPct) peakCumulPct = favCumPct
-
-      // Cumulative target: non-expiry only (expiry uses per-trade 60%@100% lock instead)
-      if (!isExpiry) {
-        const tgtPrem = checkTmTarget(ep, lots, favPrem)
-        if (tgtPrem !== null) { xspot = favSpot; xi = i; xprem = tgtPrem; why = 'tm_target'; break }
-      }
-
-      // pdhlLockFloor: non-expiry only
-      if (lockProfit && !isExpiry) {
-        const lockFloorPct = pdhlLockFloor(peakCumulPct)
-        if (lockFloorPct !== null) {
-          const refCap2   = initialCapital ?? tmCap
-          const wcPrem    = getP(type, type === 'CE' ? lo : hi, K, T, tStr)
-          const wcLivePnl = (wcPrem - ep) * lots * lotSize
-          if (refCap2 > 0 && (total + wcLivePnl) / refCap2 <= lockFloorPct) {
-            xspot = type === 'CE' ? lo : hi; xi = i
-            xprem = Math.max(0.01, ep + (lockFloorPct * refCap2 - total) / (lots * lotSize))
-            why = 'lock_profit'; break
-          }
-        }
-      }
-
-      const move = type === 'CE' ? hi - spot : spot - lo
-      if (move > peakMove) peakMove = move
-
-      if (!isExpiry) {
-        const lock = peakMove >= 200 ? 120 : peakMove >= 150 ? 75 : peakMove >= 100 ? 50 : 0
-        if (lock > 0) {
-          const tLvl = type === 'CE' ? spot + lock : spot - lock
-          if (type === 'CE' ? lo <= tLvl : hi >= tLvl) {
-            xspot = tLvl; xi = i; xprem = getP(type, xspot, K, T, tStr); why = 'trail'; break
-          }
-        }
-      }
-
-      // Expiry: 60% lock once premium hits 100% gain
-      if (isExpiry) {
-        if (!expiry100pctHit && premPct >= 1.0) expiry100pctHit = true
-        if (expiry100pctHit) {
-          const wcPrem = getP(type, type === 'CE' ? lo : hi, K, T, tStr)
-          if ((wcPrem - ep) / ep < 0.60) {
-            xspot = type === 'CE' ? lo : hi; xi = i
-            xprem = Math.max(0.01, ep * 1.60); why = 'lock_profit'; break
-          }
-        }
-      }
-
-      // Premium SL: expiry = 30% drop (regular SL, allows re-entry); non-expiry final trade = 10% hard stop
-      if (emergencySlThreshold !== null && ep > 0) {
-        const wcPrem = getP(type, type === 'CE' ? lo : hi, K, T, tStr)
-        if ((ep - wcPrem) / ep >= emergencySlThreshold) {
-          xspot = type === 'CE' ? lo : hi; xi = i
-          xprem = Math.max(0.01, ep * (1 - emergencySlThreshold))
-          why = isExpiry ? 'sl' : 'emergency_sl_final'; break
-        }
-      }
-
-      // Final-trade loss lock: arm on half-recovery, upgrade at 0%, exit when floor breached
-      if (isFinalTrade) {
-        if (!tmLossLockSlSuppressed && favCumPct >= sl2CumulPct / 2) {
-          tmLossLockFloor = sl2CumulPct
-          tmLossLockSlSuppressed = true
-        }
-        if (tmLossLockSlSuppressed && tmLossLockFloor < -0.10 && favCumPct >= 0) {
-          tmLossLockFloor = -0.10
-        }
-        if (tmLossLockSlSuppressed) {
-          const wcPrem2    = getP(type, type === 'CE' ? lo : hi, K, T, tStr)
-          const wcLivePnl2 = (wcPrem2 - ep) * lots * lotSize
-          const wcCumPct2  = refCap > 0 ? (total + wcLivePnl2) / refCap : 0
-          if (wcCumPct2 <= tmLossLockFloor) {
-            xspot = type === 'CE' ? lo : hi; xi = i
-            xprem = Math.max(0.01, ep + (tmLossLockFloor * refCap - total) / (lots * lotSize))
-            why = 'tm_loss_lock'; break
-          }
-        }
-      }
-
-      // Index SL: applies on both expiry (0.12% from spot) and non-expiry (25/45pts)
-      if (!tmLossLockSlSuppressed && (type === 'CE' ? lo <= sl : hi >= sl)) { xspot = sl; xi = i; xprem = getP(type, xspot, K, T, tStr); why = 'sl'; break }
-    }
-
-    if (!xprem) {
-      const lc = candles[candles.length - 1]
-      xspot = lc[4]; xi = candles.length - 1
-      xprem = getP(type, xspot, K, optT(date, lc[0].slice(11, 16), expiryDate), lc[0].slice(11, 16))
-      why = 'eod'
-    }
-    return { K, ep, lots, xspot, xprem, xi, why, tin, peakMove }
-  }
-
-  function earlyReturn() {
-    if (trades.length === 0) return null
-    const ft0 = trades[0]
-    const ic  = initialCapital ?? tmCap
-    return {
-      ft: ft0.tin, ftype: ft0.type, fspot: ft0.spot,
-      pnl: total, n: trades.length, trades, initialCapital: ic, targetRs: ic * tgtPct,
-    }
-  }
-
-  // ── Live-mode phase ──────────────────────────────────────────────────
-  let firstTouchedLevel = null  // first PDH/PDL touched — SL anchor for all legs
-
-  if (slCount < MAX_SL) {
-    const normalCandles = dayCandles
-    let si = -1, stype = null, sspot = 0
-    for (let i = 0; i < normalCandles.length; i++) {
-      const [, o, hi, lo, c] = normalCandles[i]
-      const nearPDH = hi >= pdh - 2 && lo <= pdh + 2  // candle straddles or is near PDH (excludes gap-up)
-      const nearPDL = lo <= pdl + 2 && hi >= pdl - 2  // candle straddles or is near PDL (excludes gap-down)
-      if (nearPDH || nearPDL) { stype = c > o ? 'CE' : 'PE'; sspot = nearPDH ? pdh : pdl; si = i; break }
-    }
-    if (si >= 0 && stype) {
-      if (firstTouchedLevel === null) firstTouchedLevel = sspot
-      let type = stype, spot = sspot, idx = si
-      for (let _g = 0; _g < 10 && slCount < MAX_SL; _g++) {
-        // Expiry: 30% premium SL (counts as regular SL, allows re-entry up to MAX_SL); non-expiry: 10% final-trade hard stop
-        const _emergThreshold = isExpiry ? 0.30 : null
-        const leg = simLeg(normalCandles, idx, type, spot, _emergThreshold)
-        const { ep, lots, xspot, xprem, xi, why, K } = leg
-        const pnl = Math.round((xprem - ep) * lots * lotSize)
-        total += pnl
-        trades.push({
-          seq: trades.length + 1, type, spot, K, lots,
-          ep: +ep.toFixed(2), xprem: +xprem.toFixed(2), xspot, pnl, why,
-          tin: normalCandles[idx][0].slice(11, 16), tout: normalCandles[xi][0].slice(11, 16),
-        })
-        if (why === 'tm_target' || why === 'emergency_sl_final' || why === 'tm_loss_lock') break
-        if (why === 'sl') {
-          slCount++
-          if (!isExpiry && slCount === 2 && sl2CumulPct === null && initialCapital != null) {
-            sl2CumulPct = initialCapital > 0 ? total / initialCapital : 0
-          }
-          if (slCount >= MAX_SL) break
-          type = type === 'CE' ? 'PE' : 'CE'; spot = xspot; idx = xi + 1; if (idx >= normalCandles.length) break
-        }
-        else break
-      }
-    }
-  }
-
-  if (trades.length === 0) return null
-  return earlyReturn()
-}
-
-// ── Early FCE (extended FCE window 9:15–9:44) simulation ─────────────────────
-// Comparison variant for analysis: extends FCE entry window from 9:15–9:20 to 9:15–9:44.
-// SLs during the extended window count toward a shared budget (not separate fceSlCount).
-// No FCE premium milestones (60%/20%); exits are: 25-pt spot SL, 10% target, lock-profit.
-// After 9:45 (or if no early touch), remaining budget continues in normal 5-min candle-close phase.
-// maxSl: total SL budget for the day (1, 2, or 3).
-function optSimDayEarlyFce(dayCandles, pdh, pdl, date, capital, isExpiry, expiryDate, premFn, lotSize, dayCandles1m, maxSl, tmCapOverride) {
-  const getP  = premFn ?? ((t, s, k, T) => bsPremium(t, s, k, T, OPT_RF, OPT_IV))
-  const tmCap = tmCapOverride ?? Math.max(5000, Math.floor(capital * 0.30 / 5000) * 5000)
-  const tgtPct = isExpiry ? 0.17 : 0.10
-  const MAX_SL = isExpiry ? 1 : maxSl
-
-  const trades = []
-  let total = 0, slCount = 0
-  let initialCapital = null
-  let firstTouchedLevel = null
-  let earlyFceUsed = false
-
-  function getTmLots(ep) { return Math.max(1, Math.round(tmCap / (ep * lotSize))) }
-  function captureInitCap() { if (initialCapital === null) initialCapital = tmCap }
-
-  function checkTmTarget(ep, lots, favPrem) {
-    if (initialCapital === null) return null
-    const need = initialCapital * tgtPct - total
-    if (need <= 0) return ep
-    const xp = ep + need / (lots * lotSize)
-    return favPrem >= xp ? xp : null
-  }
-
-  // Single-leg simulation.
-  //   useFceSl  : true  → SL = entry spot ± 25
-  //               false → SL = max/min(keyLevel ± 25, entry ± 45)
-  //   handoffStr: if set ('09:45'), close position at that time boundary
-  //   useTrail  : apply spot-move trailing exit (normal phase only)
-  function simLegExt(candles, idx, type, spot, useFceSl, handoffStr, useTrail) {
-    const K   = otmK(spot, type, 0)
-    const tin = candles[idx][0].slice(11, 16)
-    const T0  = optT(date, tin, expiryDate)
-    const ep  = Math.max(0.5, getP(type, spot, K, T0, tin))
-    const lots = getTmLots(ep)
-    captureInitCap()
-
-    const ref = firstTouchedLevel ?? spot
-    const sl = useFceSl
-      ? (type === 'CE' ? spot - 25 : spot + 25)
-      : (type === 'CE' ? Math.max(ref - 25, spot - 45) : Math.min(ref + 25, spot + 45))
-
-    let xspot = null, xprem = null, xi = candles.length - 1, why = 'eod'
-    let peakCumulPct = -Infinity, peakMove = 0
-
-    for (let i = idx + 1; i < candles.length; i++) {
-      const [ts, , hi, lo] = candles[i]
-      const T    = optT(date, ts.slice(11, 16), expiryDate)
-      const tStr = ts.slice(11, 16)
-
-      if (handoffStr && tStr >= handoffStr) {
-        const hc = candles[i - 1] ?? candles[idx]
-        xspot = hc[4]
-        xprem = getP(type, xspot, K, optT(date, hc[0].slice(11, 16), expiryDate), hc[0].slice(11, 16))
-        xi = i - 1; why = 'fce_handoff'; break
-      }
-
-      const favSpot    = type === 'CE' ? hi : lo
-      const favPrem    = getP(type, favSpot, K, T, tStr)
-      const refCap     = initialCapital ?? tmCap
-      const favLivePnl = (favPrem - ep) * lots * lotSize
-      const favCumPct  = refCap > 0 ? (total + favLivePnl) / refCap : 0
-      if (favCumPct > peakCumulPct) peakCumulPct = favCumPct
-
-      const tgtPrem = checkTmTarget(ep, lots, favPrem)
-      if (tgtPrem !== null) { xspot = favSpot; xi = i; xprem = tgtPrem; why = 'tm_target'; break }
-
-      if (!isExpiry) {
-        const lf = pdhlLockFloor(peakCumulPct)
-        if (lf !== null) {
-          const wcPrem    = getP(type, type === 'CE' ? lo : hi, K, T, tStr)
-          const wcLivePnl = (wcPrem - ep) * lots * lotSize
-          if (refCap > 0 && (total + wcLivePnl) / refCap <= lf) {
-            xspot = type === 'CE' ? lo : hi; xi = i
-            xprem = Math.max(0.01, ep + (lf * refCap - total) / (lots * lotSize))
-            why = 'lock_profit'; break
-          }
-        }
-      }
-
-      if (useTrail && !isExpiry) {
-        const move = type === 'CE' ? hi - spot : spot - lo
-        if (move > peakMove) peakMove = move
-        const lock = peakMove >= 200 ? 120 : peakMove >= 150 ? 75 : peakMove >= 100 ? 50 : 0
-        if (lock > 0) {
-          const tLvl = type === 'CE' ? spot + lock : spot - lock
-          if (type === 'CE' ? lo <= tLvl : hi >= tLvl) {
-            xspot = tLvl; xi = i; xprem = getP(type, xspot, K, T, tStr); why = 'trail'; break
-          }
-        }
-      }
-
-      if (!isExpiry && (type === 'CE' ? lo <= sl : hi >= sl)) {
-        xspot = sl; xi = i; xprem = getP(type, xspot, K, T, tStr); why = 'sl'; break
-      }
-    }
-
-    if (!xprem) {
-      const lc = candles[candles.length - 1]
-      xspot = lc[4]; xi = candles.length - 1
-      xprem = getP(type, xspot, K, optT(date, lc[0].slice(11, 16), expiryDate), lc[0].slice(11, 16))
-      why = 'eod'
-    }
-    return { K, ep, lots, xspot, xprem, xi, why, tin }
-  }
-
-  function earlyReturn() {
-    if (trades.length === 0) return null
-    const ic = initialCapital ?? tmCap
-    const ft0 = trades[0]
-    return { pnl: total, n: trades.length, trades, initialCapital: ic, targetRs: ic * tgtPct,
-             ft: ft0.tin, ftype: ft0.type, fspot: ft0.spot, earlyFceUsed }
-  }
-
-  // ── Extended FCE phase (9:15–9:44 using 1-min candles) ──────────────
-  let fceExitCandle5mIdx = -1
-  let fceHandoff = null  // { type, spot, K, ep, lots } when trade is still open at 9:45
-
-  if (!isExpiry && dayCandles1m && dayCandles1m.length > 0) {
-    const extFce1m = dayCandles1m.filter(c => { const t = c[0].slice(11, 16); return t >= '09:15' && t < '09:45' })
-    let touchLevel = null, touchIdx = -1
-
-    for (let i = 0; i < extFce1m.length; i++) {
-      const [, , hi, lo] = extFce1m[i]
-      if (hi >= pdh && lo <= pdh) { touchLevel = pdh; touchIdx = i; break }
-      if (lo <= pdl && hi >= pdl) { touchLevel = pdl; touchIdx = i; break }
-    }
-
-    if (touchLevel !== null) {
-      let entryIdx = -1, entryType = null
-      for (let i = touchIdx; i < extFce1m.length; i++) {
-        const [, , hi, lo] = extFce1m[i]
-        if (hi >= touchLevel + 10) { entryIdx = i; entryType = 'CE'; break }
-        if (lo <= touchLevel - 10) { entryIdx = i; entryType = 'PE'; break }
-      }
-
-      if (entryIdx >= 0 && entryType) {
-        earlyFceUsed = true
-        firstTouchedLevel = touchLevel
-        const entrySpot = entryType === 'CE' ? touchLevel + 10 : touchLevel - 10
-        const all1m = dayCandles1m.filter(c => c[0].slice(11, 16) >= extFce1m[entryIdx][0].slice(11, 16))
-        let fType = entryType, fSpot = entrySpot, fIdx = 0
-        let doneFce = false
-
-        for (let _g = 0; _g < 10 && slCount < MAX_SL; _g++) {
-          const leg = simLegExt(all1m, fIdx, fType, fSpot, true, '09:45', false)
-          const { ep, lots, xspot, xprem, xi, why, K, tin } = leg
-
-          if (why === 'fce_handoff') {
-            fceHandoff = { type: fType, spot: fSpot, K, ep, lots }
-            break
-          }
-
-          const pnl = Math.round((xprem - ep) * lots * lotSize)
-          total += pnl
-          trades.push({
-            seq: trades.length + 1, type: fType, spot: fSpot, K, lots,
-            ep: +ep.toFixed(2), xprem: +xprem.toFixed(2),
-            xspot, pnl, why, tin, tout: all1m[xi]?.[0].slice(11, 16) ?? tin, isFce: true,
-          })
-
-          if (why === 'tm_target' || why === 'lock_profit') { doneFce = true; break }
-          if (why === 'sl') {
-            slCount++
-            if (slCount >= MAX_SL) break
-            fType = fType === 'CE' ? 'PE' : 'CE'; fSpot = xspot; fIdx = xi + 1
-            if (fIdx >= all1m.length) break
-          } else break
-        }
-
-        if (doneFce) return earlyReturn()
-
-        fceExitCandle5mIdx = dayCandles.findIndex(c => c[0].slice(11, 16) >= '09:45')
-        if (fceExitCandle5mIdx < 0) fceExitCandle5mIdx = dayCandles.length
-      }
-    }
-  }
-
-  // ── 9:45 handoff: continue open FCE position on 5-min candles ────────
-  if (fceHandoff && slCount < MAX_SL) {
-    const { type: hType, spot: hSpot, K: hK, ep: hEp, lots: hLots } = fceHandoff
-    const hSl = hType === 'CE' ? hSpot - 25 : hSpot + 25
-    const startIdx = fceExitCandle5mIdx >= 0 ? fceExitCandle5mIdx : 0
-
-    let hXspot = null, hXprem = null, hXi = -1, hWhy = 'eod'
-    let hPeakCumulPct = -Infinity
-
-    for (let i = startIdx; i < dayCandles.length; i++) {
-      const [ts, , hi, lo] = dayCandles[i]
-      const T    = optT(date, ts.slice(11, 16), expiryDate)
-      const tStr = ts.slice(11, 16)
-
-      const favSpot    = hType === 'CE' ? hi : lo
-      const favPrem    = getP(hType, favSpot, hK, T, tStr)
-      const refCap     = initialCapital ?? tmCap
-      const favLivePnl = (favPrem - hEp) * hLots * lotSize
-      const favCumPct  = refCap > 0 ? (total + favLivePnl) / refCap : 0
-      if (favCumPct > hPeakCumulPct) hPeakCumulPct = favCumPct
-
-      const tgtPrem = checkTmTarget(hEp, hLots, favPrem)
-      if (tgtPrem !== null) { hXspot = favSpot; hXi = i; hXprem = tgtPrem; hWhy = 'tm_target'; break }
-
-      if (!isExpiry) {
-        const lf = pdhlLockFloor(hPeakCumulPct)
-        if (lf !== null) {
-          const wcPrem    = getP(hType, hType === 'CE' ? lo : hi, hK, T, tStr)
-          const wcLivePnl = (wcPrem - hEp) * hLots * lotSize
-          if (refCap > 0 && (total + wcLivePnl) / refCap <= lf) {
-            hXspot = hType === 'CE' ? lo : hi; hXi = i
-            hXprem = Math.max(0.01, hEp + (lf * refCap - total) / (hLots * lotSize))
-            hWhy = 'lock_profit'; break
-          }
-        }
-      }
-
-      if (!isExpiry && (hType === 'CE' ? lo <= hSl : hi >= hSl)) {
-        hXspot = hSl; hXi = i; hXprem = getP(hType, hXspot, hK, T, tStr); hWhy = 'sl'; break
-      }
-    }
-
-    if (!hXprem) {
-      const lc = dayCandles[dayCandles.length - 1]
-      hXspot = lc[4]; hXi = dayCandles.length - 1
-      hXprem = getP(hType, hXspot, hK, optT(date, lc[0].slice(11, 16), expiryDate), lc[0].slice(11, 16))
-      hWhy = 'eod'
-    }
-
-    const hPnl = Math.round((hXprem - hEp) * hLots * lotSize)
-    total += hPnl
-    const hTout = hXi >= 0 ? (dayCandles[hXi]?.[0].slice(11, 16) ?? '09:45') : '09:45'
-    trades.push({
-      seq: trades.length + 1, type: hType, spot: hSpot, K: hK, lots: hLots,
-      ep: +hEp.toFixed(2), xprem: +hXprem.toFixed(2),
-      xspot: hXspot, pnl: hPnl, why: hWhy, tin: '09:45', tout: hTout, isFce: true, fceHandoff: true,
-    })
-    if (hXi >= 0) fceExitCandle5mIdx = hXi + 1
-    if (hWhy === 'sl') slCount++
-    if (hWhy === 'tm_target' || hWhy === 'lock_profit') return earlyReturn()
-  }
-
-  // ── Normal phase (5-min candle-close, remaining SL budget) ───────────
-  if (slCount < MAX_SL) {
-    const normalCandles = fceExitCandle5mIdx >= 0 ? dayCandles.slice(fceExitCandle5mIdx) : dayCandles
-    let si = -1, stype = null, sspot = 0
-    for (let i = 0; i < normalCandles.length; i++) {
-      const [, o, hi, lo, c] = normalCandles[i]
-      const nearPDH = hi >= pdh - 2 && lo <= pdh + 2
-      const nearPDL = lo <= pdl + 2 && hi >= pdl - 2
-      if (nearPDH || nearPDL) { stype = c > o ? 'CE' : 'PE'; sspot = nearPDH ? pdh : pdl; si = i; break }
-    }
-
-    if (si >= 0 && stype) {
-      if (firstTouchedLevel === null) firstTouchedLevel = sspot
-      let type = stype, spot = sspot, idx = si
-      for (let _g = 0; _g < 10 && slCount < MAX_SL; _g++) {
-        const leg = simLegExt(normalCandles, idx, type, spot, false, null, true)
-        const { ep, lots, xspot, xprem, xi, why, K } = leg
-        const pnl = Math.round((xprem - ep) * lots * lotSize)
-        total += pnl
-        trades.push({
-          seq: trades.length + 1, type, spot, K, lots,
-          ep: +ep.toFixed(2), xprem: +xprem.toFixed(2), xspot, pnl, why,
-          tin: normalCandles[idx][0].slice(11, 16), tout: normalCandles[xi][0].slice(11, 16),
-        })
-        if (why === 'tm_target' || why === 'lock_profit' || why === 'trail') break
-        if (why === 'sl') {
-          slCount++
-          if (slCount >= MAX_SL) break
-          type = type === 'CE' ? 'PE' : 'CE'; spot = xspot; idx = xi + 1
-          if (idx >= normalCandles.length) break
-        } else break
-      }
-    }
-  }
-
-  if (trades.length === 0) return null
-  return earlyReturn()
-}
-
-async function fetchNifty1mRange(from, to) {
-  const candles = []
-  let cur = new Date(from + 'T00:00:00Z').getTime()
-  const endMs = new Date(to + 'T00:00:00Z').getTime()
-  while (cur <= endMs) {
-    const chunkEndMs = Math.min(cur + 29 * 86400000, endMs)
-    const f = new Date(cur).toISOString().slice(0, 10)
-    const t = new Date(chunkEndMs).toISOString().slice(0, 10)
-    const r = await kiteGet(`/instruments/historical/${NIFTY_INDEX_TOKEN}/minute?from=${f}+09:00:00&to=${t}+15:30:00`)
-    const raw = r.data?.candles ?? []
-    candles.push(...raw.map(c => [c[0], c[1], c[2], c[3], c[4]]))
-    cur = chunkEndMs + 86400000
-  }
-  return candles
-}
-
-// Simulate one day using instant-placement criteria:
-//   touch  = first 1-min candle whose high/low range hits within 3 pts of PDH or PDL
-//   entry  = close of the very next 1-min candle ("15 seconds later")
-//   type   = CE if next close > touchLevel+10 (breakout), else PE (reversal), and vice-versa for PDL
-//   SL     = anchored to touchLevel ± slPts (first trade); subsequent reversals anchor to their entry
-function optSimDayInstant(dayCandles1m, pdh, pdl, date, capital = OPT_CAP, slType = 'index', otm = 1, lossMode = 1, applyOnExpiry = false, isExpiryDay = false, expiryDate = null, premFn = null, lotSize = OPT_LOT, reducingCapital = false, fixedLots = null) {
-  const TOUCH_BUF = 3   // within 3 pts of PDH/PDL counts as a touch
-  const BREAK_PTS = 10  // must exceed level by 10+ pts for breakout direction
-
-  let si = -1, touchType = null, touchLevel = null
-  for (let i = 0; i < dayCandles1m.length; i++) {
-    const [, , h, l] = dayCandles1m[i]
-    if (h >= pdh - TOUCH_BUF && l <= pdh + TOUCH_BUF) { si = i; touchType = 'PDH'; touchLevel = pdh; break }
-    if (l <= pdl + TOUCH_BUF && h >= pdl - TOUCH_BUF) { si = i; touchType = 'PDL'; touchLevel = pdl; break }
-  }
-  if (si < 0 || si + 1 >= dayCandles1m.length) return null
-
-  const getP = premFn ?? ((t, s, k, T, _tm) => bsPremium(t, s, k, T, OPT_RF, OPT_IV))
-
-  const entryCandle = dayCandles1m[si + 1]
-  const entryClose  = entryCandle[4]
-
-  let stype
-  if (touchType === 'PDH') {
-    stype = entryClose > touchLevel + BREAK_PTS ? 'CE' : 'PE'
-  } else {
-    stype = entryClose < touchLevel - BREAK_PTS ? 'PE' : 'CE'
-  }
-
-  function scenario(tgtPts, trailTrig, trailSl) {
-    const MAX_TRADES = 10
-    let type     = stype
-    let spot     = entryClose
-    let slAnchor = touchLevel   // first trade: SL from PDH/PDL; reversals: SL from new entry
-    let idx      = si + 1
-    let total    = 0
-    const trades = []
-    let slCountPre = 0, slCountPost = 0
-
-    for (let _g = 0; _g < MAX_TRADES; _g++) {
-      const K      = otmK(spot, type, otm)
-      const tin    = dayCandles1m[idx][0].slice(11, 16)
-      if (simLossLimitHit(lossMode, isExpiryDay, applyOnExpiry, slCountPre, slCountPost, simMins(tin))) break
-      const T0     = optT(date, tin, expiryDate)
-      const ep     = Math.max(0.5, getP(type, spot, K, T0, tin))
-      const effCap = reducingCapital ? capital * capMultiplier(slCountPre + slCountPost) : capital
-      const lots   = fixedLots != null ? fixedLots : Math.max(1, Math.floor(effCap / (ep * lotSize)))
-
-      const slPct  = slType.startsWith('pct') ? parseInt(slType.slice(3)) / 100 : null
-      const slPts  = slPct != null ? null
-                   : slType === 'index' ? OPT_SL
-                   : /^idx\d+$/.test(slType) ? parseInt(slType.slice(3)) : OPT_SL
-      const sl     = slPts != null ? (type === 'CE' ? slAnchor - slPts : slAnchor + slPts) : null
-      const slPrem = slPct != null ? ep * (1 - slPct) : null
-      const tgt    = tgtPts != null ? (type === 'CE' ? spot + tgtPts : spot - tgtPts) : null
-
-      let xspot = null, xprem = null, xi = dayCandles1m.length - 1
-      let why = 'eod', ton = false, tslLvl = null
-
-      for (let i = idx + 1; i < dayCandles1m.length; i++) {
-        const [ts, , hi, lo] = dayCandles1m[i]
-        const T = optT(date, ts.slice(11, 16), expiryDate)
-
-        if (trailTrig != null && !ton) {
-          const trig = type === 'CE' ? spot + trailTrig : spot - trailTrig
-          if (type === 'CE' ? hi >= trig : lo <= trig) {
-            ton    = true
-            tslLvl = type === 'CE' ? spot + trailSl : spot - trailSl
-          }
-        }
-        if (ton) {
-          if (type === 'CE' ? lo <= tslLvl : hi >= tslLvl) {
-            xspot = tslLvl; xi = i
-            xprem = getP(type, xspot, K, T, ts.slice(11, 16))
-            why   = 'trail'; break
-          }
-        } else if (sl != null) {
-          if (type === 'CE' ? lo <= sl : hi >= sl) {
-            xspot = sl; xi = i
-            xprem = getP(type, xspot, K, T, ts.slice(11, 16))
-            why   = 'sl'; break
-          }
-        } else if (slPrem != null) {
-          const wc   = type === 'CE' ? lo : hi
-          const pCur = getP(type, wc, K, T, ts.slice(11, 16))
-          if (pCur <= slPrem) { xspot = wc; xi = i; xprem = pCur; why = 'sl'; break }
-        }
-
-        if (tgt != null && (type === 'CE' ? hi >= tgt : lo <= tgt)) {
-          xspot = tgt; xi = i
-          xprem = getP(type, xspot, K, T, ts.slice(11, 16))
-          why   = 'target'; break
-        }
-      }
-
-      if (!xprem) {
-        const lc = dayCandles1m[dayCandles1m.length - 1]
-        xspot    = lc[4]; xi = dayCandles1m.length - 1
-        xprem    = getP(type, xspot, K, optT(date, lc[0].slice(11, 16), expiryDate), lc[0].slice(11, 16))
-        why      = 'eod'
-      }
-
-      const pnl  = Math.round((xprem - ep) * lots * lotSize)
-      const tout = dayCandles1m[xi][0].slice(11, 16)
-      total += pnl
-      trades.push({
-        seq: trades.length + 1, type, spot, K, lots,
-        ep: +ep.toFixed(2), xprem: +xprem.toFixed(2),
-        xspot, pnl, why, tin, tout,
-      })
-      if (why === 'sl' || why === 'trail') {
-        if (simMins(tout) < 750) slCountPre++ ; else slCountPost++
-      }
-
-      if (why === 'sl' && xi + 1 < dayCandles1m.length) {
-        type     = type === 'CE' ? 'PE' : 'CE'
-        spot     = xspot
-        slAnchor = xspot   // reversal anchors SL to its own entry
-        idx      = xi + 1
-      } else break
-    }
-
-    return { pnl: total, n: trades.length, trades }
-  }
-
-  return {
-    ft:    entryCandle[0].slice(11, 16),
-    ftype: stype,
-    fspot: parseFloat(entryClose.toFixed(2)),
-    eod:   scenario(null,    null,      null),
-    t50:   scenario(50,      null,      null),
-    t100:  scenario(100,     null,      null),
-    trail: scenario(null,    OPT_TTRIG, OPT_TSL),
-  }
 }
 
 // Classify a trading day: 'gap' | 'range' | 'pdhl' | 'none'
@@ -6012,910 +4495,6 @@ function classifyDayType(dayCandles, pdh, pdl) {
   if (dayCandles.some(c => (c[2] >= pdh && c[3] <= pdh) || (c[2] >= pdl && c[3] <= pdl))) return 'pdhl'
   return 'none'
 }
-
-// Simulate one day of Gap & Go trading using 5-min candles.
-// Returns { pnl, n, trades } or null if no gap condition is met.
-function optSimDayGapGo(dayCandles, pdh, pdl, date, capital, otm = 0, expiryDate = null, premFn = null, lotSize = OPT_LOT, fixedLots = null, maxSl = 4) {
-  const getP = premFn ?? ((t, s, k, T) => bsPremium(t, s, k, T, OPT_RF, OPT_IV))
-
-  // Phase 1: gap detection — use first candle open vs PDH/PDL
-  if (!dayCandles.length) return null
-  const open = dayCandles[0][1]
-  let gapSide = null
-  if      (open > pdh * 1.0025) gapSide = 'up'
-  else if (open < pdl * 0.9975) gapSide = 'down'
-  if (!gapSide) return null
-
-  // Phase 2: gap persistence — first 3 candles (9:15, 9:20, 9:25) must stay > 0.1% from PDH/PDL
-  const orCandles = dayCandles.filter(c => { const t = c[0].slice(11, 16); return t >= '09:15' && t < '09:30' })
-  if (orCandles.length < 3) return null
-  for (const c of orCandles) {
-    if (gapSide === 'up'   && c[3] <= pdh * 1.001) return null
-    if (gapSide === 'down' && c[2] >= pdl * 0.999) return null
-  }
-
-  // Phase 3: OR levels
-  const orHigh = parseFloat(Math.max(...orCandles.map(c => c[2])).toFixed(2))
-  const orLow  = parseFloat(Math.min(...orCandles.map(c => c[3])).toFixed(2))
-
-  const postOrCandles = dayCandles.filter(c => c[0].slice(11, 16) >= '09:30')
-  const trades = []
-  let tradeCount = 0, exitCount = 0, slExitCount = 0, dayDone = false, reverseNow = null, cumulPnl = 0, pendingEntry = null
-
-  const openTrade = (type, entrySpot, slLevel, candleIdx) => {
-    const tStr  = postOrCandles[candleIdx][0].slice(11, 16)
-    const K     = otmK(entrySpot, type, otm)
-    const T     = optT(date, tStr, expiryDate)
-    const ep    = Math.max(0.5, getP(type, entrySpot, K, T, tStr))
-    const lots  = fixedLots != null ? fixedLots : Math.max(1, Math.floor(capital / (ep * lotSize)))
-    trades.push({ type, entrySpot, entryPremium: ep, slLevel, strike: K, lots, peakMove: 0, peakCumulPct: -Infinity, entryTime: tStr, exitIdx: null })
-    tradeCount++
-  }
-
-  const closeTrade = (reason, exitSpot, candleIdx, overridePrem = null) => {
-    const t    = trades[trades.length - 1]
-    const tStr = postOrCandles[candleIdx][0].slice(11, 16)
-    const T    = optT(date, tStr, expiryDate)
-    const xp   = overridePrem != null ? Math.max(0.01, overridePrem) : Math.max(0.01, getP(t.type, exitSpot, t.strike, T, tStr))
-    const pnl  = Math.round((xp - t.entryPremium) * t.lots * lotSize)
-    t.exitIdx = candleIdx; t.exitSpot = exitSpot; t.exitTime = tStr
-    t.exitPremium = xp; t.pnl = pnl; t.exitReason = reason
-    exitCount++
-    if (reason === 'sl') slExitCount++
-    cumulPnl += pnl
-    if (reason === 'lock_profit' || slExitCount >= maxSl) { dayDone = true }
-    else { reverseNow = { type: t.type === 'CE' ? 'PE' : 'CE' } }
-  }
-
-  for (let i = 0; i < postOrCandles.length && !dayDone; i++) {
-    const [ts, co, hi, lo, cc] = postOrCandles[i]
-
-    // Check active trade exit first
-    const active = trades.length > 0 && trades[trades.length - 1].exitIdx === null
-    if (active) {
-      const t    = trades[trades.length - 1]
-      const tStr = postOrCandles[i][0].slice(11, 16)
-      const T    = optT(date, tStr, expiryDate)
-
-      const candlePeak   = t.type === 'CE' ? hi - t.entrySpot : t.entrySpot - lo
-      if (candlePeak > t.peakMove) t.peakMove = candlePeak
-      const bestSpot     = t.type === 'CE' ? hi : lo
-      const bestPrem     = Math.max(0.01, getP(t.type, bestSpot, t.strike, T, tStr))
-      const bestLivePnl  = (bestPrem - t.entryPremium) * t.lots * lotSize
-      const bestCumulPct = capital > 0 ? (cumulPnl + bestLivePnl) / capital : 0
-      if (bestCumulPct > t.peakCumulPct) t.peakCumulPct = bestCumulPct
-
-      const lockFloor   = pdhlIndexLockFloor(t.peakMove)
-      const lockLevel   = lockFloor !== null
-        ? (t.type === 'CE' ? t.entrySpot + lockFloor : t.entrySpot - lockFloor)
-        : null
-      const isExpirySim = expiryDate != null && date === expiryDate.slice(0, 10)
-      const cumulFloor  = isExpirySim ? pdhlExpiryLockFloor(t.peakCumulPct) : pdhlLockFloor(t.peakCumulPct)
-
-      let exitReason = null, exitSpot = null, exitPremOverride = null
-      if (t.type === 'CE') {
-        if (lo <= t.slLevel)                            { exitReason = 'sl';          exitSpot = t.slLevel  }
-        else if (lockLevel !== null && lo <= lockLevel) { exitReason = 'lock_profit'; exitSpot = lockLevel  }
-        else if (cumulFloor !== null) {
-          const wcPrem    = Math.max(0.01, getP(t.type, lo, t.strike, T, tStr))
-          const wcLivePnl = (wcPrem - t.entryPremium) * t.lots * lotSize
-          if (capital > 0 && (cumulPnl + wcLivePnl) / capital <= cumulFloor) {
-            exitReason = 'lock_profit'; exitSpot = lo
-            exitPremOverride = Math.max(0.01, t.entryPremium + (cumulFloor * capital - cumulPnl) / (t.lots * lotSize))
-          }
-        }
-      } else {
-        if (hi >= t.slLevel)                            { exitReason = 'sl';          exitSpot = t.slLevel  }
-        else if (lockLevel !== null && hi >= lockLevel) { exitReason = 'lock_profit'; exitSpot = lockLevel  }
-        else if (cumulFloor !== null) {
-          const wcPrem    = Math.max(0.01, getP(t.type, hi, t.strike, T, tStr))
-          const wcLivePnl = (wcPrem - t.entryPremium) * t.lots * lotSize
-          if (capital > 0 && (cumulPnl + wcLivePnl) / capital <= cumulFloor) {
-            exitReason = 'lock_profit'; exitSpot = hi
-            exitPremOverride = Math.max(0.01, t.entryPremium + (cumulFloor * capital - cumulPnl) / (t.lots * lotSize))
-          }
-        }
-      }
-      if (exitReason) { closeTrade(exitReason, exitSpot, i, exitPremOverride); continue }
-    }
-
-    if (dayDone) break
-
-    // Entry logic — initial entry deferred to next candle open via pendingEntry
-    if (pendingEntry) {
-      const { type: pType, slLevel: pSl } = pendingEntry
-      pendingEntry = null
-      openTrade(pType, co, pSl, i)
-    } else if (reverseNow) {
-      const revType = reverseNow.type
-      reverseNow = null
-      const revSl = revType === 'CE' ? orHigh - 20 : orLow + 20
-      openTrade(revType, co, revSl, i)
-    } else if (tradeCount === 0) {
-      let entryType = null, slLevel = null
-      if      (cc > orHigh)                        { entryType = 'CE'; slLevel = orHigh - 20 }
-      else if (cc < orLow)                         { entryType = 'PE'; slLevel = orLow  + 20 }
-      else if (hi >= orHigh && cc < orHigh)        { entryType = 'PE'; slLevel = orHigh + 20 }
-      else if (lo <= orLow  && cc > orLow)         { entryType = 'CE'; slLevel = orLow  - 20 }
-      if (entryType) pendingEntry = { type: entryType, slLevel }
-    }
-  }
-
-  // Close any open trade at end of day
-  if (trades.length > 0 && trades[trades.length - 1].exitIdx === null) {
-    const t    = trades[trades.length - 1]
-    const last = postOrCandles[postOrCandles.length - 1]
-    const tStr = last[0].slice(11, 16)
-    const T    = optT(date, tStr, expiryDate)
-    const xp   = Math.max(0.01, getP(t.type, last[4], t.strike, T, tStr))
-    const pnl  = Math.round((xp - t.entryPremium) * t.lots * lotSize)
-    t.exitIdx = postOrCandles.length - 1; t.exitSpot = last[4]; t.exitTime = tStr
-    t.exitPremium = xp; t.pnl = pnl; t.exitReason = 'eod'
-  }
-
-  const totalPnl = trades.reduce((s, t) => s + (t.pnl ?? 0), 0)
-  return { pnl: totalPnl, n: trades.length, trades, gapSide, orHigh, orLow }
-}
-
-// Simulate a gap day combining Gap & Go (runs first) and target-mode ORH/ORL entries
-// that activate after Gap & Go finishes. Returns combined result or null if not a gap day.
-function optSimDayGapGoTargetMode(dayCandles, pdh, pdl, date, capital, otm = 0, isExpiry = false, expiryDate = null, premFn = null, lotSize = OPT_LOT, fixedLots = null, tmCapOverride = null) {
-  const getP   = premFn ?? ((t, s, k, T) => bsPremium(t, s, k, T, OPT_RF, OPT_IV))
-  const tmCap  = tmCapOverride ?? Math.max(5000, Math.floor(capital * 0.30 / 5000) * 5000)
-  const tgtPct = isExpiry ? 0.17 : 0.10
-  const MAX_SL = isExpiry ? 1 : 2
-
-  // ── Phase 1: Gap & Go with reduced SL budget ─────────────────────────
-  // Uses same SL budget as TM (2 non-expiry, 1 expiry) so GapGo exits early
-  // enough to leave time for TM to scan ORH/ORL.
-  const ggSim = optSimDayGapGo(dayCandles, pdh, pdl, date, capital, otm, expiryDate, premFn, lotSize, fixedLots, MAX_SL)
-  if (!ggSim) return null
-
-  const { orHigh, orLow, trades: ggTrades, pnl: ggPnl, gapSide } = ggSim
-
-  // Find the first candle after Gap & Go's last exit
-  const postOrCandles = dayCandles.filter(c => c[0].slice(11, 16) >= '09:30')
-  const ggLastExitTime = ggTrades.length > 0 ? ggTrades[ggTrades.length - 1].exitTime : null
-  let tmStartIdx = 0
-  if (ggLastExitTime) {
-    tmStartIdx = postOrCandles.length  // assume GG ran to EOD; override below if earlier exit found
-    for (let i = 0; i < postOrCandles.length; i++) {
-      if (postOrCandles[i][0].slice(11, 16) > ggLastExitTime) { tmStartIdx = i; break }
-    }
-  }
-
-  const tmCandles = postOrCandles.slice(tmStartIdx)
-  if (!tmCandles.length) {
-    return { ggPnl, tmPnl: 0, pnl: ggPnl, ggTrades, tmTrades: [], orHigh, orLow, gapSide,
-             ft: null, ftype: null, fspot: null, initialCapital: tmCap, targetRs: Math.round(tmCap * tgtPct) }
-  }
-
-  // ── Phase 2: Target mode on ORH/ORL ─────────────────────────────────
-  const tmTrades = []
-  let tmTotal = 0, tmSlCount = 0, tmDone = false, tmReverseNow = null
-
-  const openTmTrade = (type, entrySpot, slLevel, anchorLevel, candleIdx) => {
-    const tStr = tmCandles[candleIdx][0].slice(11, 16)
-    const K    = otmK(entrySpot, type, otm)
-    const T    = optT(date, tStr, expiryDate)
-    const ep   = Math.max(0.5, getP(type, entrySpot, K, T, tStr))
-    const lots = fixedLots != null ? fixedLots : Math.max(1, Math.round(tmCap / (ep * lotSize)))
-    tmTrades.push({ type, entrySpot, entryPremium: ep, slLevel, anchorLevel, strike: K, lots,
-                    peakMove: 0, peakCumulPct: -Infinity, entryTime: tStr, exitIdx: null })
-  }
-
-  const closeTmTrade = (reason, exitSpot, candleIdx, overridePrem = null) => {
-    const t    = tmTrades[tmTrades.length - 1]
-    const tStr = tmCandles[candleIdx][0].slice(11, 16)
-    const T    = optT(date, tStr, expiryDate)
-    const xp   = overridePrem != null ? Math.max(0.01, overridePrem) : Math.max(0.01, getP(t.type, exitSpot, t.strike, T, tStr))
-    const pnl  = Math.round((xp - t.entryPremium) * t.lots * lotSize)
-    t.exitIdx = candleIdx; t.exitSpot = exitSpot; t.exitTime = tStr
-    t.exitPremium = xp; t.pnl = pnl; t.exitReason = reason
-    tmTotal += pnl
-    if (reason === 'sl') tmSlCount++
-    if (reason === 'tm_target' || reason === 'lock_profit' || tmSlCount >= MAX_SL) tmDone = true
-    else tmReverseNow = { type: t.type === 'CE' ? 'PE' : 'CE', anchorLevel: t.anchorLevel }
-  }
-
-  for (let i = 0; i < tmCandles.length && !tmDone; i++) {
-    const [, co, hi, lo, cc] = tmCandles[i]
-
-    const active = tmTrades.length > 0 && tmTrades[tmTrades.length - 1].exitIdx === null
-    if (active) {
-      const t    = tmTrades[tmTrades.length - 1]
-      const tStr = tmCandles[i][0].slice(11, 16)
-      const T    = optT(date, tStr, expiryDate)
-
-      const candlePeak   = t.type === 'CE' ? hi - t.entrySpot : t.entrySpot - lo
-      if (candlePeak > t.peakMove) t.peakMove = candlePeak
-      const bestSpot     = t.type === 'CE' ? hi : lo
-      const bestPrem     = Math.max(0.01, getP(t.type, bestSpot, t.strike, T, tStr))
-      const bestLivePnl  = (bestPrem - t.entryPremium) * t.lots * lotSize
-      const bestCumulPct = tmCap > 0 ? (tmTotal + bestLivePnl) / tmCap : 0
-      if (bestCumulPct > t.peakCumulPct) t.peakCumulPct = bestCumulPct
-
-      const lockFloor   = pdhlIndexLockFloor(t.peakMove)
-      const lockLevel   = lockFloor !== null ? (t.type === 'CE' ? t.entrySpot + lockFloor : t.entrySpot - lockFloor) : null
-      const isExpirySim = expiryDate != null && date === expiryDate.slice(0, 10)
-      const cumulFloor  = isExpirySim ? pdhlExpiryLockFloor(t.peakCumulPct) : pdhlLockFloor(t.peakCumulPct)
-
-      let exitReason = null, exitSpot = null, exitPremOverride = null
-      const favSpot  = t.type === 'CE' ? hi : lo
-      const favPrem  = Math.max(0.01, getP(t.type, favSpot, t.strike, T, tStr))
-      const neededRs = tmCap * tgtPct - tmTotal
-      if (neededRs <= 0) { exitReason = 'tm_target'; exitSpot = favSpot }
-      else {
-        const exitPremNeeded = t.entryPremium + neededRs / (t.lots * lotSize)
-        if (favPrem >= exitPremNeeded) { exitReason = 'tm_target'; exitSpot = favSpot; exitPremOverride = exitPremNeeded }
-      }
-      if (!exitReason) {
-        if (t.type === 'CE') {
-          const advPrem = isExpiry ? Math.max(0.01, getP(t.type, lo, t.strike, T, tStr)) : null
-          if (isExpiry ? (t.entryPremium - advPrem) / t.entryPremium >= 0.15 : lo <= t.slLevel) {
-            exitReason = 'sl'; exitSpot = isExpiry ? lo : t.slLevel
-            if (isExpiry) exitPremOverride = Math.max(0.01, t.entryPremium * 0.85)
-          } else if (lockLevel !== null && lo <= lockLevel) { exitReason = 'lock_profit'; exitSpot = lockLevel }
-          else if (cumulFloor !== null) {
-            const wcPrem    = Math.max(0.01, getP(t.type, lo, t.strike, T, tStr))
-            const wcLivePnl = (wcPrem - t.entryPremium) * t.lots * lotSize
-            if (tmCap > 0 && (tmTotal + wcLivePnl) / tmCap <= cumulFloor) {
-              exitReason = 'lock_profit'; exitSpot = lo
-              exitPremOverride = Math.max(0.01, t.entryPremium + (cumulFloor * tmCap - tmTotal) / (t.lots * lotSize))
-            }
-          }
-        } else {
-          const advPrem = isExpiry ? Math.max(0.01, getP(t.type, hi, t.strike, T, tStr)) : null
-          if (isExpiry ? (t.entryPremium - advPrem) / t.entryPremium >= 0.15 : hi >= t.slLevel) {
-            exitReason = 'sl'; exitSpot = isExpiry ? hi : t.slLevel
-            if (isExpiry) exitPremOverride = Math.max(0.01, t.entryPremium * 0.85)
-          } else if (lockLevel !== null && hi >= lockLevel) { exitReason = 'lock_profit'; exitSpot = lockLevel }
-          else if (cumulFloor !== null) {
-            const wcPrem    = Math.max(0.01, getP(t.type, hi, t.strike, T, tStr))
-            const wcLivePnl = (wcPrem - t.entryPremium) * t.lots * lotSize
-            if (tmCap > 0 && (tmTotal + wcLivePnl) / tmCap <= cumulFloor) {
-              exitReason = 'lock_profit'; exitSpot = hi
-              exitPremOverride = Math.max(0.01, t.entryPremium + (cumulFloor * tmCap - tmTotal) / (t.lots * lotSize))
-            }
-          }
-        }
-      }
-      if (exitReason) { closeTmTrade(exitReason, exitSpot, i, exitPremOverride); continue }
-    }
-
-    if (tmDone) break
-
-    if (tmReverseNow) {
-      const { type: revType, anchorLevel } = tmReverseNow
-      tmReverseNow = null
-      const revSl = revType === 'CE' ? Math.max(anchorLevel - 25, co - 45) : Math.min(anchorLevel + 25, co + 45)
-      openTmTrade(revType, co, revSl, anchorLevel, i)
-    } else if (tmTrades.length === 0) {
-      // First trade only: span detection on ORH/ORL, closest-to-close if both touched
-      const tORH = hi >= orHigh && lo <= orHigh
-      const tORL = lo <= orLow  && hi >= orLow
-      const cands = []
-      if (tORH) {
-        const et = cc >= orHigh ? 'CE' : 'PE'
-        cands.push({ anchor: orHigh, entry: et, sl: et === 'CE' ? Math.max(orHigh - 25, cc - 45) : Math.min(orHigh + 25, cc + 45) })
-      }
-      if (tORL) {
-        const et = cc <= orLow ? 'PE' : 'CE'
-        cands.push({ anchor: orLow, entry: et, sl: et === 'CE' ? Math.max(orLow - 25, cc - 45) : Math.min(orLow + 25, cc + 45) })
-      }
-      if (cands.length > 0) {
-        const best = cands.reduce((a, b) => Math.abs(cc - a.anchor) <= Math.abs(cc - b.anchor) ? a : b)
-        openTmTrade(best.entry, cc, best.sl, best.anchor, i)
-      }
-    }
-  }
-
-  // EOD close for any open TM trade
-  if (tmTrades.length > 0 && tmTrades[tmTrades.length - 1].exitIdx === null) {
-    const t    = tmTrades[tmTrades.length - 1]
-    const last = tmCandles[tmCandles.length - 1]
-    const tStr = last[0].slice(11, 16)
-    const T    = optT(date, tStr, expiryDate)
-    const xp   = Math.max(0.01, getP(t.type, last[4], t.strike, T, tStr))
-    const pnl  = Math.round((xp - t.entryPremium) * t.lots * lotSize)
-    t.exitIdx = tmCandles.length - 1; t.exitSpot = last[4]; t.exitTime = tStr
-    t.exitPremium = xp; t.pnl = pnl; t.exitReason = 'eod'
-    tmTotal += pnl
-  }
-
-  const ft0 = tmTrades[0]
-  return {
-    ggPnl, tmPnl: tmTotal, pnl: ggPnl + tmTotal,
-    ggTrades, tmTrades, orHigh, orLow, gapSide,
-    ft: ft0?.entryTime ?? null,
-    ftype: ft0?.type ?? null,
-    fspot: ft0?.entrySpot ?? null,
-    initialCapital: tmCap,
-    targetRs: Math.round(tmCap * tgtPct),
-  }
-}
-
-// Simulate one day of Range Day trading (after 10:15, entry on PDH/PDL or opening range H/L).
-// Returns { pnl, n, trades, rdHigh, rdLow } or null if not a range day.
-function optSimDayRange(dayCandles, pdh, pdl, date, capital, otm = 0, expiryDate = null, premFn = null, lotSize = OPT_LOT, fixedLots = null, isTargetMode = false, isExpiry = false, tmCapOverride = null) {
-  const getP  = premFn ?? ((t, s, k, T) => bsPremium(t, s, k, T, OPT_RF, OPT_IV))
-  const tmCap = isTargetMode ? (tmCapOverride ?? Math.max(5000, Math.floor(capital * 0.30 / 5000) * 5000)) : null
-  const tgtPct = isExpiry ? 0.17 : 0.10
-  const fhc = dayCandles.filter(c => { const t = c[0].slice(11, 16); return t >= '09:15' && t < '10:15' })
-  if (fhc.length < 10 || fhc.some(c => c[2] > pdh || c[3] < pdl)) return null
-
-  // Opening range: high/low of first three 5-min candles (9:15–9:30)
-  const orC    = dayCandles.filter(c => { const t = c[0].slice(11, 16); return t >= '09:15' && t < '09:30' })
-  if (orC.length < 3) return null
-  const orHigh = parseFloat(Math.max(...orC.map(c => c[2])).toFixed(2))
-  const orLow  = parseFloat(Math.min(...orC.map(c => c[3])).toFixed(2))
-
-  const tdc    = dayCandles.filter(c => c[0].slice(11, 16) >= '10:15')
-  if (!tdc.length) return null
-
-  const trades = []
-  let tradeCount = 0, exitCount = 0, slExitCount = 0, dayDone = false, reverseNow = null, cumulPnl = 0, pendingEntry = null
-  const MAX_HARD_SL = (isTargetMode && isExpiry) ? 1 : 2
-  const refCap = isTargetMode ? tmCap : capital
-
-  const openTrade = (type, entrySpot, slLevel, anchorLevel, candleIdx) => {
-    const tStr = tdc[candleIdx][0].slice(11, 16)
-    const K    = otmK(entrySpot, type, otm)
-    const T    = optT(date, tStr, expiryDate)
-    const ep   = Math.max(0.5, getP(type, entrySpot, K, T, tStr))
-    const lots = fixedLots != null ? fixedLots
-      : isTargetMode ? Math.max(1, Math.round(tmCap / (ep * lotSize)))
-      : Math.max(1, Math.floor(capital / (ep * lotSize)))
-    trades.push({ type, entrySpot, entryPremium: ep, slLevel, anchorLevel, strike: K, lots, peakMove: 0, peakCumulPct: -Infinity, entryTime: tStr, exitIdx: null })
-    tradeCount++
-  }
-
-  const closeTrade = (reason, exitSpot, candleIdx, overridePrem = null) => {
-    const t    = trades[trades.length - 1]
-    const tStr = tdc[candleIdx][0].slice(11, 16)
-    const T    = optT(date, tStr, expiryDate)
-    const xp   = overridePrem != null ? Math.max(0.01, overridePrem) : Math.max(0.01, getP(t.type, exitSpot, t.strike, T, tStr))
-    const pnl  = Math.round((xp - t.entryPremium) * t.lots * lotSize)
-    t.exitIdx = candleIdx; t.exitSpot = exitSpot; t.exitTime = tStr
-    t.exitPremium = xp; t.pnl = pnl; t.exitReason = reason
-    exitCount++
-    if (reason === 'sl') slExitCount++
-    cumulPnl += pnl
-    if (reason === 'lock_profit' || reason === 'tm_target' || slExitCount >= MAX_HARD_SL) { dayDone = true }
-    else { reverseNow = { type: t.type === 'CE' ? 'PE' : 'CE', anchorLevel: t.anchorLevel } }
-  }
-
-  for (let i = 0; i < tdc.length && !dayDone; i++) {
-    const [ts, co, hi, lo, cc] = tdc[i]
-
-    const active = trades.length > 0 && trades[trades.length - 1].exitIdx === null
-    if (active) {
-      const t    = trades[trades.length - 1]
-      const tStr = tdc[i][0].slice(11, 16)
-      const T    = optT(date, tStr, expiryDate)
-
-      const candlePeak   = t.type === 'CE' ? hi - t.entrySpot : t.entrySpot - lo
-      if (candlePeak > t.peakMove) t.peakMove = candlePeak
-      const bestSpot     = t.type === 'CE' ? hi : lo
-      const bestPrem     = Math.max(0.01, getP(t.type, bestSpot, t.strike, T, tStr))
-      const bestLivePnl  = (bestPrem - t.entryPremium) * t.lots * lotSize
-      const bestCumulPct = refCap > 0 ? (cumulPnl + bestLivePnl) / refCap : 0
-      if (bestCumulPct > t.peakCumulPct) t.peakCumulPct = bestCumulPct
-
-      const lockFloor   = pdhlIndexLockFloor(t.peakMove)
-      const lockLevel   = lockFloor !== null
-        ? (t.type === 'CE' ? t.entrySpot + lockFloor : t.entrySpot - lockFloor)
-        : null
-      const isExpirySim = expiryDate != null && date === expiryDate.slice(0, 10)
-      const cumulFloor  = isExpirySim ? pdhlExpiryLockFloor(t.peakCumulPct) : pdhlLockFloor(t.peakCumulPct)
-
-      let exitReason = null, exitSpot = null, exitPremOverride = null
-      if (isTargetMode && tmCap) {
-        const favSpot  = t.type === 'CE' ? hi : lo
-        const favPrem  = Math.max(0.01, getP(t.type, favSpot, t.strike, T, tStr))
-        const neededRs = tmCap * tgtPct - cumulPnl
-        if (neededRs <= 0) { exitReason = 'tm_target'; exitSpot = favSpot }
-        else {
-          const exitPremNeeded = t.entryPremium + neededRs / (t.lots * lotSize)
-          if (favPrem >= exitPremNeeded) { exitReason = 'tm_target'; exitSpot = favSpot; exitPremOverride = exitPremNeeded }
-        }
-      }
-      if (!exitReason) {
-        if (t.type === 'CE') {
-          const advPrem = isExpiry ? Math.max(0.01, getP(t.type, lo, t.strike, T, tStr)) : null
-          if (isExpiry ? (t.entryPremium - advPrem) / t.entryPremium >= 0.15 : lo <= t.slLevel) {
-            exitReason = 'sl'; exitSpot = isExpiry ? lo : t.slLevel
-            if (isExpiry) exitPremOverride = Math.max(0.01, t.entryPremium * 0.85)
-          } else if (lockLevel !== null && lo <= lockLevel) { exitReason = 'lock_profit'; exitSpot = lockLevel  }
-          else if (cumulFloor !== null) {
-            const wcPrem    = Math.max(0.01, getP(t.type, lo, t.strike, T, tStr))
-            const wcLivePnl = (wcPrem - t.entryPremium) * t.lots * lotSize
-            if (refCap > 0 && (cumulPnl + wcLivePnl) / refCap <= cumulFloor) {
-              exitReason = 'lock_profit'; exitSpot = lo
-              exitPremOverride = Math.max(0.01, t.entryPremium + (cumulFloor * refCap - cumulPnl) / (t.lots * lotSize))
-            }
-          }
-        } else {
-          const advPrem = isExpiry ? Math.max(0.01, getP(t.type, hi, t.strike, T, tStr)) : null
-          if (isExpiry ? (t.entryPremium - advPrem) / t.entryPremium >= 0.15 : hi >= t.slLevel) {
-            exitReason = 'sl'; exitSpot = isExpiry ? hi : t.slLevel
-            if (isExpiry) exitPremOverride = Math.max(0.01, t.entryPremium * 0.85)
-          } else if (lockLevel !== null && hi >= lockLevel) { exitReason = 'lock_profit'; exitSpot = lockLevel  }
-          else if (cumulFloor !== null) {
-            const wcPrem    = Math.max(0.01, getP(t.type, hi, t.strike, T, tStr))
-            const wcLivePnl = (wcPrem - t.entryPremium) * t.lots * lotSize
-            if (refCap > 0 && (cumulPnl + wcLivePnl) / refCap <= cumulFloor) {
-              exitReason = 'lock_profit'; exitSpot = hi
-              exitPremOverride = Math.max(0.01, t.entryPremium + (cumulFloor * refCap - cumulPnl) / (t.lots * lotSize))
-            }
-          }
-        }
-      }
-      if (exitReason) { closeTrade(exitReason, exitSpot, i, exitPremOverride); continue }
-    }
-
-    if (dayDone) break
-
-    // Enter pending trade at this candle's open (deferred from previous candle's trigger)
-    if (pendingEntry) {
-      const { entry: pType, anchor: pAnchor } = pendingEntry
-      pendingEntry = null
-      const pSl = isTargetMode
-        ? (pType === 'CE' ? Math.max(pAnchor - 25, co - 45) : Math.min(pAnchor + 25, co + 45))
-        : (pType === 'CE' ? pAnchor - 20 : pAnchor + 20)
-      openTrade(pType, co, pSl, pAnchor, i)
-    } else if (reverseNow) {
-      const { type: revType, anchorLevel } = reverseNow
-      reverseNow = null
-      const revSl = isTargetMode
-        ? (revType === 'CE' ? Math.max(anchorLevel - 25, co - 45) : Math.min(anchorLevel + 25, co + 45))
-        : (revType === 'CE' ? anchorLevel - 20 : anchorLevel + 20)
-      openTrade(revType, co, revSl, anchorLevel, i)
-    } else if (tradeCount === 0) {
-      // Span detection across all 4 levels; closest to candle close wins if multiple touched
-      const tPDH = hi >= pdh    && lo <= pdh
-      const tPDL = lo <= pdl    && hi >= pdl
-      const tORH = hi >= orHigh && lo <= orHigh
-      const tORL = lo <= orLow  && hi >= orLow
-      const rdCands = []
-      if (tPDH) { const et = cc >= pdh    ? 'CE' : 'PE'; rdCands.push({ anchor: pdh,    entry: et }) }
-      if (tPDL) { const et = cc <= pdl    ? 'PE' : 'CE'; rdCands.push({ anchor: pdl,    entry: et }) }
-      if (tORH) { const et = cc >= orHigh ? 'CE' : 'PE'; rdCands.push({ anchor: orHigh, entry: et }) }
-      if (tORL) { const et = cc <= orLow  ? 'PE' : 'CE'; rdCands.push({ anchor: orLow,  entry: et }) }
-      if (rdCands.length > 0) {
-        const best = rdCands.reduce((a, b) => Math.abs(cc - a.anchor) <= Math.abs(cc - b.anchor) ? a : b)
-        pendingEntry = { entry: best.entry, anchor: best.anchor }
-      }
-    }
-  }
-
-  if (trades.length > 0 && trades[trades.length - 1].exitIdx === null) {
-    const t    = trades[trades.length - 1]
-    const last = tdc[tdc.length - 1]
-    const tStr = last[0].slice(11, 16)
-    const T    = optT(date, tStr, expiryDate)
-    const xp   = Math.max(0.01, getP(t.type, last[4], t.strike, T, tStr))
-    const pnl  = Math.round((xp - t.entryPremium) * t.lots * lotSize)
-    t.exitIdx = tdc.length - 1; t.exitSpot = last[4]; t.exitTime = tStr
-    t.exitPremium = xp; t.pnl = pnl; t.exitReason = 'eod'
-  }
-
-  const totalPnl = trades.reduce((s, t) => s + (t.pnl ?? 0), 0)
-  const ft0 = trades[0]
-  return {
-    pnl: totalPnl, n: trades.length, trades,
-    rdHigh: orHigh, rdLow: orLow,
-    ft: ft0?.entryTime ?? null,
-    ftype: ft0?.type ?? null,
-    fspot: ft0?.entrySpot ?? null,
-    initialCapital: isTargetMode ? tmCap : capital,
-    targetRs: isTargetMode ? Math.round(tmCap * tgtPct) : null,
-  }
-}
-
-app.get('/api/analysis/pdhl-options', async (req, res) => {
-  if (!getAccessToken()) return res.json({ connected: false })
-  const { start, end, capital: capQ, lots: lotsQ, sltype: sltQ, livemode, otm: otmQ, instantmode, reducingcapital, firstcandleexception, lockprofit, targetmode } = req.query
-  if (!start || !end || start > end)
-    return res.status(400).json({ error: 'valid start and end dates required' })
-
-  const lotsN   = parseInt(lotsQ)
-  const fixedLots = (Number.isInteger(lotsN) && lotsN >= 1 && lotsN <= 15) ? lotsN : null
-  const capital = fixedLots != null
-    ? OPT_CAP  // capital only used for internal loss-limit estimates; not for lot sizing
-    : (Number(capQ) >= 2000 && Number(capQ) % 2000 === 0 ? Number(capQ) : OPT_CAP)
-  const validSl          = ['index', 'idx25', 'idx30', 'idx35', 'pct15', 'pct20', 'pct25', 'pct30', 'pct35', 'pct40']
-  const slType           = validSl.includes(sltQ) ? sltQ : 'index'
-  const isTargetMode     = targetmode === '1'
-  const isLiveModeBase   = livemode === '1'
-  const isLiveMode       = isLiveModeBase || isTargetMode
-  const isInstantMode    = instantmode === '1' && !isLiveMode
-  const isFirstCandleException = firstcandleexception === '1' && isLiveModeBase
-  const isLockProfit     = lockprofit !== '0'   // default ON unless explicitly '0'
-  const otm              = [0, 1, 2, 3].includes(Number(otmQ)) ? Number(otmQ) : 0
-  const isReducingCapital = reducingcapital === '1'
-  const lossMode         = _pdhlLiveState.lossMode      ?? 1
-  const applyOnExpiry    = _pdhlLiveState.applyOnExpiry ?? false
-
-  const modeKey = isTargetMode ? 'target' : isLiveModeBase ? 'live' : isInstantMode ? 'inst' : 'def'
-  const lotsKey = fixedLots != null ? `l${fixedLots}` : capital
-  const ck  = `${start}_${end}_${lotsKey}_${slType}_v15_${modeKey}_otm${otm}_lm${lossMode}_ae${applyOnExpiry ? 1 : 0}_rc${isReducingCapital ? 1 : 0}${isFirstCandleException ? '_fce' : ''}${isLockProfit ? '_lp' : ''}`
-  const hit = _optPnlCache[ck]
-  if (hit && Date.now() - hit.at < 600_000) return res.json(hit.data)
-
-  try {
-    // For target mode: fetch actual available margin and compute tmCap from it
-    let tmCapLive = null
-    if (isTargetMode) {
-      try {
-        const fundsData = await kiteGet('/user/margins')
-        const eq        = fundsData.data?.equity
-        const avail     = eq?.available || {}
-        const cash      = parseFloat(avail.live_balance || avail.cash || 0)
-        const coll      = parseFloat(avail.collateral   || 0)
-        const totalFunds = cash + coll
-        if (totalFunds > 0) tmCapLive = Math.max(5000, Math.floor(totalFunds * 0.30 / 5000) * 5000)
-      } catch (e) {
-        console.error('[pdhl-options] funds fetch failed for target mode, falling back to capital param:', e.message)
-      }
-    }
-
-    const fromMs   = new Date(start).getTime() - 7 * 86400000
-    const fromDate = new Date(fromMs).toISOString().slice(0, 10)
-
-    const kr   = await kiteGet(
-      `/instruments/historical/${NIFTY_INDEX_TOKEN}/5minute?from=${fromDate}+09:00:00&to=${end}+15:30:00`
-    )
-    const rawC = kr.data?.candles
-    if (!rawC?.length) return res.json({ connected: true, error: 'No NIFTY candle data available' })
-
-    const allC = rawC.map(c => [c[0], c[1], c[2], c[3], c[4], c[5]])
-    const allD = [...new Set(allC.map(c => c[0].slice(0, 10)))].sort()
-    const days = allD.filter(d => d >= start && d <= end)
-    const r2   = v => parseFloat(v.toFixed(2))
-    const { isExpirySet: optSimExpirySet, expiryDateMap: optSimExpiryDateMap } = buildWeeklyExpiryMeta(allD)
-
-    // For instant mode, FCE (live), and target mode: fetch 1-min candles grouped by date
-    const dayMap1m = new Map()
-    if (isInstantMode || isFirstCandleException || isTargetMode) {
-      const raw1m = await fetchNifty1mRange(start, end)
-      for (const c of raw1m) {
-        const d = c[0].slice(0, 10)
-        if (!dayMap1m.has(d)) dayMap1m.set(d, [])
-        dayMap1m.get(d).push(c)
-      }
-    }
-
-    // Historical mode: check if every trading day in the range has a parquet file
-    const fileIndex = getHistFileIndex()
-    const histCheckList = []
-    for (const date of days) {
-      const expiry = optSimExpiryDateMap.get(date) ?? optExpiry(date)
-      const expMap = fileIndex.get(date)
-      const filePath = expMap?.get(expiry)
-      if (!filePath) { histCheckList.push(null); continue }
-      histCheckList.push({ date, expiry, file: filePath })
-    }
-    const historicalMode = histCheckList.length > 0 && histCheckList.every(x => x !== null)
-    let histPremiums = {}
-    if (historicalMode) {
-      try {
-        histPremiums = await loadHistPremiums(histCheckList)
-      } catch (e) {
-        console.error('[pdhl-options] parquet load failed, falling back to BS:', e.message)
-        histPremiums = {}
-      }
-    }
-    const effectiveHistMode = historicalMode && Object.keys(histPremiums).length > 0
-
-    const results = []
-    for (const date of days) {
-      const di   = allD.indexOf(date)
-      const prev = di > 0 ? allD[di - 1] : null
-      if (!prev) continue
-
-      const dc = allC.filter(c => c[0].startsWith(date))
-      const pc = allC.filter(c => c[0].startsWith(prev))
-      if (!dc.length || !pc.length) continue
-
-      const pdh = r2(Math.max(...pc.map(c => c[2])))
-      const pdl = r2(Math.min(...pc.map(c => c[3])))
-      const isExpiryDay = optSimExpirySet.has(date)
-      const actualExpiry = optSimExpiryDateMap.get(date) ?? optExpiry(date)
-
-      let simPremFn = null
-      let simLotSize = OPT_LOT
-      if (effectiveHistMode) {
-        const lookupKey = `${date}_${actualExpiry}`
-        const lookup = histPremiums[lookupKey] ?? {}
-        simPremFn = (type, _spot, K, _T, timeStr) => {
-          const v = lookup[`${K}_${type}_${timeStr}`]
-          return v != null ? v : bsPremium(type, _spot, K, _T, OPT_RF, OPT_IV)
-        }
-        simLotSize = historicalLotSize(date)
-      }
-
-      const ggSim    = optSimDayGapGo(dc, pdh, pdl, date, capital, otm, actualExpiry, simPremFn, simLotSize, fixedLots)
-      const ggResult = ggSim ? { pnl: ggSim.pnl, n: ggSim.n, trades: ggSim.trades, gapSide: ggSim.gapSide, orHigh: ggSim.orHigh, orLow: ggSim.orLow } : null
-
-      const dayType  = classifyDayType(dc, pdh, pdl)
-      const rdSim    = optSimDayRange(dc, pdh, pdl, date, capital, otm, actualExpiry, simPremFn, simLotSize, fixedLots)
-      const rdResult = rdSim ? { pnl: rdSim.pnl, n: rdSim.n, trades: rdSim.trades, rdHigh: rdSim.rdHigh, rdLow: rdSim.rdLow } : null
-
-      if (isTargetMode) {
-        const dc1m = dayMap1m.get(date) ?? []
-        let sim
-        if (dayType === 'range') {
-          const rdTm = optSimDayRange(dc, pdh, pdl, date, capital, otm, actualExpiry, simPremFn, simLotSize, fixedLots, true, isExpiryDay, tmCapLive)
-          sim = rdTm ? { pnl: rdTm.pnl, n: rdTm.n, trades: rdTm.trades, ft: rdTm.ft, ftype: rdTm.ftype, fspot: rdTm.fspot, initialCapital: rdTm.initialCapital, targetRs: rdTm.targetRs } : null
-        } else if (dayType === 'gap') {
-          const ggTm = optSimDayGapGoTargetMode(dc, pdh, pdl, date, capital, otm, isExpiryDay, actualExpiry, simPremFn, simLotSize, fixedLots, tmCapLive)
-          sim = ggTm ? { pnl: ggTm.tmPnl, n: ggTm.tmTrades.length, trades: ggTm.tmTrades, ft: ggTm.ft, ftype: ggTm.ftype, fspot: ggTm.fspot, initialCapital: ggTm.initialCapital, targetRs: ggTm.targetRs } : null
-        } else {
-          sim = optSimDayTargetMode(dc, pdh, pdl, date, capital, slType, otm, isExpiryDay, actualExpiry, simPremFn, simLotSize, dc1m, isLockProfit, tmCapLive)
-        }
-        results.push({
-          date, pdh, pdl, isExpiryDay, dayType,
-          noTrade: !sim,
-          ft:    sim?.ft    ?? null,
-          ftype: sim?.ftype ?? null,
-          fspot: sim?.fspot ?? null,
-          live:  sim ? { pnl: sim.pnl, n: sim.n, trades: sim.trades } : null,
-          targetMeta: sim ? { initialCapital: sim.initialCapital, targetRs: sim.targetRs } : null,
-          gapGo: ggResult, rangeDay: rdResult,
-        })
-      } else if (isInstantMode) {
-        const dc1m = dayMap1m.get(date) ?? []
-        const sim  = dc1m.length > 0 ? optSimDayInstant(dc1m, pdh, pdl, date, capital, slType, otm, lossMode, applyOnExpiry, isExpiryDay, actualExpiry, simPremFn, simLotSize, isReducingCapital, fixedLots) : null
-        results.push({
-          date, pdh, pdl, isExpiryDay, dayType,
-          noTrade: !sim,
-          ft:    sim?.ft    ?? null,
-          ftype: sim?.ftype ?? null,
-          fspot: sim?.fspot ?? null,
-          eod:   sim ? { pnl: sim.eod.pnl,   n: sim.eod.n,   trades: sim.eod.trades   } : null,
-          t50:   sim ? { pnl: sim.t50.pnl,   n: sim.t50.n,   trades: sim.t50.trades   } : null,
-          t100:  sim ? { pnl: sim.t100.pnl,  n: sim.t100.n,  trades: sim.t100.trades  } : null,
-          trail: sim ? { pnl: sim.trail.pnl, n: sim.trail.n, trades: sim.trail.trades } : null,
-          gapGo: ggResult, rangeDay: rdResult,
-        })
-      } else if (isLiveModeBase) {
-        const dc1m = isFirstCandleException ? (dayMap1m.get(date) ?? []) : null
-        const sim = optSimDayLive(dc, pdh, pdl, date, capital, slType, isExpiryDay, otm, lossMode, applyOnExpiry, actualExpiry, simPremFn, simLotSize, isReducingCapital, fixedLots, isFirstCandleException, dc1m, isLockProfit)
-        results.push({
-          date, pdh, pdl, isExpiryDay, dayType,
-          noTrade: !sim,
-          ft:    sim?.ft    ?? null,
-          ftype: sim?.ftype ?? null,
-          fspot: sim?.fspot ?? null,
-          live:  sim ? { pnl: sim.pnl, n: sim.n, trades: sim.trades } : null,
-          gapGo: ggResult, rangeDay: rdResult,
-        })
-      } else {
-        const sim = optSimDay(dc, pdh, pdl, date, capital, slType, otm, lossMode, applyOnExpiry, isExpiryDay, actualExpiry, simPremFn, simLotSize, isReducingCapital, fixedLots, isFirstCandleException)
-        results.push({
-          date, pdh, pdl, isExpiryDay, dayType,
-          noTrade: !sim,
-          ft:    sim?.ft    ?? null,
-          ftype: sim?.ftype ?? null,
-          fspot: sim?.fspot ?? null,
-          eod:   sim ? { pnl: sim.eod.pnl,   n: sim.eod.n,   trades: sim.eod.trades   } : null,
-          t50:   sim ? { pnl: sim.t50.pnl,   n: sim.t50.n,   trades: sim.t50.trades   } : null,
-          t100:  sim ? { pnl: sim.t100.pnl,  n: sim.t100.n,  trades: sim.t100.trades  } : null,
-          trail: sim ? { pnl: sim.trail.pnl, n: sim.trail.n, trades: sim.trail.trades } : null,
-          gapGo: ggResult, rangeDay: rdResult,
-        })
-      }
-    }
-
-    const td  = results.filter(r => !r.noTrade)
-    const avg = arr => arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : null
-    const sum = arr => arr.length ? arr.reduce((a, b) => a + b, 0) : null
-
-    const todayIST = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10)
-    const dataSource = effectiveHistMode ? 'historical' : 'blackscholes'
-    const ggDays = results.filter(r => r.gapGo)
-    const ggAgg  = {
-      tradeDays:    ggDays.length,
-      avgGapGo:     avg(ggDays.map(r => r.gapGo.pnl)),
-      sumGapGo:     sum(ggDays.map(r => r.gapGo.pnl)),
-    }
-    const rdDays = results.filter(r => r.rangeDay)
-    const rdAgg  = {
-      rangeDays:    rdDays.length,
-      avgRangeDay:  avg(rdDays.map(r => r.rangeDay.pnl)),
-      sumRangeDay:  sum(rdDays.map(r => r.rangeDay.pnl)),
-    }
-    const data = isLiveMode
-      ? {
-          connected: true, results, liveMode: true, instantMode: false, targetMode: isTargetMode, tmCap: tmCapLive,
-          tradeDays: td.length, totalDays: results.length,
-          avgLive: avg(td.map(r => r.live.pnl)),
-          sumLive: sum(td.map(r => r.live.pnl)),
-          ...ggAgg, ...rdAgg, dataSource,
-        }
-      : {
-          connected: true, results, liveMode: false, instantMode: isInstantMode,
-          tradeDays: td.length, totalDays: results.length,
-          avgEod:   avg(td.map(r => r.eod.pnl)),
-          avgT50:   avg(td.map(r => r.t50.pnl)),
-          avgT100:  avg(td.map(r => r.t100.pnl)),
-          avgTrail: avg(td.map(r => r.trail.pnl)),
-          sumEod:   sum(td.map(r => r.eod.pnl)),
-          sumT50:   sum(td.map(r => r.t50.pnl)),
-          sumT100:  sum(td.map(r => r.t100.pnl)),
-          sumTrail: sum(td.map(r => r.trail.pnl)),
-          ...ggAgg, ...rdAgg, dataSource,
-        }
-
-    if (end < todayIST) _optPnlCache[ck] = { data, at: Date.now() }
-    return res.json(data)
-  } catch (err) {
-    console.error('[pdhl-options]', err.message)
-    return res.status(500).json({ connected: true, error: err.message })
-  }
-})
-
-// ── Analysis: Early-FCE vs candle-close comparison ────────────────────
-// Runs both optSimDayEarlyFce and optSimDayTargetMode for 1-SL, 2-SL, 3-SL budgets
-// on every PDH/PDL day in the given date range, using real parquet + 1-min candle data.
-app.get('/api/analysis/early-fce-compare', async (req, res) => {
-  if (!getAccessToken()) return res.json({ connected: false })
-  const { start, end, capital: capQ } = req.query
-  if (!start || !end || start > end)
-    return res.status(400).json({ error: 'valid start and end dates required' })
-
-  const capital = Number(capQ) >= 2000 && Number(capQ) % 2000 === 0 ? Number(capQ) : OPT_CAP
-
-  const ck = `efce_${start}_${end}_${capital}_v1`
-  const hit = _optPnlCache[ck]
-  if (hit && Date.now() - hit.at < 600_000) return res.json(hit.data)
-
-  try {
-    // Fetch 5-min NIFTY candles (need 1 extra week for PDH/PDL computation)
-    const fromMs   = new Date(start).getTime() - 7 * 86400000
-    const fromDate = new Date(fromMs).toISOString().slice(0, 10)
-    // Fetch 5-min candles in 60-day chunks (Kite limit ~100 days)
-    const rawC = []
-    {
-      let cur = new Date(fromDate + 'T00:00:00Z').getTime()
-      const endMs = new Date(end + 'T00:00:00Z').getTime()
-      while (cur <= endMs) {
-        const chunkEndMs = Math.min(cur + 59 * 86400000, endMs)
-        const f = new Date(cur).toISOString().slice(0, 10)
-        const t = new Date(chunkEndMs).toISOString().slice(0, 10)
-        const kr = await kiteGet(
-          `/instruments/historical/${NIFTY_INDEX_TOKEN}/5minute?from=${f}+09:00:00&to=${t}+15:30:00`
-        )
-        rawC.push(...(kr.data?.candles ?? []))
-        cur = chunkEndMs + 86400000
-      }
-    }
-    if (!rawC.length) return res.json({ connected: true, error: 'No NIFTY candle data available' })
-
-    const allC = rawC.map(c => [c[0], c[1], c[2], c[3], c[4], c[5]])
-    const allD = [...new Set(allC.map(c => c[0].slice(0, 10)))].sort()
-    const days = allD.filter(d => d >= start && d <= end)
-    const r2   = v => parseFloat(v.toFixed(2))
-    const { isExpirySet, expiryDateMap } = buildWeeklyExpiryMeta(allD)
-
-    // Fetch 1-min candles (needed for early FCE detection)
-    const raw1m = await fetchNifty1mRange(start, end)
-    const dayMap1m = new Map()
-    for (const c of raw1m) {
-      const d = c[0].slice(0, 10)
-      if (!dayMap1m.has(d)) dayMap1m.set(d, [])
-      dayMap1m.get(d).push(c)
-    }
-
-    // Load parquet option premiums in monthly batches to avoid Python timeout.
-    // Per-day fallback: if a date has no parquet file, that day uses Black-Scholes.
-    const fileIndex = getHistFileIndex()
-    const histPremiums = {}
-    {
-      // Group days with parquet files into batches of 25
-      const toLoad = []
-      for (const date of days) {
-        const expiry = expiryDateMap.get(date) ?? optExpiry(date)
-        const filePath = fileIndex.get(date)?.get(expiry)
-        if (filePath) toLoad.push({ date, expiry, file: filePath })
-      }
-      for (let i = 0; i < toLoad.length; i += 25) {
-        const batch = toLoad.slice(i, i + 25)
-        try {
-          const batchResult = await loadHistPremiums(batch)
-          Object.assign(histPremiums, batchResult)
-        } catch (e) {
-          console.error(`[early-fce-compare] parquet batch ${i}–${i+24} failed:`, e.message)
-        }
-      }
-    }
-    const parquetDays = new Set(Object.keys(histPremiums).map(k => k.split('_')[0]))
-    console.log(`[early-fce-compare] parquet loaded for ${parquetDays.size}/${days.length} days`)
-
-    const results = []
-    for (const date of days) {
-      const di   = allD.indexOf(date)
-      const prev = di > 0 ? allD[di - 1] : null
-      if (!prev) continue
-
-      const dc = allC.filter(c => c[0].startsWith(date))
-      const pc = allC.filter(c => c[0].startsWith(prev))
-      if (!dc.length || !pc.length) continue
-
-      const pdh = r2(Math.max(...pc.map(c => c[2])))
-      const pdl = r2(Math.min(...pc.map(c => c[3])))
-      const isExpiryDay  = isExpirySet.has(date)
-      const actualExpiry = expiryDateMap.get(date) ?? optExpiry(date)
-      const dayType      = classifyDayType(dc, pdh, pdl)
-
-      // Only analyse PDH/PDL days (not range, gap, or no-touch)
-      if (dayType !== 'pdhl') {
-        results.push({ date, dayType, isExpiryDay, noTrade: true })
-        continue
-      }
-
-      let simPremFn = null
-      let simLotSize = OPT_LOT
-      const dayLookup = histPremiums[`${date}_${actualExpiry}`]
-      if (dayLookup) {
-        simPremFn = (type, _s, K, _T, timeStr) => {
-          const v = dayLookup[`${K}_${type}_${timeStr}`]
-          return v != null ? v : bsPremium(type, _s, K, _T, OPT_RF, OPT_IV)
-        }
-        simLotSize = historicalLotSize(date)
-      }
-
-      const dc1m = dayMap1m.get(date) ?? []
-
-      function runSims(slBudget) {
-        const efce = optSimDayEarlyFce(dc, pdh, pdl, date, capital, isExpiryDay, actualExpiry,
-                                       simPremFn, simLotSize, dc1m, slBudget, null)
-        const std  = optSimDayTargetMode(dc, pdh, pdl, date, capital, 'index', 0, isExpiryDay,
-                                         actualExpiry, simPremFn, simLotSize, dc1m, true, null, slBudget)
-        function summarise(sim) {
-          if (!sim) return null
-          const ic  = sim.initialCapital ?? 1
-          const pct = r2(sim.pnl / ic * 100)
-          const lastWhy = sim.trades[sim.trades.length - 1]?.why ?? 'eod'
-          return {
-            pnl: sim.pnl, pct, n: sim.n,
-            targetHit:    lastWhy === 'tm_target',
-            lockProfitHit: lastWhy === 'lock_profit',
-            trailHit:     lastWhy === 'trail',
-            slExhausted:  ['sl', 'eod'].includes(lastWhy) && sim.n >= slBudget,
-            earlyFceUsed: sim.earlyFceUsed ?? false,
-            initialCapital: ic,
-          }
-        }
-        return { efce: summarise(efce), std: summarise(std) }
-      }
-
-      const sl1 = runSims(1)
-      const sl2 = runSims(2)
-      const sl3 = runSims(3)
-
-      // Detect whether PDH/PDL was touched before 9:45 (from 1-min data)
-      const extFce1m = dc1m.filter(c => { const t = c[0].slice(11, 16); return t >= '09:15' && t < '09:45' })
-      let touchBefore945 = false
-      for (const [, , hi, lo] of extFce1m) {
-        if ((hi >= pdh && lo <= pdh) || (lo <= pdl && hi >= pdl)) { touchBefore945 = true; break }
-      }
-
-      results.push({ date, dayType, isExpiryDay, pdh, pdl, touchBefore945, sl1, sl2, sl3 })
-    }
-
-    const todayIST = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10)
-    const dataSource = parquetDays.size > 0 ? `historical(${parquetDays.size}/${days.length})` : 'blackscholes'
-    const data = { connected: true, start, end, results, dataSource }
-
-    if (end < todayIST) _optPnlCache[ck] = { data, at: Date.now() }
-    return res.json(data)
-  } catch (err) {
-    console.error('[early-fce-compare]', err.message)
-    return res.status(500).json({ connected: true, error: err.message })
-  }
-})
 
 // ── Analysis: Chart view ──────────────────────────────────────────────
 app.get('/api/analysis/chart', async (req, res) => {
@@ -7061,45 +4640,11 @@ app.get('/api/analysis/calendar', async (req, res) => {
   }
 })
 
-// ── TM Simulation (parquet data or Black-Scholes fallback) ────────────────
-app.get('/api/simulation/tm-backtest', async (req, res) => {
-  const { start, end, slMode = 'total' } = req.query
-  if (!start || !end || start > end)
-    return res.status(400).json({ error: 'start and end dates required (YYYY-MM-DD)' })
-  if (!['total','split22','split21'].includes(slMode))
-    return res.status(400).json({ error: 'slMode must be total|split22|split21' })
-
-  try {
-    const result = await new Promise((resolve, reject) => {
-      const py   = spawn('python', ['tm_backtest_api.py', '--start', start, '--end', end, '--sl-mode', slMode], {
-        cwd: __dirname, stdio: ['ignore','pipe','pipe'],
-      })
-      let out = '', err = ''
-      py.stdout.on('data', d => { out += d })
-      py.stderr.on('data', d => { err += d })
-      py.on('close', code => {
-        if (code !== 0) {
-          // Python writes error JSON to stdout; fall back to stderr then generic message
-          try { const p = JSON.parse(out); if (p.error) return reject(new Error(p.error)) } catch {}
-          return reject(new Error(err.slice(0, 500) || `Python exited ${code}`))
-        }
-        try { resolve(JSON.parse(out)) }
-        catch (pe) { reject(new Error(`JSON parse error: ${pe.message} — raw: ${out.slice(0,200)}`)) }
-      })
-    })
-    if (result.error) return res.status(500).json({ error: result.error })
-    res.json({ connected: true, ...result })
-  } catch (e) {
-    console.error('[simulation/tm-backtest]', e.message)
-    res.status(500).json({ error: e.message })
-  }
-})
-
 // ── PDHL Live Trading ─────────────────────────────────────────────────────
 
 let _pdhlLiveState = {
   date:             null,
-  enabled:          true,
+  enabled: false,
   // idle | placing | pending_fill | active | closing | closed | disabled_profit | disabled_loss
   status:           'idle',
   trade:            null,
@@ -7141,7 +4686,7 @@ let _pdhlLiveState = {
   dayHLFinalNear:       null,  // { side:'high'|'low', level } — LTP entered 20-pt near-zone of DayH/L
   customTriggerLevel:   null,  // user-set NIFTY index level to watch (number | null)
   customTriggerUsed:    false, // true once first trade fires from this level (day lock)
-  targetMode:           true,  // true = PDH/PDL 25pt breakout strategy; false = default PDH/PDL mode
+  targetMode: true, // C-H
   tm2ndSlCumulPct:        null,   // cumulative P&L % (fraction) at moment 2nd normal-phase SL exits
   tmLossLockFloor:        null,   // active lock floor as fraction of initialCapital (e.g. -0.25); null = not armed
   tmLossLockSlSuppressed: false,  // true = index SL replaced by lock floor check on the final trade
@@ -7210,51 +4755,11 @@ let _atmState = {
   lastCandleTime:     null,
 }
 
-// ── Target Mode (PDH/PDL Breakout Strategy) state ─────────────────────────
-let _tmState = {
-  date:              null,
-  status:            'idle',   // 'idle'|'placing'|'pending_fill'|'active'|'closing'|'done'
-  trade:             null,     // { type, symbol, strike, lots, entrySpot, entryPremium, slLevel, capital, confirmedQty, openedAt }
-  slCount:           0,
-  slCountPreNoon:    0,
-  slCountPostNoon:   0,
-  profitBooked:      false,
-  dayDone:           false,
-  tradeHistory:      [],
-  cumulPnl:          0,
-  dayCapital:        null,     // capital of first trade
-  touchedLevel:      null,     // { level, side: 'high'|'low', name } — first level NIFTY touched
-  post1015:          false,    // true once 10:15 AM is reached without PDH/PDL touch
-  post1015Hi:        null,     // snapshot day high at 10:15 for post-10:15 detection
-  post1015Lo:        null,     // snapshot day low at 10:15 for post-10:15 detection
-  waitForReentry:        false,    // after SL: wait for NIFTY to re-enter 0.11% zone before next entry
-  waitForReentryArmedAt: null,    // IST seconds when waitForReentry was set — blocks same-tick clear
-  dayHLReversalPending:  null,    // 'CE'|'PE' — DayHL scenario: place reversal immediately after first SL
-  peakFavorableMove:    0,        // max favorable NIFTY move from entrySpot (for profit lock)
-  lockedPts:            0,        // 0 → initial SL, 50 → locked 50pts
-  zonesOverlap:         false,    // true when high and low zones overlap — outer boundary rule applies
-  expiry100pctLocked:   false,    // true once current expiry trade's premium hit 100% gain
-  expiryPeakGainPct:    0,        // peak premium gain % seen after expiry100pctLocked; drives progressive floor
-  reentryZeroCrossSpot: null,     // NIFTY spot when cumulative P&L first crossed zero on a re-entry trade
-  reentryMoveFromZero:  0,        // peak favorable NIFTY move from reentryZeroCrossSpot
-  minProfitLock:        null,     // cumulative P&L floor (₹) once armed; null = not armed
-  minLtpSeen:           null,     // min LTP before first touch — high-side organic approach guard (must be below level)
-  maxLtpSeen:           null,     // max LTP before first touch — low-side organic approach guard (must be above level)
-}
+let _tmState = newDay(null)
+let _tmPaperState = newDay(null)
 
 let _manualTrades     = []    // { symbol, type, netQty, entryPrem, entrySpot, product, mode, slLevel, slPrem, targetPrem, peakFavorableMove, lockedPts, openedAt }
 let _manualTradesDate = null
-
-// ── Target Mode: paper trading state (AUTO=OFF simulation) ───────────────────
-let _tmPaperState = {
-  date: null, status: 'idle', trade: null,
-  slCount: 0, slCountPreNoon: 0, slCountPostNoon: 0,
-  dayDone: false, tradeHistory: [], cumulPnl: 0,
-  touchedLevel: null, post1015: false, post1015Hi: null, post1015Lo: null,
-  waitForReentry: false, waitForReentryArmedAt: null,
-  peakFavorableMove: 0, lockedPts: 0, zonesOverlap: false,
-  minProfitLock: null, minLtpSeen: null, maxLtpSeen: null, openLtp: null,
-}
 
 function atmNewDay(today) {
   _atmState = {
@@ -7268,63 +4773,6 @@ function atmNewDay(today) {
     atmGapSeenBelowPDH: false, atmGapSeenAbovePDL: false,
     atmOrHigh: null, atmOrLow: null, atmOrReady: false,
     touchedLevel: null, touchedSide: null, lastCandleTime: null,
-  }
-}
-
-function tmNewDay(today) {
-  const saved = readJson(TM_DAY_STATE_FILE, null)
-  if (saved?.date === today) {
-    const _hasOpen = saved.openTrade && ['active', 'pending_fill', 'closing'].includes(saved.status)
-    const safeStatus = _hasOpen
-      ? (saved.status === 'closing' ? 'active' : saved.status)
-      : (['placing', 'pending_fill', 'active', 'closing'].includes(saved.status) ? 'idle' : saved.status)
-    _tmState = {
-      date:                  today,
-      status:                safeStatus,
-      trade:                 _hasOpen ? saved.openTrade : null,
-      slCount:               saved.slCount           ?? 0,
-      slCountPreNoon:        saved.slCountPreNoon     ?? 0,
-      slCountPostNoon:       saved.slCountPostNoon    ?? 0,
-      profitBooked:          saved.profitBooked       ?? false,
-      dayDone:               saved.dayDone            ?? false,
-      tradeHistory:          saved.tradeHistory       ?? [],
-      cumulPnl:              saved.cumulPnl           ?? 0,
-      dayCapital:            saved.dayCapital         ?? null,
-      touchedLevel:          saved.touchedLevel       ?? null,
-      post1015:              saved.post1015           ?? false,
-      post1015Hi:            saved.post1015Hi         ?? null,
-      post1015Lo:            saved.post1015Lo         ?? null,
-      waitForReentry:        saved.waitForReentry     ?? false,
-      waitForReentryArmedAt: null,  // reset on restart — no same-tick guard needed after restart
-      dayHLReversalPending:  null,  // transient — not persisted; reset on restart
-      peakFavorableMove:     saved.peakFavorableMove     ?? 0,
-      lockedPts:             saved.lockedPts             ?? 0,
-      zonesOverlap:          saved.zonesOverlap          ?? false,
-      expiry100pctLocked:    saved.expiry100pctLocked    ?? false,
-      expiryPeakGainPct:     saved.expiryPeakGainPct     ?? 0,
-      reentryZeroCrossSpot:  saved.reentryZeroCrossSpot  ?? null,
-      reentryMoveFromZero:   saved.reentryMoveFromZero   ?? 0,
-      minProfitLock:         saved.minProfitLock         ?? null,
-      minLtpSeen:            saved.minLtpSeen            ?? null,
-      maxLtpSeen:            saved.maxLtpSeen            ?? null,
-      openLtp:               saved.openLtp               ?? null,
-      lastClosedSymbol:      null,  // transient — not persisted; reset on restart
-      lastClosedAt:          null,
-    }
-    console.log(`[tm] restored today's state — slCount=${_tmState.slCount} dayDone=${_tmState.dayDone} status=${_tmState.status}${_tmState.trade ? ' openTrade=' + _tmState.trade.symbol : ''}`)
-    return
-  }
-  _tmState = {
-    date: today, status: 'idle', trade: null,
-    slCount: 0, slCountPreNoon: 0, slCountPostNoon: 0, profitBooked: false, dayDone: false,
-    tradeHistory: [], cumulPnl: 0, dayCapital: null,
-    touchedLevel: null, post1015: false, post1015Hi: null, post1015Lo: null,
-    waitForReentry: false, waitForReentryArmedAt: null, dayHLReversalPending: null,
-    peakFavorableMove: 0, lockedPts: 0, zonesOverlap: false,
-    expiry100pctLocked: false, expiryPeakGainPct: 0,
-    reentryZeroCrossSpot: null, reentryMoveFromZero: 0, minProfitLock: null,
-    minLtpSeen: null, maxLtpSeen: null, openLtp: null,
-    lastClosedSymbol: null, lastClosedAt: null,
   }
 }
 
@@ -7374,41 +4822,6 @@ function getMondayIST(dateStr) {
   return d.toISOString().slice(0, 10)
 }
 
-// Filter same-direction overlapping levels. dir='ce' → sorted desc (outer=highest);
-// dir='pe' → sorted asc (outer=lowest). Used only for _crossOverlap detection + zonesOverlap flag;
-// touch detection (Phase 5A) now uses all levels directly via computeGroupEntry.
-function filterLevelOverlap(levels, dir) {
-  const r = []
-  for (const lev of levels) {
-    if (r.length === 0) { r.push(lev); continue }
-    const outer = r[r.length - 1]
-    const oz = Math.ceil(outer.level * 0.0012)
-    const iz = Math.ceil(lev.level * 0.0012)
-    const overlaps = dir === 'ce'
-      ? (outer.level - oz) <= (lev.level + iz)
-      : (outer.level + oz) >= (lev.level - iz)
-    if (!overlaps) r.push(lev)
-  }
-  return r
-}
-
-// When a level belongs to a same-side overlapping group, return the outer level reference
-// with entryHi/entryLo set to the group's outermost zone boundaries.
-// Phase 5B uses these so entry fires only beyond the WHOLE group, not at inner zone edges.
-function computeGroupEntry(lev, sameSideLevels) {
-  const levZ = Math.ceil(lev.level * 0.0012)
-  const group = sameSideLevels.filter(o => {
-    const oZ = Math.ceil(o.level * 0.0012)
-    return (lev.level - levZ) <= (o.level + oZ) && (o.level - oZ) <= (lev.level + levZ)
-  })
-  if (group.length <= 1) return lev
-  const ls = group.map(l => l.level)
-  const maxL = Math.max(...ls), minL = Math.min(...ls)
-  const maxZ = Math.ceil(maxL * 0.0012), minZ = Math.ceil(minL * 0.0012)
-  const outer = lev.side === 'high' ? group.find(l => l.level === maxL) : group.find(l => l.level === minL)
-  return { ...outer, entryHi: parseFloat((maxL + maxZ).toFixed(2)), entryLo: parseFloat((minL - minZ).toFixed(2)) }
-}
-
 // Returns the Wednesday ISO date that starts the current Wed-Tue expiry week
 function getWednesdayIST(dateStr) {
   const d = new Date(dateStr + 'T00:00:00Z')
@@ -7416,9 +4829,6 @@ function getWednesdayIST(dateStr) {
   d.setDate(d.getDate() - ((day - 3 + 7) % 7))
   return d.toISOString().slice(0, 10)
 }
-
-// N lots → ₹N,000/day target
-function tmDailyTarget(lots) { return (lots ?? 1) * 1000 }
 
 let _weeklyState = loadWeeklyState()
 let _weeklyMarginSaveTs = 0
@@ -7444,9 +4854,7 @@ let _niftyDailyCandlesCache = { date: null, candles: [] }
 async function fetchNiftyDailyCandles(today) {
   if (_niftyDailyCandlesCache.date === today && _niftyDailyCandlesCache.candles.length > 0)
     return _niftyDailyCandlesCache.candles
-  // 365 calendar days covers ~250 trading days even with holidays
-  const fromMs  = Date.now() + 330 * 60000 - 365 * 24 * 60 * 60 * 1000
-  const fromDate = new Date(fromMs).toISOString().slice(0, 10)
+  const fromDate = since(today)
   const res = await kiteGet(`/instruments/historical/${NIFTY_INDEX_TOKEN}/day?from=${fromDate}&to=${today}`)
   const candles = res.data?.candles ?? []
   _niftyDailyCandlesCache = { date: today, candles }
@@ -7455,6 +4863,7 @@ async function fetchNiftyDailyCandles(today) {
 }
 
 async function atmPlace(type, niftyLtp, isExpiry = false, totalMargin = 0) {
+  if (_pdhlLiveState.targetMode || _tmState.trade || !_pdhlLiveState.enabled) return
   if (['placing', 'pending_fill', 'active', 'closing'].includes(_atmState.status)) return
   _atmState.status = 'placing'
   try {
@@ -7556,150 +4965,188 @@ async function atmClose(reason, exitPrem, isExpiry = false) {
   }
 }
 
-// ── Target Mode: place and close ──────────────────────────────────────────
-// ATM option, lot size from weeklyState, 0.12% index SL. MIS non-expiry, NRML expiry.
-async function tmPlace(type, niftyLtp, isExpiry, totalMargin, slLevel = null) {
-  if (['placing', 'pending_fill', 'active', 'closing'].includes(_tmState.status)) return
-  if (_manualTrades.length > 0) {
-    console.log(`[tm] skipped auto entry — manual trade active: ${_manualTrades.map(t => t.symbol).join(', ')}`)
-    return
-  }
-  _tmState.status = 'placing'
+// Target Mode and paper trading share the same transitions and spot rules.
+let liveCH, paperCH, loadingLevels, retryLevelsAt = 0
+const auditCH = (event, fields = {}) => console.log(JSON.stringify({ist:ist(Date.now()), strategy:ch.strategy,event,...fields}))
+const niftyOption = p => /^NIFTY\d.*(CE|PE)$/.test(p.tradingsymbol)
+const otherBusy = () => _manualTrades.length > 0 ||
+  [_pdhlLiveState,_gapGoState,_atmState].some(x => x.trade || ['placing','pending_fill','closing'].includes(x.status))
+
+async function brokerBook() {
+  const signal = AbortSignal.timeout(ch.orderTimeoutMs)
+  const [positions,orders,gtts] = await Promise.all([
+    kiteGet('/portfolio/positions',signal),kiteGet('/orders',signal),kiteGet('/gtt/triggers',signal)
+  ])
+  return {positions:positions.data.net.filter(niftyOption), orders:orders.data.filter(niftyOption),
+    protectedSymbols:gtts.data.filter(g=>g.status==='active' && g.condition && niftyOption(g.condition))
+      .map(g=>g.condition.tradingsymbol)}
+}
+
+function makeCH(s,paper) {
+  const file = paper ? TM_PAPER_DAY_STATE_FILE : TM_DAY_STATE_FILE
+  const log = (event,fields) => auditCH(event,{paper,...fields})
+  const enabled = () => entryEnabled(paper, _pdhlLiveState,
+    paper || _weeklyState.weekStartDate === getWednesdayIST(s.date))
+  return controller(s,{
+    now:Date.now, log, enabled, connected:liveFeed.isConnected, requireCoverage:true,
+    unavailable:()=>!paper && _pdhlLiveState.enabled && _weeklyState.weekStartDate !== getWednesdayIST(s.date)
+      ? 'Weekly sizing unavailable' : null,
+    occupied:() => !paper && otherBusy(), freeze:OPT_FREEZE,
+    tag:() => 'ch'+crypto.randomBytes(8).toString('hex'),
+    save(state) {
+      fs.writeFileSync(file+'.tmp',JSON.stringify(state))
+      fs.renameSync(file+'.tmp',file)
+    },
+    async prepare(t) {
+      // A live order is sized only after pricing and a fresh margin check.
+      const provisionalLots = paper ? selectedLots : 1
+      const info = await pdhlGetOptionInfo(t.entrySpot,t.type,0,0,provisionalLots,AbortSignal.timeout(ch.orderTimeoutMs))
+      if (!info) return null
+      const expiry = info.expiry === s.date
+      const lotSize = Number(info.lotSize)
+      return {symbol:info.symbol,strike:info.strike,lots:provisionalLots,lotSize,qty:provisionalLots*lotSize,
+        expiry,product:expiry?'NRML':'MIS'}
+    },
+    async price(t,side) {
+      const signal = AbortSignal.timeout(ch.orderTimeoutMs)
+      const price = paper ? await pdhlGetOptLtp(t.symbol,signal) : await protectedLimitPrice('NFO',t.symbol,side,signal)
+      if (side === 'BUY') await sizeEntry(t,price,paper)
+      if (paper && !(price > 0)) throw Error('Paper premium unavailable')
+      return price
+    },
+    async snapshot(t) {
+      if (!paper) return brokerBook()
+      const p = s.pending
+      const quantity = t.confirmedQty + (!p ? 0 : p.side==='BUY' ? p.qty : -p.qty)
+      const key = {tradingsymbol:t.symbol,product:t.product}
+      return {positions:[{...key,quantity}],orders:!p ? [] : [{...key,order_id:p.tag,tag:p.tag,
+        transaction_type:p.side,status:'COMPLETE',quantity:p.qty,filled_quantity:p.qty,average_price:p.paperPrice}]}
+    },
+    async send(t,side,quantity,price,tag) {
+      if (paper) { s.pending.paperPrice = price; return tag }
+      const params = {exchange:'NFO',tradingsymbol:t.symbol,product:t.product,validity:'DAY',
+        transaction_type:side,quantity,tag,order_type:price ? 'LIMIT' : 'MARKET',...(price ? {price} : {})}
+      const resp = await fetch('https://api.kite.trade/orders/regular',{
+        method:'POST',headers:{...kiteHeaders(),'Content-Type':'application/x-www-form-urlencoded'},
+        body:new URLSearchParams(params),signal:AbortSignal.timeout(ch.orderTimeoutMs)})
+      bustFundsCache()
+      bustDayActivityCache()
+      return resp.ok && (await resp.json()).data?.order_id
+    },
+    async cancel(o) {
+      if (paper) return
+      const resp = await fetch('https://api.kite.trade/orders/regular/'+encodeURIComponent(o.order_id),
+        {method:'DELETE',headers:kiteHeaders(),signal:AbortSignal.timeout(ch.orderTimeoutMs)})
+      if (!resp.ok) throw Error('Cancellation failed')
+    },
+    closed(t,exit) {
+      if (paper) return
+      _weeklyState.weekChargesAccum = (_weeklyState.weekChargesAccum ?? 0) +
+        computeTradeCharges(t.entryPremium,exit,t.bought/(t.lotSize || OPT_LOT))
+      saveWeeklyState()
+      bustFundsCache()
+      bustDayActivityCache()
+    }
+  })
+}
+
+function loadCH(date,file) {
   try {
-    const lots = (_weeklyState?.weekProtectionActive ? 1 : _weeklyState?.lots) ?? 1
-    const info = await pdhlGetOptionInfo(niftyLtp, type, 0, 0, lots)
-    if (!info || !info.symbol) {
-      console.warn(`[tm] no option info type=${type} spot=${niftyLtp}`)
-      _tmState.status = 'idle'
-      return
-    }
-    const { symbol, strike } = info
-    const prem    = info.currentPremium ?? 0
-    const capital = Math.round(lots * OPT_LOT * prem)
-
-    // Use caller-supplied SL; fall back to 0.135% from entry spot.
-    const computedSl = slLevel ?? (type === 'CE'
-      ? parseFloat((niftyLtp - Math.ceil(niftyLtp * 0.00135)).toFixed(2))
-      : parseFloat((niftyLtp + Math.ceil(niftyLtp * 0.00135)).toFixed(2)))
-
-    const buyLimitPrice = await protectedLimitPrice('NFO', symbol, 'BUY')
-    const baseParams = {
-      tradingsymbol: symbol, exchange: 'NFO', transaction_type: 'BUY',
-      order_type: buyLimitPrice != null ? 'LIMIT' : 'MARKET',
-      product: isExpiry ? 'NRML' : 'MIS', validity: 'DAY', tag: 'tmbot',
-      ...(buyLimitPrice != null ? { price: String(buyLimitPrice) } : {}),
-    }
-    let rem = lots * OPT_LOT
-    const chunks = []
-    while (rem > 0) { chunks.push(Math.min(rem, OPT_FREEZE)); rem -= OPT_FREEZE }
-    for (const qty of chunks) {
-      const resp = await fetch('https://api.kite.trade/orders/regular', {
-        method: 'POST',
-        headers: { ...kiteHeaders(), 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ ...baseParams, quantity: String(qty) }).toString(),
-      })
-      const data = await resp.json()
-      if (!resp.ok) throw new Error(data.message || 'TM order failed')
-    }
-
-    const entryPremium = (await pdhlGetOptLtp(symbol)) ?? 0
-    _tmState.trade = {
-      type, symbol, strike, lots, entrySpot: niftyLtp, entryPremium, slLevel: computedSl, capital,
-      confirmedQty: null,
-      openedAt: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' }),
-    }
-    if (!_tmState.dayCapital) _tmState.dayCapital = capital
-    _tmState.peakFavorableMove    = 0
-    _tmState.lockedPts            = 0
-    _tmState.expiry100pctLocked   = false
-    _tmState.expiryPeakGainPct    = 0
-    _tmState.reentryZeroCrossSpot = null
-    _tmState.reentryMoveFromZero  = 0
-    _tmState.minProfitLock        = null
-    _tmState.status = 'pending_fill'
-    saveTmDayState()
-    bustFundsCache(); bustDayActivityCache()
-    console.log(`[tm] placed ${type} ${symbol} lots=${lots} spot=${niftyLtp} sl=${computedSl} slPts=${Math.abs(niftyLtp - computedSl).toFixed(1)} cap=${capital}`)
-  } catch (e) {
-    console.error('[tm] place error:', e.message)
-    _tmState.status = 'idle'
+    const saved = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file,'utf8')) : null
+    if (saved?.strategy === ch.strategy && (!saved.date || !Array.isArray(saved.tradeHistory) ||
+        (!!saved.trade !== ['placing','pending_fill','active','closing'].includes(saved.status)) ||
+        (saved.pending && !saved.trade))) throw Error()
+    const state = newDay(date,saved)
+    if (state.status === 'placing' && !state.pending) state.recoveredIntent = true
+    return state
+  } catch {
+    return {...newDay(date),fault:'Unreadable state file. Review required',dayDone:true,status:'done',invalid:true}
   }
 }
 
-async function tmClose(reason, exitPrem, isExpiry = false, skipSell = false) {
-  const t = _tmState.trade
-  if (!t) return
-  _tmState.status = 'closing'
-
-  // Fetch LTP as fallback when caller could not compute exit premium (position not in Kite snapshot)
-  let effectivePrem = exitPrem
-  if (effectivePrem == null && t.entryPremium > 0) {
-    try { effectivePrem = await pdhlGetOptLtp(t.symbol) } catch (_) {}
+const autoFile = path.join(__dirname, 'ch_auto_state.json')
+let autoSaved = null, autoDate, autoError = false
+try {
+  if (fs.existsSync(autoFile)) {
+    autoSaved = JSON.parse(fs.readFileSync(autoFile,'utf8'))
+    if (typeof autoSaved?.date !== 'string' || typeof autoSaved.enabled !== 'boolean' ||
+        typeof autoSaved.hold !== 'boolean') throw Error()
   }
+} catch { autoSaved = {hold:true}; autoError = true }
 
-  const sellQty = t.confirmedQty ?? (t.lots * OPT_LOT)
+function setAuto(choice) {
   try {
-    if (!skipSell) await pdhlSellPosition(t.symbol, sellQty, isExpiry)
-    const pnl = effectivePrem != null && t.entryPremium > 0
-      ? Math.round((effectivePrem - t.entryPremium) * sellQty)
-      : 0
-    _tmState.tradeHistory.push({
-      type: t.type, symbol: t.symbol, strike: t.strike, lots: t.lots,
-      entrySpot: t.entrySpot, entryPremium: t.entryPremium, slLevel: t.slLevel,
-      exitPrem: effectivePrem, pnl, reason,
-      openedAt: t.openedAt,
-      closedAt: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' }),
-    })
-    _tmState.cumulPnl = _tmState.tradeHistory.reduce((s, h) => s + (h.pnl ?? 0), 0)
-    if (t.entryPremium > 0 && t.lots > 0) {
-      const _qty = t.confirmedQty ?? t.lots * OPT_LOT
-      const _xp  = effectivePrem != null ? effectivePrem : t.entryPremium + pnl / _qty
-      _weeklyState.weekChargesAccum = (_weeklyState.weekChargesAccum ?? 0) + computeTradeCharges(t.entryPremium, Math.max(0.05, _xp), t.lots)
-    }
-    _tmState.lastClosedSymbol = t.symbol
-    _tmState.lastClosedAt    = Date.now()
-    _tmState.trade = null
-
-    // _istMins is local to runLiveTick — recompute here so tmClose works as a standalone function
-    const _tmNowMins = new Date(Date.now() + 330 * 60000)
-    const _tmIstMins = _tmNowMins.getUTCHours() * 60 + _tmNowMins.getUTCMinutes()
-    if (reason === 'sl' && pnl <= 0) {
-      _tmState.slCount++
-      if (_tmIstMins < 720) _tmState.slCountPreNoon = (_tmState.slCountPreNoon ?? 0) + 1
-      else                  _tmState.slCountPostNoon = (_tmState.slCountPostNoon ?? 0) + 1
-      const dailyTgt = tmDailyTarget(_tmState.dayCapital != null ? Math.round(_tmState.dayCapital / 5000) : 1)
-      const targetMet = _tmState.cumulPnl >= dailyTgt
-      const postNoonSls = _tmState.slCountPostNoon ?? 0
-      if ((isExpiry && _tmState.slCount >= 2) || postNoonSls >= 2 || _pdhlLiveState.stopAfterFirstLoss || targetMet) {
-        _tmState.dayDone = true
-        _tmState.status = 'done'
-        const why = targetMet ? 'target met after SL' : isExpiry && _tmState.slCount >= 2 ? '2 SLs on expiry' : _pdhlLiveState.stopAfterFirstLoss && _tmState.slCount < 2 ? '1-SL mode' : '2 post-noon SLs hit'
-        console.log(`[tm] day done: ${why}`)
-      } else {
-        _tmState.status = 'idle'
-        _tmState.waitForReentry = true
-        const _wrMs = Date.now() + 330 * 60000
-        const _wrDt = new Date(_wrMs)
-        _tmState.waitForReentryArmedAt = _wrDt.getUTCHours() * 3600 + _wrDt.getUTCMinutes() * 60 + _wrDt.getUTCSeconds()
-        console.log(`[tm] SL ${_tmState.slCount} — waiting for re-entry into zone`)
-      }
-    } else {
-      // Profitable exit, manual close, or EOD — day done
-      const dailyTgt = tmDailyTarget(_tmState.dayCapital != null ? Math.round(_tmState.dayCapital / 5000) : 1)
-      _tmState.profitBooked = pnl > 0 || _tmState.cumulPnl >= dailyTgt
-      _tmState.dayDone = true
-      _tmState.status = 'done'
-      console.log(`[tm] day done: reason=${reason} pnl=${pnl} cumulPnl=${_tmState.cumulPnl}`)
-    }
-    saveTmDayState()
-    bustFundsCache(); bustDayActivityCache()
-  } catch (e) {
-    console.error('[tm] close error:', e.message)
-    // If trade was already nulled before the exception (e.g. saveTmDayState I/O error),
-    // reset to idle so Phase 5B can still run — don't leave status stuck at 'active'.
-    _tmState.status = _tmState.trade != null ? 'active' : 'idle'
+    fs.writeFileSync(autoFile+'.tmp', JSON.stringify(choice))
+    fs.renameSync(autoFile+'.tmp', autoFile)
+    autoSaved = choice
+    autoError = false
+    _pdhlLiveState.enabled = choice.enabled
+    return true
+  } catch {
+    autoSaved = {hold:true}
+    autoError = true
+    _pdhlLiveState.enabled = false
+    return false
   }
 }
+
+function syncAuto(date, tick) {
+  if (autoDate !== date) {
+    autoDate = date
+    _pdhlLiveState.enabled = autoDecision(autoSaved,date,false)
+  }
+  if (!tick || autoSaved?.date === date || !autoDecision(autoSaved,date,true)) return
+  const now = Date.now()
+  if (Number.isFinite(tick.at) && dateIST(tick.at) === date && Math.abs(now-tick.at) <= ch.maxTickAgeMs &&
+      clock(tick.at) >= ch.marketOpenTime && clock(tick.at) < ch.openingStrategyEndTime &&
+      clock(now) >= ch.marketOpenTime && clock(now) < ch.openingStrategyEndTime) {
+    setAuto({date,enabled:true,hold:false})
+  }
+}
+
+function ensureCH(date) {
+  syncAuto(date)
+  if (!liveCH || (_tmState.date !== date && !_tmState.trade)) {
+    _tmState = loadCH(date,TM_DAY_STATE_FILE)
+    liveCH = makeCH(_tmState,false)
+  }
+  if (!paperCH || (_tmPaperState.date !== date && !_tmPaperState.trade)) {
+    _tmPaperState = loadCH(date,TM_PAPER_DAY_STATE_FILE)
+    paperCH = makeCH(_tmPaperState,true)
+  }
+  if (loadingLevels || Date.now()<retryLevelsAt ||
+      [_tmState,_tmPaperState].every(s=>s.levels.length || s.invalid || s.date !== date)) return
+  loadingLevels = fetchNiftyDailyCandles(date).then(candles=>{
+    const levels = dailyLevels(date,candles)
+    for (const state of [_tmState,_tmPaperState]) {
+      if (!state.invalid && state.date===date && !state.levels.length) Object.assign(state,levels)
+    }
+    auditCH('daily levels validated',levels)
+  }).catch(()=>{retryLevelsAt=Date.now()+30000; auditCH('daily levels unavailable')})
+    .finally(()=>{loadingLevels=null})
+}
+
+function driveCH(tick) {
+  const date = dateIST(Date.now())
+  if (!getAccessToken()) return
+  ensureCH(date)
+  syncAuto(date,tick)
+  for (const [state,engine] of [[_tmState,liveCH],[_tmPaperState,paperCH]]) {
+    if (state.invalid || (!state.trade && state.dayDone) || (engine === liveCH && !state.trade && !_pdhlLiveState.targetMode)) continue
+    try {
+      if (tick && !state.levels.length && !state.trade) continue
+      const result = tick ? engine.tick({...tick,live:true}) : engine.heartbeat()
+      result?.catch(()=>auditCH('worker error'))
+    } catch { auditCH('state error') }
+  }
+}
+
+liveFeed.onSpot(tick => driveCH(tick))
+// Independent of REST polling and price changes, including when AUTO is switched off.
+setInterval(()=>{
+  const time = clock(Date.now())
+  if (time >= '09:00' && time <= '15:35' || _tmState.trade || _tmPaperState.trade) driveCH()
+},1000)
 
 function gapGoNewDay(today) {
   _gapGoState = {
@@ -7716,6 +5163,7 @@ function gapGoNewDay(today) {
 
 
 async function gapGoPlace(type, niftyLtp, info, slAnchor, isExpiry = false) {
+  if (_pdhlLiveState.targetMode || _tmState.trade || !_pdhlLiveState.enabled) return
   const { symbol, strike, lots } = info
   if (['placing', 'pending_fill', 'active', 'closing'].includes(_gapGoState.status)) return
   _gapGoState.status = 'placing'
@@ -7962,167 +5410,6 @@ function savePdhlDayState() {
   })
 }
 
-function saveTmDayState() {
-  const s = _tmState
-  if (!s.date) return
-  writeJson(TM_DAY_STATE_FILE, {
-    date:              s.date,
-    status:            s.status,
-    openTrade:         s.trade ?? null,
-    slCount:           s.slCount,
-    slCountPreNoon:    s.slCountPreNoon,
-    slCountPostNoon:   s.slCountPostNoon,
-    profitBooked:      s.profitBooked,
-    dayDone:           s.dayDone,
-    tradeHistory:      s.tradeHistory ?? [],
-    cumulPnl:          s.cumulPnl,
-    dayCapital:        s.dayCapital,
-    touchedLevel:      s.touchedLevel,
-    post1015:          s.post1015,
-    post1015Hi:        s.post1015Hi,
-    post1015Lo:        s.post1015Lo,
-    waitForReentry:    s.waitForReentry,
-    peakFavorableMove:    s.peakFavorableMove,
-    lockedPts:            s.lockedPts,
-    zonesOverlap:         s.zonesOverlap,
-    expiry100pctLocked:   s.expiry100pctLocked,
-    expiryPeakGainPct:    s.expiryPeakGainPct,
-    reentryZeroCrossSpot: s.reentryZeroCrossSpot,
-    reentryMoveFromZero:  s.reentryMoveFromZero,
-    minProfitLock:        s.minProfitLock,
-    minLtpSeen:           s.minLtpSeen,
-    maxLtpSeen:           s.maxLtpSeen,
-    openLtp:              s.openLtp,
-  })
-}
-
-// ── Target Mode: paper trading helpers ───────────────────────────────────────
-
-function tmPaperNewDay(today) {
-  const saved = readJson(TM_PAPER_DAY_STATE_FILE, null)
-  if (saved?.date === today) {
-    const _hasOpen = saved.openTrade && saved.status === 'active'
-    _tmPaperState = {
-      date: today,
-      status: _hasOpen ? 'active' : (saved.status === 'done' ? 'done' : 'idle'),
-      trade: _hasOpen ? saved.openTrade : null,
-      slCount:          saved.slCount          ?? 0,
-      slCountPreNoon:   saved.slCountPreNoon   ?? 0,
-      slCountPostNoon:  saved.slCountPostNoon  ?? 0,
-      dayDone:          saved.dayDone          ?? false,
-      tradeHistory:     saved.tradeHistory     ?? [],
-      cumulPnl:         saved.cumulPnl         ?? 0,
-      touchedLevel:     saved.touchedLevel     ?? null,
-      post1015:         saved.post1015         ?? false,
-      post1015Hi:       saved.post1015Hi       ?? null,
-      post1015Lo:       saved.post1015Lo       ?? null,
-      waitForReentry:   saved.waitForReentry   ?? false,
-      waitForReentryArmedAt: null,
-      peakFavorableMove: saved.peakFavorableMove ?? 0,
-      lockedPts:        saved.lockedPts        ?? 0,
-      zonesOverlap:     saved.zonesOverlap     ?? false,
-      minProfitLock:    saved.minProfitLock    ?? null,
-      minLtpSeen:       saved.minLtpSeen       ?? null,
-      maxLtpSeen:       saved.maxLtpSeen       ?? null,
-      openLtp:          saved.openLtp          ?? null,
-    }
-    console.log(`[tm-paper] restored today's state — slCount=${_tmPaperState.slCount} dayDone=${_tmPaperState.dayDone} status=${_tmPaperState.status}`)
-    return
-  }
-  _tmPaperState = {
-    date: today, status: 'idle', trade: null,
-    slCount: 0, slCountPreNoon: 0, slCountPostNoon: 0, dayDone: false,
-    tradeHistory: [], cumulPnl: 0,
-    touchedLevel: null, post1015: false, post1015Hi: null, post1015Lo: null,
-    waitForReentry: false, waitForReentryArmedAt: null,
-    peakFavorableMove: 0, lockedPts: 0, zonesOverlap: false,
-    minProfitLock: null, minLtpSeen: null, maxLtpSeen: null, openLtp: null,
-  }
-}
-
-function saveTmPaperDayState() {
-  const s = _tmPaperState
-  if (!s.date) return
-  writeJson(TM_PAPER_DAY_STATE_FILE, {
-    date: s.date, status: s.status, openTrade: s.trade ?? null,
-    slCount: s.slCount, slCountPreNoon: s.slCountPreNoon, slCountPostNoon: s.slCountPostNoon,
-    dayDone: s.dayDone, tradeHistory: s.tradeHistory ?? [], cumulPnl: s.cumulPnl,
-    touchedLevel: s.touchedLevel, post1015: s.post1015, post1015Hi: s.post1015Hi, post1015Lo: s.post1015Lo,
-    waitForReentry: s.waitForReentry,
-    peakFavorableMove: s.peakFavorableMove, lockedPts: s.lockedPts, zonesOverlap: s.zonesOverlap,
-    minProfitLock: s.minProfitLock, minLtpSeen: s.minLtpSeen, maxLtpSeen: s.maxLtpSeen, openLtp: s.openLtp,
-  })
-}
-
-async function tmPaperPlace(type, niftyLtp, isExpiry, slLevel, entryReason) {
-  if (_tmPaperState.status !== 'idle') return
-  try {
-    const info = await pdhlGetOptionInfo(niftyLtp, type, 0, 0, 1)
-    if (!info?.symbol) { console.warn(`[tm-paper] no option info type=${type} spot=${niftyLtp}`); return }
-    const { symbol, strike } = info
-    const prem = info.currentPremium ?? 0
-    const computedSl = slLevel ?? (type === 'CE'
-      ? parseFloat((niftyLtp - Math.ceil(niftyLtp * 0.00135)).toFixed(2))
-      : parseFloat((niftyLtp + Math.ceil(niftyLtp * 0.00135)).toFixed(2)))
-    _tmPaperState.trade = {
-      type, symbol, strike, lots: 1, entrySpot: niftyLtp, entryPremium: prem, slLevel: computedSl,
-      entryReason: entryReason ?? null,
-      openedAt: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-    }
-    _tmPaperState.status = 'active'
-    _tmPaperState.peakFavorableMove = 0
-    _tmPaperState.lockedPts = 0
-    _tmPaperState.minProfitLock = null
-    saveTmPaperDayState()
-    console.log(`[tm-paper] ${type} ${symbol} spot=${niftyLtp} sl=${computedSl} prem=${prem} reason=${entryReason}`)
-  } catch (e) {
-    console.error('[tm-paper] place error:', e.message)
-  }
-}
-
-async function tmPaperClose(reason, exitPrem, exitSpot = null) {
-  const t = _tmPaperState.trade
-  if (!t) return
-  let effectivePrem = exitPrem
-  if (effectivePrem == null) {
-    try { effectivePrem = await pdhlGetOptLtp(t.symbol) } catch (_) {}
-  }
-  const qty = t.lots * OPT_LOT
-  const pnl = effectivePrem != null && t.entryPremium > 0
-    ? Math.round((effectivePrem - t.entryPremium) * qty)
-    : 0
-  _tmPaperState.tradeHistory.push({
-    type: t.type, symbol: t.symbol, strike: t.strike, lots: t.lots,
-    entrySpot: t.entrySpot, entryPremium: t.entryPremium, slLevel: t.slLevel,
-    entryReason: t.entryReason,
-    exitPrem: effectivePrem, exitSpot: exitSpot ?? null, pnl, reason,
-    openedAt: t.openedAt,
-    closedAt: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-  })
-  _tmPaperState.cumulPnl = _tmPaperState.tradeHistory.reduce((s, h) => s + (h.pnl ?? 0), 0)
-  _tmPaperState.trade = null
-  if (reason === 'sl' && pnl <= 0) {
-    _tmPaperState.slCount++
-    const _now = new Date(Date.now() + 330 * 60000)
-    const _mins = _now.getUTCHours() * 60 + _now.getUTCMinutes()
-    if (_mins < 720) _tmPaperState.slCountPreNoon = (_tmPaperState.slCountPreNoon ?? 0) + 1
-    else             _tmPaperState.slCountPostNoon = (_tmPaperState.slCountPostNoon ?? 0) + 1
-    if ((_tmPaperState.slCountPostNoon ?? 0) >= 2) {
-      _tmPaperState.dayDone = true; _tmPaperState.status = 'done'
-    } else {
-      _tmPaperState.status = 'idle'
-      _tmPaperState.waitForReentry = true
-      const _wrDt = new Date(Date.now() + 330 * 60000)
-      _tmPaperState.waitForReentryArmedAt = _wrDt.getUTCHours() * 3600 + _wrDt.getUTCMinutes() * 60 + _wrDt.getUTCSeconds()
-    }
-  } else {
-    _tmPaperState.dayDone = true
-    _tmPaperState.status = 'done'
-  }
-  saveTmPaperDayState()
-  console.log(`[tm-paper] close reason=${reason} pnl=${pnl} cumulPnl=${_tmPaperState.cumulPnl}`)
-}
-
 function pdhlNewDay(today) {
   const { enabled, riskRulesEnabled, lossMode, applyOnExpiry, reducingCapital, targetMode, stopAfterFirstLoss } = _pdhlLiveState
   if (_pdhlPendingTimer) { clearTimeout(_pdhlPendingTimer); _pdhlPendingTimer = null }
@@ -8137,7 +5424,7 @@ function pdhlNewDay(today) {
       : (['placing', 'pending_fill', 'active', 'closing'].includes(saved.status) ? 'idle' : saved.status)
     _pdhlLiveState = {
       date:              today,
-      enabled:           saved.enabled          ?? enabled,
+      enabled, // Shared AUTO choice is handled by syncAuto.
       riskRulesEnabled:  saved.riskRulesEnabled  ?? riskRulesEnabled,
       lossMode:          saved.lossMode          ?? lossMode,
       applyOnExpiry:     saved.applyOnExpiry     ?? applyOnExpiry,
@@ -8170,9 +5457,9 @@ function pdhlNewDay(today) {
       dayHLFinalArmed:          saved.dayHLFinalArmed          ?? false,
       dayHLFinalUsed:           saved.dayHLFinalUsed           ?? false,
       dayHLFinalNear:           null,
-      customTriggerLevel:       saved.customTriggerLevel       ?? null,
+      customTriggerLevel: null,
       customTriggerUsed:        saved.customTriggerUsed        ?? false,
-      targetMode:               saved.targetMode               ?? true,
+      targetMode: true,
       tm2ndSlCumulPct:          saved.tm2ndSlCumulPct          ?? null,
       tmLossLockFloor:          saved.tmLossLockFloor          ?? null,
       tmLossLockSlSuppressed:   saved.tmLossLockSlSuppressed   ?? false,
@@ -8341,16 +5628,6 @@ function pdhlGetKiteSlInfo(ordR, gttR, symbol) {
 }
 function pdhlHasKiteSl(ordR, gttR, symbol) { return pdhlGetKiteSlInfo(ordR, gttR, symbol).hasSl }
 
-// Progressive expiry profit-lock floor based on peak premium gain after 100% locked.
-// Milestones: 200%→lock100%, 400%→lock200%, 800%→lock400%, 1000%→lock800%; base: 60%.
-function expiryPremFloor(peakGain) {
-  if (peakGain >= 10.0) return 8.0
-  if (peakGain >= 8.0)  return 4.0
-  if (peakGain >= 4.0)  return 2.0
-  if (peakGain >= 2.0)  return 1.0
-  return 0.60
-}
-
 function pdhlDayLimitHit(capital, dayPnl, isExpiry) {
   const loss = -dayPnl   // positive = loss amount
   if (loss <= 0) return false
@@ -8379,16 +5656,6 @@ function pdhlIsPermDisabled(capital, dayPnl, isExpiry, istMins) {
   if (lossMode === 2) return istMins >= 750 && slCountPost >= 4
   return false
 }
-
-// Pure simulation helper — checks SL-count loss limits without touching _pdhlLiveState.
-// entryTimeMins = entry candle HH:MM converted to total minutes (used for mode 2 time split).
-function simLossLimitHit(lossMode, isExpiryDay, applyOnExpiry, slCountPre, slCountPost, entryTimeMins) {
-  const mode = (isExpiryDay && !applyOnExpiry) ? 1 : lossMode
-  if (mode === 1) return false   // no count-based cap in backtest for mode 1
-  if (mode === 2) return entryTimeMins < 750 ? slCountPre >= 4 : slCountPost >= 4
-  return false
-}
-function simMins(hhmm) { const [h, m] = hhmm.split(':').map(Number); return h * 60 + m }
 
 async function pdhlSellPosition(tradingsymbol, quantity, isExpiry = false, product = null) {
   try {
@@ -8452,7 +5719,7 @@ function optTokenFor(symbol) {
   return inst?.token ?? null
 }
 
-async function pdhlGetOptLtp(symbol) {
+async function pdhlGetOptLtp(symbol, signal) {
   // Prefer a fresh WebSocket tick (real-time) when the option is subscribed; fall back to REST.
   const tok = optTokenFor(symbol)
   if (tok != null) {
@@ -8460,12 +5727,12 @@ async function pdhlGetOptLtp(symbol) {
     if (ws != null && liveFeed.getTickAge(tok) < 5000) return ws
   }
   try {
-    const r = await kiteGet(`/quote?i=${encodeURIComponent(`NFO:${symbol}`)}`)
+    const r = await kiteGet(`/quote?i=${encodeURIComponent(`NFO:${symbol}`)}`, signal)
     return r.data?.[`NFO:${symbol}`]?.last_price ?? null
   } catch { return null }
 }
 
-async function pdhlGetOptionInfo(level, type, capital, otm = 1, fixedLots = null) {
+async function pdhlGetOptionInfo(level, type, capital, otm = 1, fixedLots = null, signal) {
   const today  = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10)
   const strike = otmK(level, type, otm)
   let instruments
@@ -8484,7 +5751,7 @@ async function pdhlGetOptionInfo(level, type, capital, otm = 1, fixedLots = null
     console.warn(`[pdhl] pdhlGetOptionInfo: no instrument — NIFTY ${type} strike=${strike} expiry=${expiry} (today=${today}, expiries available: ${niftyExpiries.slice(0,4).join(',')})`)
     return null
   }
-  const prem = await pdhlGetOptLtp(inst.tradingsymbol)
+  const prem = await pdhlGetOptLtp(inst.tradingsymbol, signal)
   const lots = fixedLots != null
     ? fixedLots
     : (prem && prem > 0) ? Math.max(1, Math.floor(capital / (prem * OPT_LOT))) : 1
@@ -8587,6 +5854,7 @@ function pdhlCloseTradeState(pnl, reason, capital, isExpiry, exitSpot = null, cl
 
 // Server-side auto-placement — fires when the 5s countdown expires without a cancel
 async function pdhlAutoPlace() {
+  if (_pdhlLiveState.targetMode || _tmState.trade || !_pdhlLiveState.enabled) return
   _pdhlPendingTimer = null
   const pt = _pdhlLiveState.pendingTrigger
   if (!pt) return
@@ -8641,6 +5909,7 @@ async function pdhlAutoPlace() {
     }
   }
 
+  if (_pdhlLiveState.targetMode || _tmState.trade || !_pdhlLiveState.enabled) return
   _pdhlLiveState.status = 'placing'
   try {
     const buyLimitPrice = await protectedLimitPrice('NFO', symbol, 'BUY')
@@ -8725,8 +5994,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
   if (_pdhlLiveState.date !== today) pdhlNewDay(today)
   if (_gapGoState.date !== today) gapGoNewDay(today)
   if (_atmState.date !== today) atmNewDay(today)
-  if (_tmState.date !== today) tmNewDay(today)
-  if (_tmPaperState.date !== today) tmPaperNewDay(today)
+    ensureCH(today)
 
   try {
     const fromDate = new Date(Date.now() + 330 * 60000 - 7 * 86400000).toISOString().slice(0, 10)
@@ -8931,12 +6199,12 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
     if (fundsR.status === 'fulfilled') {
       const eq  = fundsR.value.data?.equity
       const avl = eq?.available || {}
-      const c   = parseFloat(avl.live_balance || avl.cash || 0)
+      const c   = Number(avl.live_balance ?? avl.cash ?? 0)
       const col = parseFloat(avl.collateral || 0)
       funds = {
         cash:      c,
         collateral: col,
-        available: parseFloat((c + col).toFixed(2)),   // usable: cash + collateral
+        available: availableMargin(eq) || 0,
         total:     parseFloat((eq?.net || 0).toFixed(2)), // max deployable margin
       }
     }
@@ -9176,7 +6444,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
     }
 
     // Detect any open NIFTY position when idle OR when disabled (so an existing Kite position can still be tracked/targeted)
-    if (_pdhlLiveState.status === 'idle' || _pdhlLiveState.status === 'disabled_profit' || _pdhlLiveState.status === 'disabled_loss') {
+    if (!_pdhlLiveState.targetMode && ['idle','disabled_profit','disabled_loss'].includes(_pdhlLiveState.status)) {
       // Exclude positions managed by the Gap&Go system — those are tracked/closed by their own logic
       const _ggActiveSyms = new Set(
         ['placing', 'pending_fill', 'active', 'closing'].includes(_gapGoState.status) && _gapGoState.trade?.symbol
@@ -9502,7 +6770,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
             _targetLevels = { targetIndex: null, targetExit: null, triggered: false, targetIndexDir: null, targetExitDir: null }
           }
 
-          if (reason === 'sl' && _pdhlLiveState.enabled && _pdhlLiveState.status === 'idle'
+          if (!_pdhlLiveState.targetMode && reason === 'sl' && _pdhlLiveState.enabled && _pdhlLiveState.status === 'idle'
               && !_pdhlLiveState.dayHLFinalArmed
               && _targetLevels.targetIndex == null && _targetLevels.targetExit == null) {
             const inFceWin = !_pdhlLiveState.fceDone && t2.isFirstCandleException && _istMins < 560
@@ -9682,7 +6950,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
 
       // Phase 5: entry signals (idle + OR active + day not done)
       // Blocked when custom trigger level is in use for the day.
-      if (_gapGoState.orActivated && !_gapGoState.dayDone && _gapGoState.status === 'idle'
+      if (!_pdhlLiveState.targetMode && _pdhlLiveState.enabled && _gapGoState.orActivated && !_gapGoState.dayDone && _gapGoState.status === 'idle'
           && !_pdhlLiveState.customTriggerUsed) {
         if (_gapGoState.reverseNow) {
           // Immediate reversal after SL exit — no candle-close required; use same day anchor
@@ -9993,683 +7261,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
     }
     // ── End ATM Momentum Strategy ─────────────────────────────────────
 
-    // ── Target Mode (Candle A Strategy) ──────────────────────────────────
-    // Phases 1–4 run regardless of enabled so active trades are always managed.
-    // Phase 5 (new entries) is additionally gated on enabled.
-    if (_pdhlLiveState.targetMode
-        && pdh != null && pdl != null && niftyLtp != null
-        && _istMins >= 555 && _istMins < 930) {
-
-      // Phase 0: Stuck-state watchdog — status='active' with no trade is an impossible state
-      // that blocks all phases. Reset to 'idle' so Phase 5B can resume entry checking.
-      if (_tmState.status === 'active' && !_tmState.trade) {
-        console.warn('[tm] watchdog: status=active but no trade — resetting to idle')
-        _tmState.status = 'idle'
-        saveTmDayState()
-      }
-
-      // Phase 1: Fill confirm (pending_fill → active)
-      if (_tmState.status === 'pending_fill' && _tmState.trade) {
-        const tmPos = dayPos.find(p => p.tradingsymbol === _tmState.trade.symbol)
-        const tmNet = tmPos ? tmPos.day_buy_quantity - tmPos.day_sell_quantity : 0
-        if (tmNet > 0) {
-          _tmState.status = 'active'
-          const tmFill = parseFloat((tmPos.average_buy_price || _tmState.trade.entryPremium).toFixed(2))
-          const tmFillCap = Math.round((_tmState.trade.lots ?? 1) * OPT_LOT * tmFill)
-          _tmState.trade = { ..._tmState.trade, entryPremium: tmFill, capital: tmFillCap || _tmState.trade.capital, confirmedQty: tmNet, pnlBaseline: Math.round(tmPos?.pnl ?? 0) }
-          saveTmDayState()
-          console.log(`[tm] fill confirmed: ${_tmState.trade.symbol} ep=${tmFill} qty=${tmNet} cap=${_tmState.trade.capital}`)
-        } else if (tmPos && tmNet <= 0) {
-          _tmState.trade = null
-          _tmState.status = 'idle'
-          console.log('[tm] pending_fill: position already flat — reset to idle')
-        }
-      }
-
-      // Phase 2: External close detection (Kite SL fired or manual sell on Kite)
-      if (_tmState.status === 'active' && _tmState.trade) {
-        const tmPos = dayPos.find(p => p.tradingsymbol === _tmState.trade.symbol)
-        const tmNet = tmPos ? tmPos.day_buy_quantity - tmPos.day_sell_quantity : 0
-        if (tmNet <= 0) {
-          const manPnl = Math.round((tmPos?.pnl ?? 0) - (_tmState.trade?.pnlBaseline ?? 0))
-          const _mEp  = _tmState.trade.entryPremium ?? 0
-          const _mLts = _tmState.trade.lots ?? 1
-          const _mQty = _tmState.trade.confirmedQty ?? _mLts * OPT_LOT
-          const exitPrem = _mEp > 0 ? parseFloat((_mEp + manPnl / _mQty).toFixed(2)) : null
-          if (manPnl < 0) {
-            // Loss close — treat as SL so the bot can still attempt re-entry.
-            // Handles: (a) user placed a Kite GTT/SL-M on the auto-entered position and it fired,
-            // (b) any path that closes the position at a loss without Phase 3 catching it.
-            // skipSell=true because the position is already flat in Kite;
-            // tmClose handles weekChargesAccum internally.
-            console.log(`[tm] external close at loss (pnl=${manPnl}) — treating as SL for re-entry`)
-            await tmClose('sl', exitPrem, isExpiry, true)
-          } else {
-            // Profit or breakeven: user manually closed — day done.
-            if (_mEp > 0 && _mLts > 0) {
-              const _mXp = _mEp + manPnl / _mQty
-              _weeklyState.weekChargesAccum = (_weeklyState.weekChargesAccum ?? 0) + computeTradeCharges(_mEp, Math.max(0.05, _mXp), _mLts)
-            }
-            _tmState.tradeHistory.push({ ..._tmState.trade, exitPrem, pnl: manPnl, reason: 'manual',
-              closedAt: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' }) })
-            _tmState.cumulPnl = _tmState.tradeHistory.reduce((s, h) => s + (h.pnl ?? 0), 0)
-            _tmState.trade = null
-            _tmState.dayDone = true
-            _tmState.status = 'done'
-            saveTmDayState()
-            console.log(`[tm] external close pnl=${manPnl} (weekly P&L tracked via Kite sync)`)
-            bustFundsCache(); bustDayActivityCache()
-          }
-        }
-      }
-
-      // Phase 3: Profit lock + index SL monitoring (every tick)
-      if (_tmState.status === 'active' && _tmState.trade) {
-        let currentT = _tmState.trade
-        const tmPos   = dayPos.find(p => p.tradingsymbol === currentT.symbol)
-        const livePnl = (tmPos?.pnl ?? 0) - (currentT.pnlBaseline ?? 0)
-
-        const _tmQty   = currentT.confirmedQty ?? (currentT.lots * OPT_LOT)
-        const currPrem = tmPos != null && currentT.lots != null && currentT.entryPremium > 0
-          ? parseFloat((currentT.entryPremium + livePnl / _tmQty).toFixed(2))
-          : null
-
-        // Track favorable NIFTY move from entry spot (always; first-trade 100pt lock uses this)
-        const favorableMove = currentT.type === 'CE'
-          ? parseFloat((niftyLtp - currentT.entrySpot).toFixed(2))
-          : parseFloat((currentT.entrySpot - niftyLtp).toFixed(2))
-        if (favorableMove > _tmState.peakFavorableMove) _tmState.peakFavorableMove = favorableMove
-
-        if (!isExpiry) {
-          // >50pt favorable: arm daily target P&L floor
-          if (favorableMove > 50 && _tmState.minProfitLock == null) {
-            _tmState.minProfitLock = tmDailyTarget(_weeklyState.lots ?? 1)
-            saveTmDayState()
-            console.log(`[tm] 50pt lock: minProfitLock=₹${_tmState.minProfitLock}`)
-          }
-          // 0.35% favorable: move index SL to 0.27% profit-side of entry
-          if (_tmState.lockedPts < 1) {
-            const lock35Pts = Math.ceil(currentT.entrySpot * 0.0035)
-            if (favorableMove >= lock35Pts) {
-              const lock27Pts = Math.ceil(currentT.entrySpot * 0.0027)
-              _tmState.lockedPts = lock27Pts
-              const newSl = currentT.type === 'CE'
-                ? parseFloat((currentT.entrySpot + lock27Pts).toFixed(2))
-                : parseFloat((currentT.entrySpot - lock27Pts).toFixed(2))
-              _tmState.trade = { ...currentT, slLevel: newSl }
-              currentT = _tmState.trade
-              saveTmDayState()
-              console.log(`[tm] 0.35% lock: SL → ${newSl} (+${lock27Pts}pts profit-side)`)
-            }
-          }
-          // Exit checks (P&L floor takes priority; if user has a Kite SL order pending,
-          // server defers the index SL to Kite — pdhlSellPosition cancels it on any profit exit)
-          const hasKiteSl = pdhlHasKiteSl(ordR, gttR, currentT.symbol)
-          const pnlFloorHit = _tmState.minProfitLock != null
-            && (_tmState.cumulPnl + livePnl) < _tmState.minProfitLock
-          const idxSlHit = !hasKiteSl && currentT.slLevel != null
-            && (currentT.type === 'CE' ? niftyLtp <= currentT.slLevel : niftyLtp >= currentT.slLevel)
-          if (pnlFloorHit) {
-            console.log(`[tm] P&L floor: running=₹${(_tmState.cumulPnl + livePnl).toFixed(0)} floor=₹${_tmState.minProfitLock}`)
-            await tmClose('lock_profit', currPrem, isExpiry)
-          } else if (idxSlHit) {
-            console.log(`[tm] index SL hit: ${currentT.type} LTP=${niftyLtp} SL=${currentT.slLevel}`)
-            await tmClose('sl', currPrem, isExpiry)
-          }
-        } else {
-          // Expiry
-          const premGainPct = currentT.entryPremium > 0 && currPrem != null
-            ? (currPrem - currentT.entryPremium) / currentT.entryPremium : 0
-          // 50% gain: arm daily target P&L floor (once, before 100% premium lock takes over)
-          if (premGainPct >= 0.50 && _tmState.minProfitLock == null && !_tmState.expiry100pctLocked) {
-            _tmState.minProfitLock = (_weeklyState.lots ?? 1) * 1000
-            saveTmDayState()
-            console.log(`[tm] expiry 50% lock: minProfitLock=₹${_tmState.minProfitLock}`)
-          }
-          // 100% gain: switch to premium-based progressive lock (clears P&L floor)
-          if (premGainPct >= 1.0 && !_tmState.expiry100pctLocked) {
-            _tmState.expiry100pctLocked = true
-            _tmState.minProfitLock = null
-            saveTmDayState()
-            console.log(`[tm] expiry 100% locked`)
-          }
-          // Track peak gain once locked; save only when floor level advances
-          if (_tmState.expiry100pctLocked && premGainPct > (_tmState.expiryPeakGainPct ?? 0)) {
-            const prevFloor = expiryPremFloor(_tmState.expiryPeakGainPct ?? 1.0)
-            _tmState.expiryPeakGainPct = premGainPct
-            const newFloor = expiryPremFloor(_tmState.expiryPeakGainPct)
-            if (newFloor > prevFloor) {
-              saveTmDayState()
-              console.log(`[tm] expiry lock floor → ${(newFloor * 100).toFixed(0)}% (peak ${(premGainPct * 100).toFixed(1)}%)`)
-            }
-          }
-          const hasKiteSl    = pdhlHasKiteSl(ordR, gttR, currentT.symbol)
-          const pnlFloorHit  = _tmState.minProfitLock != null
-            && (_tmState.cumulPnl + livePnl) < _tmState.minProfitLock
-          // Progressive floor: 100%→60%, 200%→100%, 400%→200%, 800%→400%, 1000%→800%
-          const lockFloor    = _tmState.expiry100pctLocked
-            ? expiryPremFloor(_tmState.expiryPeakGainPct ?? 1.0) : null
-          const lockFloorHit = lockFloor != null && premGainPct < lockFloor
-          const premSlHit    = !hasKiteSl && premGainPct <= -0.30
-          const idxSlHit     = !hasKiteSl && currentT.slLevel != null
-            && (currentT.type === 'CE' ? niftyLtp <= currentT.slLevel : niftyLtp >= currentT.slLevel)
-          if (pnlFloorHit) {
-            console.log(`[tm] expiry P&L floor: running=₹${(_tmState.cumulPnl + livePnl).toFixed(0)} floor=₹${_tmState.minProfitLock} gain=${(premGainPct * 100).toFixed(1)}%`)
-            await tmClose('lock_profit', currPrem, isExpiry)
-          } else if (lockFloorHit) {
-            console.log(`[tm] expiry lock floor: gain=${(premGainPct * 100).toFixed(1)}% < floor=${((lockFloor ?? 0) * 100).toFixed(0)}%`)
-            await tmClose('lock_profit', currPrem, isExpiry)
-          } else if (premSlHit || idxSlHit) {
-            console.log(`[tm] expiry SL: ${premSlHit ? `prem ${(premGainPct * 100).toFixed(1)}%` : `index LTP=${niftyLtp} SL=${currentT.slLevel}`}`)
-            await tmClose('sl', currPrem, isExpiry)
-            if (_tmState.dayHLReversalPending) {
-              const _revType = _tmState.dayHLReversalPending
-              _tmState.dayHLReversalPending = null
-              const _revPreNoon = _istMins < 720
-              const _revBlocked = _istMins >= 840
-                || (_revPreNoon ? (_tmState.slCountPreNoon ?? 0) >= 2 : (_tmState.slCountPostNoon ?? 0) >= 2)
-              if (!_revBlocked) {
-                console.log(`[tm] DayHL reversal (expiry): placing ${_revType} at LTP=${niftyLtp}`)
-                await tmPlace(_revType, niftyLtp, isExpiry, funds.total)
-              } else {
-                console.log(`[tm] DayHL reversal (expiry): blocked (SL/time limit)`)
-              }
-            }
-          }
-        }
-      }
-
-      // Phase 4: EOD exit (at / after 15:15 IST = 915 mins)
-      if (_tmState.status === 'active' && _tmState.trade && _istMins >= 915) {
-        const t = _tmState.trade
-        const tmPos = dayPos.find(p => p.tradingsymbol === t.symbol)
-        const eodPrem = tmPos != null && t.lots != null
-          ? parseFloat((t.entryPremium + (tmPos.pnl ?? 0) / (t.confirmedQty ?? (t.lots * OPT_LOT))).toFixed(2))
-          : null
-        console.log('[tm] EOD exit')
-        await tmClose('eod', eodPrem, isExpiry)
-      }
-
-      // ── Compute effective pre-10:15 trigger levels (PDH/PDL + yesterday's extra levels) ──
-      // Extra levels valid when _nextSessionState.date was set on a PREVIOUS day (not today).
-      const _hasExtra = _nextSessionState.date != null && _nextSessionState.date !== today
-      const _pre1015Ce = []  // CE (high) levels, to be sorted descending
-      const _pre1015Pe = []  // PE (low) levels, to be sorted ascending
-      if (pdh != null) _pre1015Ce.push({ name: 'PDH', level: pdh, side: 'high' })
-      if (_hasExtra && _nextSessionState.extraHigh != null && _nextSessionState.extraHigh > pdh)
-        _pre1015Ce.push({ name: 'ExtraHigh', level: _nextSessionState.extraHigh, side: 'high' })
-      if (pdl != null) _pre1015Pe.push({ name: 'PDL', level: pdl, side: 'low' })
-      if (_hasExtra && _nextSessionState.extraLow != null && _nextSessionState.extraLow < pdl)
-        _pre1015Pe.push({ name: 'ExtraLow', level: _nextSessionState.extraLow, side: 'low' })
-      // Historical levels: active only when LTP is outside the full session range (true gap open).
-      // Find the nearest old H/L above LTP (resistance) and below LTP within the gap zone (support).
-      // Both old day H and L are candidates; they were last touched on their respective candle dates.
-      if (_hasExtra && niftyLtp != null && _nextSessionState.histLevels?.length > 0) {
-        const _hls = _nextSessionState.histLevels  // sorted ascending
-        const _htL = Math.max(pdh ?? 0, _nextSessionState.extraHigh ?? 0)
-        const _hbL = Math.min(pdl ?? Infinity, _nextSessionState.extraLow ?? Infinity)
-        if (niftyLtp > _htL) {
-          // Gap up: nearest above LTP (resistance) + nearest in gap below LTP (support)
-          const above  = _hls.filter(l => l.level > niftyLtp)
-          const gapSup = _hls.filter(l => l.level > _htL && l.level < niftyLtp)
-          if (above.length > 0)
-            _pre1015Ce.push({ name: 'HistH', level: above[0].level, side: 'high', date: above[0].date, breakoutOnly: true })
-          if (gapSup.length > 0)
-            _pre1015Pe.push({ name: 'HistL', level: gapSup[gapSup.length - 1].level, side: 'low', date: gapSup[gapSup.length - 1].date, breakoutOnly: true })
-        } else if (niftyLtp < _hbL) {
-          // Gap down: nearest below LTP (support) + nearest in gap above LTP (resistance)
-          const below  = _hls.filter(l => l.level < niftyLtp)
-          const gapRes = _hls.filter(l => l.level < _hbL && l.level > niftyLtp)
-          if (below.length > 0)
-            _pre1015Pe.push({ name: 'HistL', level: below[below.length - 1].level, side: 'low', date: below[below.length - 1].date, breakoutOnly: true })
-          if (gapRes.length > 0)
-            _pre1015Ce.push({ name: 'HistH', level: gapRes[0].level, side: 'high', date: gapRes[0].date, breakoutOnly: true })
-        }
-      }
-      _pre1015Ce.sort((a, b) => b.level - a.level)  // desc: outer first
-      _pre1015Pe.sort((a, b) => a.level - b.level)  // asc: outer first
-      const _effCe   = filterLevelOverlap(_pre1015Ce, 'ce')  // outer-only per side — used for _crossOverlap
-      const _effPe   = filterLevelOverlap(_pre1015Pe, 'pe')
-      const _effAll  = [..._pre1015Ce, ..._pre1015Pe]  // ALL levels — no suppression; overlap handled by computeGroupEntry
-      const _outerCe = _effCe[0], _outerPe = _effPe[0]
-      const _ocZ = _outerCe ? Math.ceil(_outerCe.level * 0.0012) : 0
-      const _opZ = _outerPe ? Math.ceil(_outerPe.level * 0.0012) : 0
-      const _crossOverlap = _outerCe != null && _outerPe != null
-        && (_outerCe.level - _ocZ) < (_outerPe.level + _opZ)
-
-      // Phase 5A: Level detection — always runs (no AUTO gate); observation only
-      if (_tmState.status === 'idle' && !_tmState.dayDone && niftyLtp != null && _istMins < 900) {
-        if (_tmState.touchedLevel === null) {
-          // Track LTP extremes while waiting for first touch — used to verify organic approach direction.
-          // High-side levels (PDH/ExtraHigh/HistH) require LTP to have been BELOW the level first
-          // (minLtpSeen < level). Low-side levels (PDL/ExtraLow/HistL) require LTP to have been
-          // ABOVE the level first (maxLtpSeen > level). This prevents gap-opens into the zone from
-          // arming a level that was never actually touched from the correct approach direction.
-          if (_tmState.minLtpSeen === null || niftyLtp < _tmState.minLtpSeen) _tmState.minLtpSeen = niftyLtp
-          if (_tmState.maxLtpSeen === null || niftyLtp > _tmState.maxLtpSeen) _tmState.maxLtpSeen = niftyLtp
-
-          if (_istMins < 615) {
-            // Before 10:15 — watch all effective levels (PDH/PDL + extra).
-            // Skip first 3 seconds after open (9:15:00–9:15:02): let auction settle before
-            // arming a level, to avoid a gap-open LTP triggering an immediate entry.
-            const _MKT_OPEN_SECS = 9 * 3600 + 15 * 60  // 9:15:00 AM in secs from midnight
-            if (_istSecs >= _MKT_OPEN_SECS + 3) {
-            // Capture the opening LTP once (first tick after the auction-settle guard).
-            if (_tmState.openLtp == null) _tmState.openLtp = niftyLtp
-            _tmState.zonesOverlap = _crossOverlap || _effCe.length < _pre1015Ce.length || _effPe.length < _pre1015Pe.length
-            if (!_crossOverlap) {
-              for (const lev of _effAll) {
-                const levZ = Math.ceil(lev.level * 0.0012)
-                // Arm when the index touches/crosses the level for the first time.
-                // Gap-up open (openLtp > level): arm when LTP drops to or below the level.
-                // Gap-down open (openLtp < level): arm when LTP rises to or above the level.
-                if (lev.side === 'high') {
-                  const _openedAbove = _tmState.openLtp != null && _tmState.openLtp > lev.level
-                  const _touched = _openedAbove
-                    ? niftyLtp <= lev.level
-                    : (_tmState.maxLtpSeen != null && _tmState.maxLtpSeen >= lev.level)
-                  if (_touched) {
-                    _tmState.touchedLevel = computeGroupEntry(lev, _pre1015Ce)
-                    const tl = _tmState.touchedLevel
-                    console.log(`[tm] ${lev.name} touched (${_openedAbove ? '↓' : '↑'}): ${tl.level} LTP=${niftyLtp}${tl.entryHi != null ? ` groupEntry=[${tl.entryLo},${tl.entryHi}]` : ''}`)
-                    break
-                  }
-                } else if (lev.side === 'low') {
-                  const _openedBelow = _tmState.openLtp != null && _tmState.openLtp < lev.level
-                  const _touched = _openedBelow
-                    ? niftyLtp >= lev.level
-                    : (_tmState.minLtpSeen != null && _tmState.minLtpSeen <= lev.level)
-                  if (_touched) {
-                    _tmState.touchedLevel = computeGroupEntry(lev, _pre1015Pe)
-                    const tl = _tmState.touchedLevel
-                    console.log(`[tm] ${lev.name} touched (${_openedBelow ? '↑' : '↓'}): ${tl.level} LTP=${niftyLtp}${tl.entryLo != null && tl.entryLo !== tl.level - levZ ? ` groupEntry=[${tl.entryLo},${tl.entryHi}]` : ''}`)
-                    break
-                  }
-                }
-              }
-            } else {
-              // Zones overlap — arm when the outer level is touched/crossed
-              if (_outerCe != null) {
-                const _ocOA = _tmState.openLtp != null && _tmState.openLtp > _outerCe.level
-                if (_ocOA ? niftyLtp <= _outerCe.level : (_tmState.maxLtpSeen != null && _tmState.maxLtpSeen >= _outerCe.level)) {
-                  _tmState.touchedLevel = _outerCe
-                  console.log(`[tm] ${_outerCe.name} outer zone touched: LTP=${niftyLtp}`)
-                }
-              } else if (_outerPe != null) {
-                const _opOB = _tmState.openLtp != null && _tmState.openLtp < _outerPe.level
-                if (_opOB ? niftyLtp >= _outerPe.level : (_tmState.minLtpSeen != null && _tmState.minLtpSeen <= _outerPe.level)) {
-                  _tmState.touchedLevel = _outerPe
-                  console.log(`[tm] ${_outerPe.name} outer zone touched: LTP=${niftyLtp}`)
-                }
-              }
-            }
-            } // end: _istSecs >= 9:15:03
-          } else {
-            // At/after 10:15 — snapshot day H/L on first tick in this window, then watch
-            if (!_tmState.post1015) {
-              _tmState.post1015 = true
-              // Include niftyLtp so the forming 10:15 candle's current price is captured —
-              // todayCandlesAll only holds closed 5-min bars (the in-progress bar is popped).
-              _tmState.post1015Hi = todayCandlesAll.length > 0
-                ? parseFloat(Math.max(niftyLtp, ...todayCandlesAll.map(c => c[2])).toFixed(2)) : null
-              _tmState.post1015Lo = todayCandlesAll.length > 0
-                ? parseFloat(Math.min(niftyLtp, ...todayCandlesAll.map(c => c[3])).toFixed(2)) : null
-              const hiL = _tmState.post1015Hi, loL = _tmState.post1015Lo
-              const hiZ = hiL != null ? Math.ceil(hiL * 0.0012) : 0
-              const loZ = loL != null ? Math.ceil(loL * 0.0012) : 0
-              _tmState.zonesOverlap = hiL != null && loL != null && (hiL - hiZ) < (loL + loZ)
-              console.log(`[tm] post-10:15 mode: dayHi=${hiL} dayLo=${loL} overlap=${_tmState.zonesOverlap}`)
-              if (_tmState.zonesOverlap) console.log(`[tm] zones overlap — outer boundaries: above ${hiL + hiZ} / below ${loL - loZ}`)
-              if (_pdhlCprTop != null) {
-                const _hiCprBlock = hiL != null && (hiL - hiZ) <= _pdhlCprTop && (hiL + hiZ) >= _pdhlCprBottom
-                const _loCprBlock = loL != null && (loL - loZ) <= _pdhlCprTop && (loL + loZ) >= _pdhlCprBottom
-                if (_hiCprBlock) console.log(`[tm] DayHigh zone overlaps CPR [${_pdhlCprBottom}–${_pdhlCprTop}] — will be skipped`)
-                if (_loCprBlock) console.log(`[tm] DayLow zone overlaps CPR [${_pdhlCprBottom}–${_pdhlCprTop}] — will be skipped`)
-              }
-            }
-            const hiLevel = _tmState.post1015Hi
-            const loLevel = _tmState.post1015Lo
-            const hiZonePts = hiLevel != null ? Math.ceil(hiLevel * 0.0012) : 0
-            const loZonePts = loLevel != null ? Math.ceil(loLevel * 0.0012) : 0
-            const _hiCprBlocked = _pdhlCprTop != null && hiLevel != null
-              && (hiLevel - hiZonePts) <= _pdhlCprTop && (hiLevel + hiZonePts) >= _pdhlCprBottom
-            const _loCprBlocked = _pdhlCprTop != null && loLevel != null
-              && (loLevel - loZonePts) <= _pdhlCprTop && (loLevel + loZonePts) >= _pdhlCprBottom
-            if (!_tmState.zonesOverlap) {
-              // Day High/Low: zone entry sufficient (level already established by prior candles)
-              if (hiLevel != null && niftyLtp >= hiLevel - hiZonePts) {
-                if (_hiCprBlocked) {
-                  const cprFarthest = parseFloat(Math.max(hiLevel + hiZonePts, _pdhlCprTop).toFixed(2))
-                  _tmState.touchedLevel = { level: hiLevel, side: 'high', name: 'DayHigh', cprOverlap: true, cprFarthest, cprOnlyDir: 'CE' }
-                  console.log(`[tm] DayHigh zone+CPR overlap — CE-only above ${parseFloat((cprFarthest * 1.0013).toFixed(2))} (farthest=${cprFarthest})`)
-                } else {
-                  _tmState.touchedLevel = { level: hiLevel, side: 'high', name: 'DayHigh' }
-                  console.log(`[tm] DayHigh zone entered: ${hiLevel} LTP=${niftyLtp}`)
-                }
-              } else if (loLevel != null && niftyLtp <= loLevel + loZonePts) {
-                if (_loCprBlocked) {
-                  const cprFarthest = parseFloat(Math.min(loLevel - loZonePts, _pdhlCprBottom).toFixed(2))
-                  _tmState.touchedLevel = { level: loLevel, side: 'low', name: 'DayLow', cprOverlap: true, cprFarthest, cprOnlyDir: 'PE' }
-                  console.log(`[tm] DayLow zone+CPR overlap — PE-only below ${parseFloat((cprFarthest * 0.9987).toFixed(2))} (farthest=${cprFarthest})`)
-                } else {
-                  _tmState.touchedLevel = { level: loLevel, side: 'low', name: 'DayLow' }
-                  console.log(`[tm] DayLow zone entered: ${loLevel} LTP=${niftyLtp}`)
-                }
-              }
-            } else {
-              // Zones overlap — only trade on outer boundary break
-              if (hiLevel != null && niftyLtp > hiLevel + hiZonePts) {
-                if (_hiCprBlocked) {
-                  const cprFarthest = parseFloat(Math.max(hiLevel + hiZonePts, _pdhlCprTop).toFixed(2))
-                  _tmState.touchedLevel = { level: hiLevel, side: 'high', name: 'DayHigh', cprOverlap: true, cprFarthest, cprOnlyDir: 'CE' }
-                  console.log(`[tm] DayHigh outer break+CPR overlap — CE-only above ${parseFloat((cprFarthest * 1.0013).toFixed(2))} (farthest=${cprFarthest})`)
-                } else {
-                  _tmState.touchedLevel = { level: hiLevel, side: 'high', name: 'DayHigh' }
-                  console.log(`[tm] DayHigh outer break (overlap): above ${hiLevel + hiZonePts} LTP=${niftyLtp}`)
-                }
-              } else if (loLevel != null && niftyLtp < loLevel - loZonePts) {
-                if (_loCprBlocked) {
-                  const cprFarthest = parseFloat(Math.min(loLevel - loZonePts, _pdhlCprBottom).toFixed(2))
-                  _tmState.touchedLevel = { level: loLevel, side: 'low', name: 'DayLow', cprOverlap: true, cprFarthest, cprOnlyDir: 'PE' }
-                  console.log(`[tm] DayLow outer break+CPR overlap — PE-only below ${parseFloat((cprFarthest * 0.9987).toFixed(2))} (farthest=${cprFarthest})`)
-                } else {
-                  _tmState.touchedLevel = { level: loLevel, side: 'low', name: 'DayLow' }
-                  console.log(`[tm] DayLow outer break (overlap): below ${loLevel - loZonePts} LTP=${niftyLtp}`)
-                }
-              }
-            }
-          }
-        }
-      }
-
-      // Phase 5B: Breakout entry — requires AUTO on
-      if (_pdhlLiveState.enabled && _tmState.status === 'idle' && !_tmState.dayDone && _tmState.touchedLevel != null && niftyLtp != null && _istMins < 900) {
-        const { level } = _tmState.touchedLevel
-        const zonePts = Math.ceil(level * 0.0012)
-        // Use outer group boundaries when multiple same-side levels overlap (set by computeGroupEntry);
-        // fall back to the touched level's own zone when no overlap.
-        const zoneHi = _tmState.touchedLevel.entryHi ?? level + zonePts
-        const zoneLo = _tmState.touchedLevel.entryLo ?? level - zonePts
-
-        if (_tmState.waitForReentry) {
-          // Guard: don't clear waitForReentry in the same second it was armed (tmClose sets
-          // waitForReentryArmedAt so the Phase 3 close and Phase 5B re-arm can't collapse
-          // into the same execution loop tick).
-          if (_tmState.waitForReentryArmedAt == null || _istSecs > _tmState.waitForReentryArmedAt) {
-            // After SL: re-enable entry once price comes back to the touch threshold.
-            // breakoutOnly (hist) levels require reaching the level itself; others just need zone re-entry.
-            const reentryHit = _tmState.touchedLevel.breakoutOnly
-              ? (_tmState.touchedLevel.side === 'high' ? niftyLtp >= level : niftyLtp <= level)
-              : (niftyLtp > zoneLo && niftyLtp < zoneHi)
-            if (reentryHit) {
-              _tmState.waitForReentry = false
-              _tmState.waitForReentryArmedAt = null
-              console.log(`[tm] re-entered ${_tmState.touchedLevel.name}: LTP=${niftyLtp}`)
-            } else if (!_tmState.touchedLevel.breakoutOnly && (niftyLtp < zoneLo || niftyLtp > zoneHi)) {
-              // Price is outside the zone in either direction — fresh breakout signal.
-              // This covers: (a) price crossed to the opposite side from the SL'd trade, and
-              // (b) price blew through the zone without pausing inside (e.g. CE SL hit at ~25813
-              //     and price immediately continued below zoneLo 25784 before the next poll tick).
-              // Either way, clear waitForReentry so Phase 5B can fire the matching entry next tick.
-              _tmState.waitForReentry = false
-              _tmState.waitForReentryArmedAt = null
-              console.log(`[tm] zone break while waiting for re-entry: LTP=${niftyLtp} zone=[${zoneLo},${zoneHi}] cleared (${_tmState.touchedLevel.name})`)
-            } else if (_istMins < 615 && _effAll.length > 1) {
-              // Check other pre-10:15 levels for independent entry
-              for (const lev of _effAll) {
-                if (lev.level === level) continue
-                const lz = Math.ceil(lev.level * 0.0012)
-                const inOther = lev.breakoutOnly
-                  ? (lev.side === 'high' ? niftyLtp >= lev.level : niftyLtp <= lev.level)
-                  : (niftyLtp >= lev.level - lz && niftyLtp <= lev.level + lz)
-                if (inOther) {
-                  _tmState.touchedLevel = computeGroupEntry(lev, lev.side === 'high' ? _pre1015Ce : _pre1015Pe)
-                  _tmState.waitForReentry = false
-                  _tmState.waitForReentryArmedAt = null
-                  console.log(`[tm] switched to ${_tmState.touchedLevel.name} after SL: LTP=${niftyLtp}`)
-                  break
-                }
-              }
-            }
-          }
-        } else {
-          const _isPriorNoon = _istMins < 720
-          const _slSegBlocked = _isPriorNoon
-            ? (_tmState.slCountPreNoon ?? 0) >= 2
-            : (_tmState.slCountPostNoon ?? 0) >= 2
-          if (_istMins < 840 && !_slSegBlocked) {
-            const _tlName = _tmState.touchedLevel.name
-            if (_tlName === 'DayLow') {
-              if (_tmState.touchedLevel.cprOverlap) {
-                // CPR overlap: PE-only breakout 0.13% below farthest combined bottom
-                const peThresh = parseFloat((_tmState.touchedLevel.cprFarthest * 0.9987).toFixed(2))
-                if (niftyLtp < peThresh) {
-                  console.log(`[tm] DayLow+CPR PE entry: LTP=${niftyLtp} < ${peThresh} (0.13% below farthest=${_tmState.touchedLevel.cprFarthest})`)
-                  await tmPlace('PE', niftyLtp, isExpiry, funds.total)
-                }
-              } else {
-                if (niftyLtp > zoneHi) {
-                  const _ceSl = parseFloat((niftyLtp - Math.ceil(niftyLtp * 0.00135)).toFixed(2))
-                  console.log(`[tm] DayLow CE entry: LTP=${niftyLtp} > zoneHi=${zoneHi} SL=${_ceSl}`)
-                  await tmPlace('CE', niftyLtp, isExpiry, funds.total, _ceSl)
-                } else if (niftyLtp < zoneLo) {
-                  const _peSl = parseFloat((niftyLtp + Math.ceil(niftyLtp * 0.00135)).toFixed(2))
-                  console.log(`[tm] DayLow PE entry: LTP=${niftyLtp} < zoneLo=${zoneLo} SL=${_peSl}`)
-                  await tmPlace('PE', niftyLtp, isExpiry, funds.total, _peSl)
-                }
-              }
-            } else if (_tlName === 'DayHigh') {
-              if (_tmState.touchedLevel.cprOverlap) {
-                // CPR overlap: CE-only breakout 0.13% above farthest combined top
-                const ceThresh = parseFloat((_tmState.touchedLevel.cprFarthest * 1.0013).toFixed(2))
-                if (niftyLtp > ceThresh) {
-                  console.log(`[tm] DayHigh+CPR CE entry: LTP=${niftyLtp} > ${ceThresh} (0.13% above farthest=${_tmState.touchedLevel.cprFarthest})`)
-                  await tmPlace('CE', niftyLtp, isExpiry, funds.total)
-                }
-              } else {
-                if (niftyLtp > zoneHi) {
-                  const _ceSl = parseFloat((niftyLtp - Math.ceil(niftyLtp * 0.00135)).toFixed(2))
-                  console.log(`[tm] DayHigh CE entry: LTP=${niftyLtp} > zoneHi=${zoneHi} SL=${_ceSl}`)
-                  await tmPlace('CE', niftyLtp, isExpiry, funds.total, _ceSl)
-                } else if (niftyLtp < zoneLo) {
-                  const _peSl = parseFloat((niftyLtp + Math.ceil(niftyLtp * 0.00135)).toFixed(2))
-                  console.log(`[tm] DayHigh PE entry: LTP=${niftyLtp} < zoneLo=${zoneLo} SL=${_peSl}`)
-                  await tmPlace('PE', niftyLtp, isExpiry, funds.total, _peSl)
-                }
-              }
-            } else {
-              if (niftyLtp > zoneHi) {
-                const _ceSl = parseFloat((niftyLtp - Math.ceil(niftyLtp * 0.00135)).toFixed(2))
-                console.log(`[tm] CE entry: LTP=${niftyLtp} > zoneHi=${zoneHi} SL=${_ceSl} (${_tlName}=${level} ±${zonePts}pts)`)
-                await tmPlace('CE', niftyLtp, isExpiry, funds.total, _ceSl)
-              } else if (niftyLtp < zoneLo) {
-                const _peSl = parseFloat((niftyLtp + Math.ceil(niftyLtp * 0.00135)).toFixed(2))
-                console.log(`[tm] PE entry: LTP=${niftyLtp} < zoneLo=${zoneLo} SL=${_peSl} (${_tlName}=${level} ±${zonePts}pts)`)
-                await tmPlace('PE', niftyLtp, isExpiry, funds.total, _peSl)
-              }
-            }
-          }
-        }
-      }
-
-      // ── Paper TM Phase 3: SL + trail monitoring (AUTO=OFF only) ──────────
-      if (!_pdhlLiveState.enabled && _tmPaperState.status === 'active' && _tmPaperState.trade) {
-        const pt = _tmPaperState.trade
-        const favorableMove = pt.type === 'CE'
-          ? parseFloat((niftyLtp - pt.entrySpot).toFixed(2))
-          : parseFloat((pt.entrySpot - niftyLtp).toFixed(2))
-        if (favorableMove > _tmPaperState.peakFavorableMove) _tmPaperState.peakFavorableMove = favorableMove
-
-        if (_tmPaperState.lockedPts < 1) {
-          const lock35Pts = Math.ceil(pt.entrySpot * 0.0035)
-          if (favorableMove >= lock35Pts) {
-            const lock27Pts = Math.ceil(pt.entrySpot * 0.0027)
-            _tmPaperState.lockedPts = lock27Pts
-            const newSl = pt.type === 'CE'
-              ? parseFloat((pt.entrySpot + lock27Pts).toFixed(2))
-              : parseFloat((pt.entrySpot - lock27Pts).toFixed(2))
-            _tmPaperState.trade = { ...pt, slLevel: newSl }
-            saveTmPaperDayState()
-            console.log(`[tm-paper] 0.35% lock: SL → ${newSl}`)
-          }
-        }
-        if (favorableMove > 50 && _tmPaperState.minProfitLock == null) {
-          _tmPaperState.minProfitLock = tmDailyTarget(1)
-          saveTmPaperDayState()
-          console.log(`[tm-paper] 50pt lock: floor=₹${_tmPaperState.minProfitLock}`)
-        }
-        const _pCurrentT = _tmPaperState.trade
-        const idxSlHit = _pCurrentT.slLevel != null
-          && (_pCurrentT.type === 'CE' ? niftyLtp <= _pCurrentT.slLevel : niftyLtp >= _pCurrentT.slLevel)
-        if (idxSlHit) {
-          await tmPaperClose('sl', null, niftyLtp)
-        } else if (_istMins >= 915) {
-          await tmPaperClose('eod', null, niftyLtp)
-        }
-      }
-
-      // ── Paper TM Phase 5A: level detection (AUTO=OFF only) ───────────────
-      if (!_pdhlLiveState.enabled && _tmPaperState.status === 'idle' && !_tmPaperState.dayDone && niftyLtp != null && _istMins < 900) {
-        if (_tmPaperState.touchedLevel === null) {
-          if (_tmPaperState.minLtpSeen === null || niftyLtp < _tmPaperState.minLtpSeen) _tmPaperState.minLtpSeen = niftyLtp
-          if (_tmPaperState.maxLtpSeen === null || niftyLtp > _tmPaperState.maxLtpSeen) _tmPaperState.maxLtpSeen = niftyLtp
-          if (_istMins < 615) {
-            const _MKT_OPEN_SECS = 9 * 3600 + 15 * 60
-            if (_istSecs >= _MKT_OPEN_SECS + 3) {
-              if (_tmPaperState.openLtp == null) _tmPaperState.openLtp = niftyLtp
-              _tmPaperState.zonesOverlap = _crossOverlap || _effCe.length < _pre1015Ce.length || _effPe.length < _pre1015Pe.length
-              if (!_crossOverlap) {
-                for (const lev of _effAll) {
-                  if (lev.side === 'high') {
-                    const _openedAbove = _tmPaperState.openLtp != null && _tmPaperState.openLtp > lev.level
-                    const _touched = _openedAbove
-                      ? niftyLtp <= lev.level
-                      : (_tmPaperState.maxLtpSeen != null && _tmPaperState.maxLtpSeen >= lev.level)
-                    if (_touched) {
-                      _tmPaperState.touchedLevel = computeGroupEntry(lev, _pre1015Ce)
-                      console.log(`[tm-paper] ${lev.name} touched: ${_tmPaperState.touchedLevel.level} LTP=${niftyLtp}`)
-                      break
-                    }
-                  } else if (lev.side === 'low') {
-                    const _openedBelow = _tmPaperState.openLtp != null && _tmPaperState.openLtp < lev.level
-                    const _touched = _openedBelow
-                      ? niftyLtp >= lev.level
-                      : (_tmPaperState.minLtpSeen != null && _tmPaperState.minLtpSeen <= lev.level)
-                    if (_touched) {
-                      _tmPaperState.touchedLevel = computeGroupEntry(lev, _pre1015Pe)
-                      console.log(`[tm-paper] ${lev.name} touched: ${_tmPaperState.touchedLevel.level} LTP=${niftyLtp}`)
-                      break
-                    }
-                  }
-                }
-              } else {
-                if (_outerCe != null) {
-                  const _ocOA = _tmPaperState.openLtp != null && _tmPaperState.openLtp > _outerCe.level
-                  if (_ocOA ? niftyLtp <= _outerCe.level : (_tmPaperState.maxLtpSeen != null && _tmPaperState.maxLtpSeen >= _outerCe.level)) {
-                    _tmPaperState.touchedLevel = _outerCe
-                    console.log(`[tm-paper] ${_outerCe.name} outer zone touched: LTP=${niftyLtp}`)
-                  }
-                } else if (_outerPe != null) {
-                  const _opOB = _tmPaperState.openLtp != null && _tmPaperState.openLtp < _outerPe.level
-                  if (_opOB ? niftyLtp >= _outerPe.level : (_tmPaperState.minLtpSeen != null && _tmPaperState.minLtpSeen <= _outerPe.level)) {
-                    _tmPaperState.touchedLevel = _outerPe
-                    console.log(`[tm-paper] ${_outerPe.name} outer zone touched: LTP=${niftyLtp}`)
-                  }
-                }
-              }
-            }
-          } else {
-            if (!_tmPaperState.post1015) {
-              _tmPaperState.post1015 = true
-              _tmPaperState.post1015Hi = todayCandlesAll.length > 0
-                ? parseFloat(Math.max(niftyLtp, ...todayCandlesAll.map(c => c[2])).toFixed(2)) : null
-              _tmPaperState.post1015Lo = todayCandlesAll.length > 0
-                ? parseFloat(Math.min(niftyLtp, ...todayCandlesAll.map(c => c[3])).toFixed(2)) : null
-              const hiL = _tmPaperState.post1015Hi, loL = _tmPaperState.post1015Lo
-              const hiZ = hiL != null ? Math.ceil(hiL * 0.0012) : 0
-              const loZ = loL != null ? Math.ceil(loL * 0.0012) : 0
-              _tmPaperState.zonesOverlap = hiL != null && loL != null && (hiL - hiZ) < (loL + loZ)
-              console.log(`[tm-paper] post-10:15: dayHi=${hiL} dayLo=${loL} overlap=${_tmPaperState.zonesOverlap}`)
-            }
-            const hiLevel = _tmPaperState.post1015Hi, loLevel = _tmPaperState.post1015Lo
-            const hiZonePts = hiLevel != null ? Math.ceil(hiLevel * 0.0012) : 0
-            const loZonePts = loLevel != null ? Math.ceil(loLevel * 0.0012) : 0
-            if (!_tmPaperState.zonesOverlap) {
-              if (hiLevel != null && niftyLtp >= hiLevel - hiZonePts)
-                _tmPaperState.touchedLevel = { level: hiLevel, side: 'high', name: 'DayHigh' }
-              else if (loLevel != null && niftyLtp <= loLevel + loZonePts)
-                _tmPaperState.touchedLevel = { level: loLevel, side: 'low', name: 'DayLow' }
-            } else {
-              if (hiLevel != null && niftyLtp > hiLevel + hiZonePts)
-                _tmPaperState.touchedLevel = { level: hiLevel, side: 'high', name: 'DayHigh' }
-              else if (loLevel != null && niftyLtp < loLevel - loZonePts)
-                _tmPaperState.touchedLevel = { level: loLevel, side: 'low', name: 'DayLow' }
-            }
-          }
-        }
-      }
-
-      // ── Paper TM Phase 5B: breakout entry (AUTO=OFF only) ────────────────
-      if (!_pdhlLiveState.enabled && _tmPaperState.status === 'idle' && !_tmPaperState.dayDone && _tmPaperState.touchedLevel != null && niftyLtp != null && _istMins < 900) {
-        const { level } = _tmPaperState.touchedLevel
-        const zonePts = Math.ceil(level * 0.0012)
-        const zoneHi = _tmPaperState.touchedLevel.entryHi ?? level + zonePts
-        const zoneLo = _tmPaperState.touchedLevel.entryLo ?? level - zonePts
-
-        if (_tmPaperState.waitForReentry) {
-          if (_tmPaperState.waitForReentryArmedAt == null || _istSecs > _tmPaperState.waitForReentryArmedAt) {
-            const reentryHit = _tmPaperState.touchedLevel.breakoutOnly
-              ? (_tmPaperState.touchedLevel.side === 'high' ? niftyLtp >= level : niftyLtp <= level)
-              : (niftyLtp > zoneLo && niftyLtp < zoneHi)
-            if (reentryHit) {
-              _tmPaperState.waitForReentry = false
-              _tmPaperState.waitForReentryArmedAt = null
-              console.log(`[tm-paper] re-entered ${_tmPaperState.touchedLevel.name}: LTP=${niftyLtp}`)
-            } else if (!_tmPaperState.touchedLevel.breakoutOnly && (niftyLtp < zoneLo || niftyLtp > zoneHi)) {
-              _tmPaperState.waitForReentry = false
-              _tmPaperState.waitForReentryArmedAt = null
-              console.log(`[tm-paper] zone break while waiting re-entry: LTP=${niftyLtp} cleared`)
-            } else if (_istMins < 615 && _effAll.length > 1) {
-              for (const lev of _effAll) {
-                if (lev.level === level) continue
-                const lz = Math.ceil(lev.level * 0.0012)
-                const inOther = lev.breakoutOnly
-                  ? (lev.side === 'high' ? niftyLtp >= lev.level : niftyLtp <= lev.level)
-                  : (niftyLtp >= lev.level - lz && niftyLtp <= lev.level + lz)
-                if (inOther) {
-                  _tmPaperState.touchedLevel = computeGroupEntry(lev, lev.side === 'high' ? _pre1015Ce : _pre1015Pe)
-                  _tmPaperState.waitForReentry = false
-                  _tmPaperState.waitForReentryArmedAt = null
-                  console.log(`[tm-paper] switched to ${_tmPaperState.touchedLevel.name} after SL: LTP=${niftyLtp}`)
-                  break
-                }
-              }
-            }
-          }
-        } else {
-          const _pIsPriorNoon = _istMins < 720
-          const _pSlSegBlocked = _pIsPriorNoon
-            ? (_tmPaperState.slCountPreNoon ?? 0) >= 2
-            : (_tmPaperState.slCountPostNoon ?? 0) >= 2
-          if (_istMins < 840 && !_pSlSegBlocked) {
-            const _ptlName = _tmPaperState.touchedLevel.name
-            if (niftyLtp > zoneHi) {
-              const _ceSl = parseFloat((niftyLtp - Math.ceil(niftyLtp * 0.00135)).toFixed(2))
-              const _reason = `${_ptlName} zone break ↑`
-              console.log(`[tm-paper] CE entry: LTP=${niftyLtp} > zoneHi=${zoneHi} SL=${_ceSl} (${_ptlName})`)
-              await tmPaperPlace('CE', niftyLtp, isExpiry, _ceSl, _reason)
-            } else if (niftyLtp < zoneLo) {
-              const _peSl = parseFloat((niftyLtp + Math.ceil(niftyLtp * 0.00135)).toFixed(2))
-              const _reason = `${_ptlName} zone break ↓`
-              console.log(`[tm-paper] PE entry: LTP=${niftyLtp} < zoneLo=${zoneLo} SL=${_peSl} (${_ptlName})`)
-              await tmPaperPlace('PE', niftyLtp, isExpiry, _peSl, _reason)
-            }
-          }
-        }
-      }
-    }
-    // ── End Target Mode ───────────────────────────────────────────────────
-
+    // C-H observes spot updates directly. Polling only reads its state.
     // ── Manual Trade Management (Target Mode) ────────────────────────────
     // Detects manual NIFTY option positions and applies zone or far-mode rules.
     // Detection requires AUTO on; monitoring runs regardless of AUTO state.
@@ -10685,7 +7277,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
           if (!sym.startsWith('NIFTY')) continue
           const type = sym.endsWith('CE') ? 'CE' : sym.endsWith('PE') ? 'PE' : null
           if (!type) continue
-          if (sym === autoSymbol) continue
+          if ([autoSymbol,_pdhlLiveState.trade?.symbol,_gapGoState.trade?.symbol,_atmState.trade?.symbol].includes(sym)) continue
           // Skip for 30 s after auto-close: Kite position snapshot may still show the trade open
           if (sym === _tmState.lastClosedSymbol && Date.now() - (_tmState.lastClosedAt ?? 0) < 30000) continue
           if (_manualTrades.some(t => t.symbol === sym)) continue
@@ -10695,11 +7287,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
           const entryPrem = parseFloat((pos.average_buy_price || 0).toFixed(2))
           const entrySpot = niftyLtp
           const product   = pos.product || 'MIS'
-          const isInZone  = _tmState.touchedLevel != null && (() => {
-            const { level } = _tmState.touchedLevel
-            const zonePts   = Math.ceil(level * 0.0012)
-            return entrySpot >= level - zonePts && entrySpot <= level + zonePts
-          })()
+          const isInZone = _tmState.zones.some(z => entrySpot >= z.lower && entrySpot <= z.upper)
 
           let mode, slLevel = null, slPrem = null, targetPrem = null
           if (isInZone) {
@@ -10826,7 +7414,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
       const _custLvl  = _pdhlLiveState.customTriggerLevel
       const _custBusy = ['placing','pending_fill','active','closing'].includes(_pdhlLiveState.status)
                      || ['placing','pending_fill','active','closing'].includes(_gapGoState.status)
-      if (_pdhlLiveState.enabled && _custLvl != null && !_pdhlLiveState.customTriggerUsed
+      if (!_pdhlLiveState.targetMode && _pdhlLiveState.enabled && _custLvl != null && !_pdhlLiveState.customTriggerUsed
           && !_pdhlLiveState.pendingTrigger && !_pdhlLiveState.waitAnchorReturn && !_custBusy
           && _istMins >= 555 && _istMins < 930
           && todayCandlesAll.length > 0) {
@@ -11013,7 +7601,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
       // 2.0. Custom trigger level — now handled by the standalone OVERRIDE block
       // earlier (fires even after the day's profit/SL stop), so nothing here.
 
-      // 2. Default mode: candle-close detection (mirrors optSimDay logic)
+      // 2. Default mode: candle-close detection
       // - Skipped when waitAnchorReturn is active (section 1a handles re-entry).
       // - Skipped on range days (section 2.5 handles all range-day entries via ORH/ORL/PDH/PDL).
       // - Blocked when custom trigger level is in use for the day.
@@ -11239,117 +7827,10 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
       }
     }
 
-    // Derive completed trades from Kite orders that the server never tracked
-    // (covers: trades placed+closed entirely via Kite app, server restarts mid-day, multiple trades in same symbol)
-    // Use order-ID dedup (not symbol-level) so a second trade in the same symbol still shows up.
-    const serverTrackedOrderIds = new Set([
-      ..._pdhlLiveState.tradeHistory.filter(t => t.orderId).map(t => t.orderId),
-      ...(_pdhlLiveState.trade?.orderId ? [_pdhlLiveState.trade.orderId] : []),
-    ])
-
-    const kiteClosedTrades = []
-    if (ordR.status === 'fulfilled') {
-      const nfoOrds = (ordR.value.data ?? []).filter(o =>
-        o.exchange === 'NFO' &&
-        o.tradingsymbol?.startsWith('NIFTY') &&
-        (o.tradingsymbol.endsWith('CE') || o.tradingsymbol.endsWith('PE')) &&
-        o.status === 'COMPLETE'
-      )
-      const bySymbol = {}
-      for (const o of nfoOrds) {
-        if (!bySymbol[o.tradingsymbol]) bySymbol[o.tradingsymbol] = { buys: [], sells: [] }
-        if (o.transaction_type === 'BUY')  bySymbol[o.tradingsymbol].buys.push(o)
-        if (o.transaction_type === 'SELL') bySymbol[o.tradingsymbol].sells.push(o)
-      }
-      const fmtOrdTime = ts => {
-        if (!ts) return '—'
-        try {
-          const d = new Date(String(ts).replace(' ', 'T') + '+05:30')
-          return d.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' })
-        } catch { return '—' }
-      }
-      for (const [sym, { buys, sells }] of Object.entries(bySymbol)) {
-        if (!buys.length || !sells.length) continue
-        // Sort both oldest-first for FIFO matching
-        buys.sort( (a, b) => a.order_timestamp < b.order_timestamp ? -1 : 1)
-        sells.sort((a, b) => a.order_timestamp < b.order_timestamp ? -1 : 1)
-
-        // FIFO match: each sell is paired with the earliest unmatched buy(s)
-        // Skip buys that were server-tracked (they appear in _pdhlLiveState.tradeHistory already).
-        const buyQueue = buys
-          .filter(o => !serverTrackedOrderIds.has(o.order_id))
-          .map(o => ({ ...o, remaining: o.quantity || 0 }))
-
-        for (const sell of sells) {
-          let sellRemaining = sell.quantity || 0
-          if (sellRemaining <= 0) continue
-
-          let tradeBuyCost = 0, tradeQty = 0, tradeOpenTime = null
-          // Consume buys FIFO until sell qty is satisfied
-          for (const buy of buyQueue) {
-            if (buy.remaining <= 0) continue
-            const take = Math.min(buy.remaining, sellRemaining)
-            if (!tradeOpenTime) tradeOpenTime = buy.order_timestamp
-            tradeBuyCost  += (buy.average_price || 0) * take
-            tradeQty      += take
-            buy.remaining -= take
-            sellRemaining -= take
-            if (sellRemaining <= 0) break
-          }
-
-          if (tradeQty <= 0) continue
-
-          const avgBuy    = tradeBuyCost / tradeQty
-          const avgSell   = sell.average_price || 0
-          const closedPnl = Math.round((avgSell - avgBuy) * tradeQty)
-
-          // Close reason: check GapGo history, bot tags, and P&L sign
-          const isGgBot    = buys.some(o => o.tag === 'gapgobot')
-          const isPdhlBot  = buys.some(o => o.tag === 'pdhlbot' || o.tag === 'tmbot')
-          const entryBotTag = isGgBot ? 'gapgobot'
-            : (buys.find(o => o.tag === 'pdhlbot')?.tag ?? buys.find(o => o.tag === 'tmbot')?.tag ?? null)
-          const ggHistEntry = isGgBot
-            ? (_gapGoState.history ?? []).find(h => h.symbol === sym)
-            : null
-          let closeReason, closeReasonLabel
-          if (ggHistEntry) {
-            closeReason = ggHistEntry.reason
-            closeReasonLabel = ggHistEntry.reason === 'sl' ? 'Stop Loss'
-              : ggHistEntry.reason === 'lock_profit' ? 'Profit lock'
-              : ggHistEntry.reason === 'target_exit' ? 'Target hit'
-              : (ggHistEntry.reason ?? 'Auto close').replace(/_/g, ' ')
-          } else if (isGgBot) {
-            closeReason = 'gg_auto'; closeReasonLabel = 'Auto (Gap & Go)'
-          } else if (isPdhlBot) {
-            closeReason = closedPnl < 0 ? 'auto_sl' : 'auto_target'
-            closeReasonLabel = closedPnl < 0 ? 'Auto trade close — SL hit' : 'Auto trade close — Target hit'
-          } else {
-            closeReason = 'manual'; closeReasonLabel = 'Closed via Kite'
-          }
-
-          kiteClosedTrades.push({
-            symbol:       sym,
-            type:         sym.slice(-2),
-            lots:         Math.round(tradeQty / OPT_LOT),
-            lotSize:      OPT_LOT,
-            entryPremium: parseFloat(avgBuy.toFixed(2)),
-            openedAt:     fmtOrdTime(tradeOpenTime),
-            closedPnl,
-            closedAt:     fmtOrdTime(sell.order_timestamp),
-            closeReason,
-            closeReasonLabel,
-            source:       (isGgBot || isPdhlBot) ? 'auto' : 'manual',
-            entryOrderTag: entryBotTag,
-            _fromKite: true,
-          })
-        }
-      }
-      // Sort kite trades oldest-first (by openedAt string — HH:MM sorts correctly within a day)
-      kiteClosedTrades.sort((a, b) => (a.openedAt < b.openedAt ? -1 : 1))
-    }
-
-    // Merge: kite-derived first (oldest), server-tracked after (also oldest-first push order)
-    const mergedHistory = [...kiteClosedTrades, ..._pdhlLiveState.tradeHistory]
+    const ordersAvailable = ordR.status === 'fulfilled' && Array.isArray(ordR.value.data)
+    const mergedHistory = ordersAvailable
+      ? sessionTrades(ordR.value.data, _pdhlLiveState.tradeHistory, OPT_LOT)
+      : []
 
     // Extra + historical levels computed today (after 4 PM) — shown in next-day display
     const _nssIsToday = _nextSessionState.date === today
@@ -11401,44 +7882,13 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
         if (_nssBelowR.length > 0) { nextDayHistBelow = _nssBelowR[_nssBelowR.length - 1].level; nextDayHistBelowDate = _nssBelowR[_nssBelowR.length - 1].date }
       }
     }
-    // Compute hist nearest levels for tmExtraLevels (LTP-relative, gap-aware)
-    const _tmHlsItems = (() => {
-      if (!_hasExtraToday || !niftyLtp || !_nextSessionState.histLevels?.length) return []
-      const _hls = _nextSessionState.histLevels
-      const _htL = Math.max(pdh ?? 0, _nextSessionState.extraHigh ?? 0)
-      const _hbL = Math.min(pdl ?? Infinity, _nextSessionState.extraLow ?? Infinity)
-      if (niftyLtp > _htL) {
-        const above  = _hls.filter(l => l.level > niftyLtp)
-        const gapSup = _hls.filter(l => l.level > _htL && l.level < niftyLtp)
-        return [
-          above.length  > 0 ? { name: 'HistH', level: above[0].level, side: 'high', date: above[0].date } : null,
-          gapSup.length > 0 ? { name: 'HistL', level: gapSup[gapSup.length - 1].level, side: 'low', date: gapSup[gapSup.length - 1].date } : null,
-        ].filter(Boolean)
-      } else if (niftyLtp < _hbL) {
-        const below  = _hls.filter(l => l.level < niftyLtp)
-        const gapRes = _hls.filter(l => l.level < _hbL && l.level > niftyLtp)
-        return [
-          below.length  > 0 ? { name: 'HistL', level: below[below.length - 1].level, side: 'low', date: below[below.length - 1].date } : null,
-          gapRes.length > 0 ? { name: 'HistH', level: gapRes[0].level, side: 'high', date: gapRes[0].date } : null,
-        ].filter(Boolean)
-      }
-      return []
-    })()
-    const tmExtraLevels = _hasExtraToday
-      ? [
-          _nextSessionState.extraHigh != null && pdh != null && _nextSessionState.extraHigh > pdh
-            ? { name: 'ExtraHigh', level: _nextSessionState.extraHigh, side: 'high' } : null,
-          _nextSessionState.extraLow  != null && pdl != null && _nextSessionState.extraLow  < pdl
-            ? { name: 'ExtraLow',  level: _nextSessionState.extraLow,  side: 'low'  } : null,
-          ..._tmHlsItems,
-        ].filter(Boolean)
-      : []
-
     return {
       connected: true, today, pdh, pdl, pdhDate,
       nextDayPdh, nextDayPdl, nextDayDate, nextDayExtraHigh, nextDayExtraLow,
       nextDayHistAbove, nextDayHistAboveDate, nextDayHistBelow, nextDayHistBelowDate,
-      niftyLtp, funds, isExpiry,
+      niftyLtp, funds, isExpiry, autoError,
+      dayHigh: niftyR.status === 'fulfilled' ? niftyR.value.data?.['NSE:NIFTY 50']?.ohlc?.high : null,
+      dayLow: niftyR.status === 'fulfilled' ? niftyR.value.data?.['NSE:NIFTY 50']?.ohlc?.low : null,
       enabled:    _pdhlLiveState.enabled,
       status:     _pdhlLiveState.status,
       trade:      _pdhlLiveState.trade
@@ -11455,6 +7905,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
       slCount:          _pdhlLiveState.slCount ?? 0,
       pdhTouchWindow:   _pdhlLiveState.pdhTouchWindow ?? null,
       tradeHistory:     mergedHistory,
+      ordersAvailable,
       riskRulesEnabled: _pdhlLiveState.riskRulesEnabled,
       lossMode:         _pdhlLiveState.lossMode,
       applyOnExpiry:    _pdhlLiveState.applyOnExpiry,
@@ -11527,26 +7978,8 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
         touchedLevel:      _atmState.touchedLevel,
         touchedSide:       _atmState.touchedSide,
       },
-      tm: {
-        status:            _tmState.status,
-        trade:             _tmState.trade,
-        slCount:           _tmState.slCount,
-        tradeHistory:      _tmState.tradeHistory,
-        dayCapital:        _tmState.dayCapital,
-        cumulPnl:          _tmState.cumulPnl,
-        touchedLevel:      _tmState.touchedLevel,
-        post1015:          _tmState.post1015,
-        post1015Hi:        _tmState.post1015Hi,
-        post1015Lo:        _tmState.post1015Lo,
-        waitForReentry:    _tmState.waitForReentry,
-        zonesOverlap:      _tmState.zonesOverlap,
-        peakFavorableMove: _tmState.peakFavorableMove,
-        lockedPts:              _tmState.lockedPts,
-        expiryProfitFloorArmed: _tmState.expiryProfitFloorArmed,
-        dayDone:                _tmState.dayDone,
-        profitBooked:           _tmState.profitBooked,
-        extraLevels:            tmExtraLevels,
-      },
+      tm: liveCH.view(),
+      paper: paperCH.view(),
     }
   } catch (e) {
     console.error('[pdhl-state]', e.message)
@@ -11560,7 +7993,40 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
 // closed / Wi-Fi off. _liveTickInFlight coalesces concurrent callers into a
 // single run, so a trade can never be evaluated or placed twice.
 let _liveTickInFlight = null
-let _lastTickQuery    = readJson(LIVE_CONFIG_FILE, {})   // last UI config (capital/lots/sltype/otm) — persisted so the timer keeps using it across restarts
+const storedLots = readJson(LIVE_CONFIG_FILE, {})?.targetLots
+let selectedLots = validLots(storedLots) ? storedLots : 1
+let lotNotice = null
+
+function selectLots(lots, reason = null) {
+  if (lots !== selectedLots) {
+    fs.writeFileSync(LIVE_CONFIG_FILE + '.tmp', JSON.stringify({targetLots:lots}))
+    fs.renameSync(LIVE_CONFIG_FILE + '.tmp', LIVE_CONFIG_FILE)
+    selectedLots = lots
+  }
+  lotNotice = reason
+}
+
+function availableMargin(eq) {
+  const av = eq?.available
+  if (av?.live_balance == null && av?.cash == null) return NaN
+  return Number(av.live_balance ?? av.cash) + Number(av.collateral ?? 0)
+}
+
+// Recheck the actual ATM direction and protected purchase price at each
+// entry (including reversals). An exit must never depend on free margin.
+async function sizeEntry(t, price, paper) {
+  if (t.confirmedQty) throw Error('Unexpected additional purchase')
+  const funds = await kiteGet('/user/margins', AbortSignal.timeout(ch.orderTimeoutMs))
+  const available = availableMargin(funds.data?.equity)
+  const requested = paper ? selectedLots : marginLots(available)
+  const plan = sizeATM(requested, price, t.lotSize, available, t.expiry, _weeklyState.weekProtectionActive)
+  if (plan.qty > OPT_FREEZE) throw Error('Quantity above single-order limit')
+  auditCH('ATM sizing',{paper,type:t.type,requested,lots:plan.lots,reason:plan.reason})
+  if (!plan.affordable) throw Error('Insufficient margin')
+  t.lots = plan.lots
+  t.qty = plan.qty
+}
+
 
 function liveTickCoalesced(query) {
   if (_liveTickInFlight) return _liveTickInFlight   // join the in-flight run, share its result
@@ -11573,14 +8039,8 @@ function liveTickCoalesced(query) {
 
 // GET /api/live/pdhl-state — browser polls this for display; logic lives in runLiveTick().
 app.get('/api/live/pdhl-state', async (req, res) => {
-  const q = req.query
-  // Remember the latest UI config so the timer keeps using it after the browser closes.
-  if (q.capital != null || q.lots != null || q.sltype != null || q.otm != null) {
-    _lastTickQuery = { capital: q.capital, lots: q.lots, sltype: q.sltype, otm: q.otm }
-    try { writeJson(LIVE_CONFIG_FILE, _lastTickQuery) } catch {}
-  }
-  const out = await liveTickCoalesced(q)
-  res.json(out)
+  const out = await liveTickCoalesced({})
+  res.json({...out,selectedLots,lotNotice})
 })
 
 // ── GET /api/live/ws-status — quick WebSocket health check ──
@@ -11609,7 +8069,7 @@ if (LIVE_ENGINE_ENABLED) {
     const m   = ist.getUTCHours() * 60 + ist.getUTCMinutes()
     if (m < 555 || m >= 936) return     // 555=09:15, 936=15:36 IST (runs past 15:30 so PDH/PDL save at 15:35 fires)
     if (!getAccessToken()) return        // not logged in yet
-    liveTickCoalesced(_lastTickQuery).catch(e => console.error('[live-engine]', e.message))
+    liveTickCoalesced({}).catch(e => console.error('[live-engine]', e.message))
   }, LIVE_ENGINE_INTERVAL_MS)
   console.log(`[live-engine] server-side driver ON (${LIVE_ENGINE_INTERVAL_MS}ms, 09:15–15:36 IST)`)
 }
@@ -11621,128 +8081,56 @@ function startLiveFeed() {
 }
 startLiveFeed()
 
-// ── POST /api/live/pdhl-enable ───────────────────────────────────────
-app.post('/api/live/pdhl-enable', (req, res) => {
-  if (req.body.enabled !== undefined) {
-    const wasDisabledByLoss = _pdhlLiveState.status === 'disabled_loss'
-    const _wasAutoEnabled = _pdhlLiveState.enabled
-    _pdhlLiveState.enabled = !!req.body.enabled
-    // Manual re-enable after a LOSS limit resets the SL budget so trading can resume.
-    // disabled_profit is intentionally excluded — the day's profit target was reached and
-    // re-enabling AUTO must not silently undo that and open new trades.
-    if (!!req.body.enabled && wasDisabledByLoss) {
-      _pdhlLiveState.status               = 'idle'
-      _pdhlLiveState.slCount              = 0
-      _pdhlLiveState.tm2ndSlCumulPct      = null
-      _pdhlLiveState.tmLossLockFloor      = null
-      _pdhlLiveState.tmLossLockSlSuppressed = false
-    }
-    // AUTO turning ON → wipe paper state so it doesn't interfere with live trading
-    if (!!req.body.enabled && !_wasAutoEnabled) {
-      _tmPaperState = {
-        date: _tmPaperState.date, status: 'idle', trade: null,
-        slCount: 0, slCountPreNoon: 0, slCountPostNoon: 0, dayDone: false,
-        tradeHistory: [], cumulPnl: 0, touchedLevel: null,
-        post1015: false, post1015Hi: null, post1015Lo: null,
-        waitForReentry: false, waitForReentryArmedAt: null,
-        peakFavorableMove: 0, lockedPts: 0, zonesOverlap: false,
-        minProfitLock: null, minLtpSeen: null, maxLtpSeen: null, openLtp: null,
-      }
-      saveTmPaperDayState()
-      console.log('[tm-paper] reset on AUTO-ON')
-    }
-  }
-  if (req.body.riskRulesEnabled !== undefined) _pdhlLiveState.riskRulesEnabled = !!req.body.riskRulesEnabled
-  if ([1, 2].includes(req.body.lossMode)) _pdhlLiveState.lossMode = req.body.lossMode
-  if (req.body.applyOnExpiry !== undefined) _pdhlLiveState.applyOnExpiry = !!req.body.applyOnExpiry
-  if (req.body.reducingCapital !== undefined) _pdhlLiveState.reducingCapital = !!req.body.reducingCapital
-  if (req.body.firstCandleException !== undefined) {
-    // FCE cannot be turned off while target mode is active
-    if (!_pdhlLiveState.targetMode || !!req.body.firstCandleException)
-      _pdhlLiveState.firstCandleException = !!req.body.firstCandleException
-  }
-  if (req.body.lockProfit !== undefined) _pdhlLiveState.lockProfit = !!req.body.lockProfit
-  if (req.body.indexLockEnabled !== undefined) _pdhlLiveState.indexLockEnabled = !!req.body.indexLockEnabled
-  if (req.body.targetMode !== undefined) {
-    _pdhlLiveState.targetMode = !!req.body.targetMode
-    if (_pdhlLiveState.targetMode) _pdhlLiveState.firstCandleException = true
-  }
-  if (req.body.stopAfterFirstLoss !== undefined) _pdhlLiveState.stopAfterFirstLoss = !!req.body.stopAfterFirstLoss
-  res.json({
-    ok: true,
-    enabled:              _pdhlLiveState.enabled,
-    riskRulesEnabled:     _pdhlLiveState.riskRulesEnabled,
-    lossMode:             _pdhlLiveState.lossMode,
-    applyOnExpiry:        _pdhlLiveState.applyOnExpiry,
-    reducingCapital:      _pdhlLiveState.reducingCapital,
-    firstCandleException: _pdhlLiveState.firstCandleException,
-    lockProfit:           _pdhlLiveState.lockProfit,
-    indexLockEnabled:     _pdhlLiveState.indexLockEnabled,
-    targetMode:           _pdhlLiveState.targetMode,
-    stopAfterFirstLoss:   _pdhlLiveState.stopAfterFirstLoss,
-  })
+// Before direction is known, only reduce the selector when neither ATM side
+// supports that many lots. The actual contract is checked again before BUY.
+async function previewLots(requested) {
+  const now = Date.now()
+  const spot = liveFeed.getLtp(NIFTY_INDEX_TOKEN)
+  if (!getAccessToken() || !spot || !liveFeed.isConnected() ||
+      liveFeed.getTickAge(NIFTY_INDEX_TOKEN) > ch.maxTickAgeMs)
+    return { lots:requested, reason:'Margin will be checked at entry' }
+  const signal = AbortSignal.timeout(ch.orderTimeoutMs)
+  const [funds,ce,pe] = await Promise.all([
+    kiteGet('/user/margins',signal),
+    pdhlGetOptionInfo(spot,'CE',0,0,requested,signal),
+    pdhlGetOptionInfo(spot,'PE',0,0,requested,signal)
+  ])
+  const plans = [ce,pe].map(info => sizeATM(requested,info.currentPremium,Number(info.lotSize),
+    availableMargin(funds.data?.equity),info.expiry === dateIST(now),_weeklyState.weekProtectionActive))
+  if (plans[0].lots !== plans[1].lots)
+    return {lots:Math.max(...plans.map(p=>p.lots)),reason:'ATM limits: CE '+plans[0].lots+' / PE '+plans[1].lots+' lots'}
+  return plans[0].affordable ? plans[0] : plans[1]
+}
+
+let lotRevision = 0
+app.post('/api/live/lots', async (req,res) => {
+  const lots = req.body?.lots
+  if (!validLots(lots)) return res.status(400).json({error:'Choose 1 to 25 lots'})
+  if (_tmPaperState.trade || _tmPaperState.pending) return res.status(409).json({error:'Paper trade in progress'})
+  const revision = ++lotRevision
+  let plan
+  try { plan = await previewLots(lots) }
+  catch { return res.status(503).json({error:'Could not verify ATM prices and margin. Selection unchanged.'}) }
+  if (revision !== lotRevision || _tmPaperState.trade || _tmPaperState.pending)
+    return res.status(409).json({error:'Selection changed or trade in progress'})
+  try {
+    selectLots(plan.lots,plan.reason)
+    res.json({selectedLots,lotNotice})
+  } catch { res.status(500).json({error:'Unable to save lot selection'}) }
 })
 
-// ── POST /api/live/pdhl-custom-level ─────────────────────────────────
-// Set or clear the custom trigger level.
-// Clearing resets all detection state so fresh candle must touch PDH/PDL/ORH/ORL anew.
-app.post('/api/live/pdhl-custom-level', (req, res) => {
-  const { level } = req.body
-  if (level == null || level === '') {
-    _pdhlLiveState.customTriggerLevel = null
-    _pdhlLiveState.customTriggerUsed  = false
-    _pdhlLiveState.lastTrigCandle     = null
-    _pdhlLiveState.firstTouchedLevel  = null
-    _pdhlLiveState.pdhTouchWindow     = null
-    _pdhlLiveState.waitAnchorReturn   = null
-    _pdhlLiveState.reverseTrigger     = null
-    _pdhlLiveState.pendingTrigger     = null
-    if (_pdhlPendingTimer) { clearTimeout(_pdhlPendingTimer); _pdhlPendingTimer = null }
-    savePdhlDayState()
-    return res.json({ ok: true, customTriggerLevel: null })
-  }
-  const lvl = Number(level)
-  if (!isFinite(lvl) || lvl <= 0) return res.status(400).json({ error: 'Invalid level' })
-  _pdhlLiveState.customTriggerLevel = lvl
-  savePdhlDayState()
-  return res.json({ ok: true, customTriggerLevel: lvl })
+app.post('/api/live/pdhl-enable', (req,res) => {
+  const {enabled} = req.body ?? {}
+  if (typeof enabled !== 'boolean' || req.body.targetMode === false)
+    return res.status(400).json({error:'Only C-H AUTO can be changed'})
+  if (enabled && !getAccessToken()) return res.status(401).json({error:'Connect Zerodha first'})
+  const date = dateIST(Date.now())
+  syncAuto(date)
+  if (!setAuto(autoChoice(date,enabled,_tmState)))
+    return res.status(503).json({error:'AUTO disabled. Could not save choice. Check server storage.'})
+  res.json({enabled,targetMode:true,autoError:false})
 })
 
-// ── POST /api/live/target-levels ─────────────────────────────────────
-// Set targetIndex and/or targetExit for the current trading day.
-app.post('/api/live/target-levels', (req, res) => {
-  const { targetIndex, targetExit } = req.body
-  const tIdx = targetIndex != null && targetIndex !== '' ? Number(targetIndex) : null
-  const tExt = targetExit  != null && targetExit  !== '' ? Number(targetExit)  : null
-  const refLtp    = _lastNiftyLtp ?? _pdhlLiveState.trade?.entrySpot ?? null
-  const tradeType = _pdhlLiveState.trade?.type ?? null
-  const classifyDir = (val) => {
-    if (val == null || refLtp == null || tradeType == null) return null
-    return tradeType === 'CE' ? (val < refLtp ? 'protective' : 'profit') : (val > refLtp ? 'protective' : 'profit')
-  }
-  _targetLevels.targetIndex    = tIdx
-  _targetLevels.targetExit     = tExt
-  _targetLevels.triggered      = false
-  _targetLevels.targetIndexDir = classifyDir(tIdx)
-  _targetLevels.targetExitDir  = classifyDir(tExt)
-  res.json({ ok: true, targetIndex: tIdx, targetExit: tExt })
-})
-
-// ── DELETE /api/live/target-levels ───────────────────────────────────
-app.delete('/api/live/target-levels', (req, res) => {
-  _targetLevels = { targetIndex: null, targetExit: null, triggered: false, targetIndexDir: null, targetExitDir: null }
-  res.json({ ok: true })
-})
-
-// ── POST /api/live/pdhl-cancel-trigger ───────────────────────────────
-app.post('/api/live/pdhl-cancel-trigger', (req, res) => {
-  if (_pdhlPendingTimer) { clearTimeout(_pdhlPendingTimer); _pdhlPendingTimer = null }
-  _pdhlLiveState.pendingTrigger = null
-  res.json({ ok: true })
-})
-
-// ── GET /api/live/pdhl-day-pnl ──────────────────────────────────────
-// Returns today's P&L and initial capital for the P&L banner.
 // Always fetches live Kite positions (covers open trades + server restarts).
 app.get('/api/live/pdhl-day-pnl', async (req, res) => {
   const today = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10)
@@ -11779,115 +8167,6 @@ app.get('/api/live/pdhl-day-pnl', async (req, res) => {
   }
 })
 
-// ── POST /api/live/pdhl-place ────────────────────────────────────────
-app.post('/api/live/pdhl-place', async (req, res) => {
-  if (!getAccessToken()) return res.status(401).json({ connected: false, error: 'Not connected' })
-  const { type, symbol, strike, lots, slType, capital, entrySpot, source, pdh, pdl } = req.body
-  if (!type || !symbol || !lots) return res.status(400).json({ error: 'type, symbol and lots required' })
-
-  // Block if any in-flight or active trade exists
-  const blockingStatuses = ['placing', 'pending_fill', 'active', 'closing']
-  if (blockingStatuses.includes(_pdhlLiveState.status))
-    return res.status(400).json({ error: `Trade already in progress (${_pdhlLiveState.status})` })
-
-  // Cancel any server-side pending trigger (manual trade takes over)
-  if (_pdhlPendingTimer) { clearTimeout(_pdhlPendingTimer); _pdhlPendingTimer = null }
-  _pdhlLiveState.pendingTrigger = null
-
-  // Check daily limits before placing (skipped when risk rules are disabled)
-  const today    = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10)
-  const isExpiry = await isLiveExpiryDay(today)
-  if (_pdhlLiveState.riskRulesEnabled) {
-    const _plNow  = new Date(Date.now() + 330 * 60000)
-    const _plMins = _plNow.getUTCHours() * 60 + _plNow.getUTCMinutes()
-    if (_pdhlLiveState.dayProfitBooked)
-      return res.status(400).json({ error: 'Daily limit: profit already booked today' })
-    if (pdhlLossModeHit(Number(capital), _pdhlLiveState.dayPnl, isExpiry, _plMins))
-      return res.status(400).json({ error: 'Daily loss limit reached' })
-  }
-
-  // 'placing' sentinel prevents a concurrent request from also placing a BUY
-  _pdhlLiveState.status = 'placing'
-
-  try {
-    const buyLimitPrice = await protectedLimitPrice('NFO', symbol, 'BUY')
-    const baseParams = {
-      tradingsymbol: symbol, exchange: 'NFO', transaction_type: 'BUY',
-      order_type: buyLimitPrice != null ? 'LIMIT' : 'MARKET', product: isExpiry ? 'NRML' : 'MIS', validity: 'DAY', tag: 'pdhlbot',
-      ...(buyLimitPrice != null ? { price: String(buyLimitPrice) } : {}),
-    }
-    // Split into chunks if qty exceeds freeze limit
-    const chunks = []
-    let rem = lots * OPT_LOT
-    while (rem > 0) { chunks.push(Math.min(rem, OPT_FREEZE)); rem -= OPT_FREEZE }
-
-    const orderIds = []
-    for (const qty of chunks) {
-      const resp = await fetch('https://api.kite.trade/orders/regular', {
-        method: 'POST',
-        headers: { ...kiteHeaders(), 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ ...baseParams, quantity: String(qty) }).toString(),
-      })
-      const data = await resp.json()
-      if (!resp.ok) {
-        _pdhlLiveState.status = 'idle'
-        return res.status(resp.status).json({ error: data.message || 'Order failed' })
-      }
-      orderIds.push(data.data?.order_id)
-    }
-    const orderId = orderIds[0]
-    const entryPremium = (await pdhlGetOptLtp(symbol)) ?? 0
-
-    // pending_fill: order placed but position not confirmed yet; transitions to 'active' in pdhl-state
-    const isManualPlace = (source === 'manual')
-    const isFarPlace    = isManualPlace && pdh != null && pdl != null &&
-      Math.abs(Number(entrySpot) - Number(pdh)) > 5 && Math.abs(Number(entrySpot) - Number(pdl)) > 5
-    const effectiveSlType = isFarPlace ? (isExpiry ? 'pct50' : 'pct15') : slType
-    const _tradeCap = _pdhlLiveState.initialCapital != null
-      ? Math.min(Number(capital), _pdhlLiveState.initialCapital)
-      : Number(capital)
-
-    // Derive anchor info so manual trades get correct SL level and exit labels
-    const _ftl    = _pdhlLiveState.firstTouchedLevel   // 'PDH' | 'PDL' | null
-    const _pdhNum = pdh != null ? Number(pdh) : null
-    const _pdlNum = pdl != null ? Number(pdl) : null
-    let _nearHigh, _nearLevel, _slAnchor
-    if (_ftl === 'PDH') {
-      _nearHigh = true;  _nearLevel = 'PDH'; _slAnchor = _pdhNum
-    } else if (_ftl === 'PDL') {
-      _nearHigh = false; _nearLevel = 'PDL'; _slAnchor = _pdlNum
-    } else if (_pdhNum != null && _pdlNum != null) {
-      const _sp = Number(entrySpot)
-      _nearHigh  = Math.abs(_sp - _pdhNum) <= Math.abs(_sp - _pdlNum)
-      _nearLevel = _nearHigh ? 'PDH' : 'PDL'
-      _slAnchor  = _nearHigh ? _pdhNum : _pdlNum
-    }
-
-    _pdhlLiveState.status = 'pending_fill'
-    _pdhlLiveState.trade  = {
-      symbol, type, strike: Number(strike), lots: Number(lots), slType: effectiveSlType,
-      capital: _tradeCap, entrySpot: Number(entrySpot),
-      entryPremium: parseFloat(entryPremium.toFixed(2)),
-      lotSize: OPT_LOT,
-      orderId, source: source || 'auto',
-      peakMove: 0, peakProfitPct: 0,
-      kiteManagedSl: false, slGraceUntil: isManualPlace ? Date.now() + 30 * 1000 : 0,
-      openedAt: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' }),
-      ...(_nearHigh  !== undefined ? { nearHigh:  _nearHigh  } : {}),
-      ...(_nearLevel !== undefined ? { nearLevel: _nearLevel } : {}),
-      ...(_slAnchor  != null       ? { slAnchor:  _slAnchor  } : {}),
-    }
-    if (!_pdhlLiveState.initialCapital) _pdhlLiveState.initialCapital = _tradeCap
-    _targetLevels.triggered = false  // reset trigger for new trade
-
-    bustFundsCache(); bustDayActivityCache()
-    res.json({ connected: true, orderId, symbol, entryPremium: _pdhlLiveState.trade.entryPremium })
-  } catch (e) {
-    _pdhlLiveState.status = 'idle'
-    console.error('[pdhl-place]', e.message)
-    res.status(500).json({ error: e.message })
-  }
-})
 
 // ── POST /api/live/pdhl-close ────────────────────────────────────────
 app.post('/api/live/pdhl-close', async (req, res) => {
@@ -11898,7 +8177,12 @@ app.post('/api/live/pdhl-close', async (req, res) => {
   if (!['active', 'pending_fill'].includes(_pdhlLiveState.status))
     return res.status(400).json({ error: 'No active trade to close' })
 
-  const { symbol, lots, entryPremium, capital, product: tradeProduct } = _pdhlLiveState.trade
+  const originalTrade = _pdhlLiveState.trade
+  const expected = req.body?.expected
+  if (expected && (expected.symbol !== originalTrade.symbol || expected.orderId !== originalTrade.orderId ||
+      expected.openedAt !== originalTrade.openedAt || _pdhlLiveState.status !== 'active'))
+    return res.status(409).json({error:'Position changed. Check the active trade.'})
+  const { symbol, lots, entryPremium, capital, product: tradeProduct } = originalTrade
   const today    = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10)
   const isExpiry = await isLiveExpiryDay(today)
 
@@ -11908,12 +8192,19 @@ app.post('/api/live/pdhl-close', async (req, res) => {
   try {
     const posData = await kiteGet('/portfolio/positions')
     const pos = (posData.data?.day ?? []).find(p => p.tradingsymbol === symbol)
+    if (expected && (!pos || pos.day_buy_quantity <= pos.day_sell_quantity || pos.product !== tradeProduct))
+      return res.status(409).json({error:'No matching long position. Check Kite.'})
     if (pos) {
       const kiteNet = pos.day_buy_quantity - pos.day_sell_quantity
+      if (expected) manualCloseQty = kiteNet
       if (kiteNet > manualCloseQty) manualCloseQty = kiteNet
       if (pos.average_buy_price > 0) manualCloseEntry = parseFloat(pos.average_buy_price.toFixed(2))
     }
-  } catch {}
+  } catch {
+    if (expected) return res.status(503).json({error:'Could not verify position. Check Kite.'})
+  }
+  if (_pdhlLiveState.trade !== originalTrade || _pdhlLiveState.status === 'closing')
+    return res.status(409).json({error:'Position changed or exit already pending.'})
 
   // 'closing' sentinel prevents auto-close in concurrent pdhl-state poll from also selling
   _pdhlLiveState.status = 'closing'
@@ -11999,15 +8290,6 @@ app.get('/api/live/atm-state', async (req, res) => {
   }
 })
 
-// ── POST /api/live/atm-enable ─────────────────────────────────────────
-app.post('/api/live/atm-enable', (req, res) => {
-  if (!getAccessToken()) return res.status(401).json({ connected: false, error: 'Not connected' })
-  const { enabled } = req.body
-  if (typeof enabled !== 'boolean') return res.status(400).json({ error: 'enabled (boolean) required' })
-  _atmState.enabled = enabled
-  console.log(`[atm] enabled=${enabled}`)
-  res.json({ ok: true, enabled: _atmState.enabled })
-})
 
 // ── POST /api/live/atm-close ──────────────────────────────────────────
 app.post('/api/live/atm-close', async (req, res) => {
@@ -12029,24 +8311,22 @@ app.post('/api/live/atm-close', async (req, res) => {
 // ── POST /api/live/tm-close ───────────────────────────────────────────
 app.post('/api/live/tm-close', async (req, res) => {
   if (!getAccessToken()) return res.status(401).json({ connected: false, error: 'Not connected' })
+  ensureCH(dateIST(Date.now()))
   if (!_tmState.trade) return res.status(400).json({ error: 'No active TM trade' })
+  if (req.body?.expected && (_tmState.status !== 'active' || _tmState.trade.at !== req.body.expected.at ||
+      _tmState.trade.symbol !== req.body.expected.symbol))
+    return res.status(409).json({error:'Position changed. Refresh and check the active trade.'})
   try {
-    const today    = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10)
-    const isExpiry = await isLiveExpiryDay(today)
-    const sym      = _tmState.trade.symbol
-    const prem     = await pdhlGetOptLtp(sym)
-    await tmClose('manual', prem, isExpiry)
-    res.json({ ok: true })
-  } catch (e) {
-    console.error('[tm-close]', e.message)
-    res.status(500).json({ error: e.message })
-  }
+    await liveCH.manual()
+    if (_tmState.trade) return res.status(409).json({error:_tmState.fault || 'Exit pending broker confirmation'})
+    res.json({ok:true})
+  } catch { res.status(503).json({error:'Check position with broker'}) }
 })
 
 // ── GET /api/tm/paper — paper trading state for the UI ───────────────
 app.get('/api/tm/paper', (req, res) => {
   res.json({
-    enabled:      !_pdhlLiveState.enabled,  // paper is "active" when AUTO is OFF
+    enabled:      true,
     status:       _tmPaperState.status,
     activeTrade:  _tmPaperState.trade,
     touchedLevel: _tmPaperState.touchedLevel,
@@ -12054,7 +8334,7 @@ app.get('/api/tm/paper', (req, res) => {
     cumulPnl:     _tmPaperState.cumulPnl ?? 0,
     dayDone:      _tmPaperState.dayDone,
     slCount:      _tmPaperState.slCount ?? 0,
-    waitForReentry: _tmPaperState.waitForReentry,
+    waitForReentry: !_tmPaperState.armed && !!_tmPaperState.touchedLevel,
   })
 })
 

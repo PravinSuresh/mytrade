@@ -1,15 +1,13 @@
 # MyTrade — Nifty Options Strategy Tracker
 
-A React + Node.js web app for simulating and live-trading Nifty options strategies based on Previous Day High/Low (PDH/PDL) breakouts, with Zerodha Kite integration for auto-trading.
-
----
+A React and Node.js application for C-H NIFTY options trading with Zerodha Kite.
 
 ## Features
 
-- PDH/PDL breakout strategy simulation and backtesting
-- First Candle Exception (FCE) logic for 09:15–09:19 entries
-- Target mode: auto-calculates lots from 30% of available margin
-- Live auto-trading via Zerodha Kite Connect API
+- Analysis with live bot status, Chart View and Weekly Target
+- P&L Rules with paper trades and the active C-H rule set
+- Historical untouched levels from completed Kite daily candles
+- C-H live entries use 1 lot through ₹60,000 available margin, 2 above ₹60,000 and below ₹1,00,000, then 3 at ₹1,00,000 plus 1 per further ₹50,000 (maximum 25). Each new entry is sized independently. The dropdown controls paper trades only. Both retain margin checks and weekly protection.
 - PM2-managed Node.js server with Nginx reverse proxy
 
 ---
@@ -41,7 +39,6 @@ cp .env.example .env
 Open `.env` and fill in your values:
 
 ```
-ANTHROPIC_API_KEY=your_anthropic_api_key_here
 ZERODHA_API_KEY=your_api_key_here
 ZERODHA_API_SECRET=your_api_secret_here
 ZERODHA_ACCESS_TOKEN=leave_blank_use_web_login
@@ -51,7 +48,7 @@ PORT=3001
 ### 3. Get your Zerodha API credentials
 
 1. Log in to [developers.kite.trade](https://developers.kite.trade/)
-2. Create a new app — set the **Redirect URL** to `http://localhost:3001/zerodha/callback` (or your server URL)
+2. Keep the existing Kite app and its production **Redirect URL** `https://pravintrading.duckdns.org/api/zerodha/callback`. Login establishes a session on production only.
 3. Copy the **API Key** and **API Secret** into your `.env` file
 
 > The access token is generated fresh each trading day via OAuth login — you do not need to set it manually.
@@ -110,7 +107,6 @@ pm2 restart tradinghelp
 
 | Variable | Description |
 |---|---|
-| `ANTHROPIC_API_KEY` | Anthropic API key (used for AI features) |
 | `ZERODHA_API_KEY` | Kite Connect app API key |
 | `ZERODHA_API_SECRET` | Kite Connect app API secret |
 | `ZERODHA_ACCESS_TOKEN` | Leave blank — generated daily via web login |
@@ -123,10 +119,9 @@ pm2 restart tradinghelp
 - **Never commit your `.env` file** — it contains your API keys
 - **Never commit `zerodha_session.json`** — it contains your live session token
 - Both files are already listed in `.gitignore`
-- Historical data files (`src/historicaldata/`) are excluded from the repo due to size
 
 ---
 
 ## License
 
-For personal use only. Not affiliated with Zerodha or Anthropic.
+For personal use only. Not affiliated with Zerodha.

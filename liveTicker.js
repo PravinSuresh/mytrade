@@ -1,3 +1,6 @@
+import {ist} from './strategies/ch.js'
+let spotListener
+export function onSpot(fn) { spotListener = fn }
 // ── Live WebSocket price feed (KiteTicker) ───────────────────────────
 // Maintains an in-memory LTP cache for the NIFTY index + the active option so
 // the server-side trade engine can read real-time prices without REST polling.
@@ -16,7 +19,6 @@ let _ticker         = null
 let _connected      = false
 let _stopped        = true
 let _reconnectTimer = null
-let _apiKey = null, _accessToken = null
 const _ltp        = new Map()   // instrument_token → { price, at: epoch-ms }
 const _subscribed = new Set()   // tokens we want subscribed (persists across reconnects)
 
@@ -28,7 +30,7 @@ function _scheduleReconnect() {
     _reconnectTimer = null
     if (_stopped || !_ticker) return
     console.warn('[ticker] reconnecting…')
-    try { _ticker.connect() } catch (e) { console.error('[ticker] reconnect error:', e?.message ?? e); _scheduleReconnect() }
+    try { _ticker.connect() } catch { console.error('[ticker] reconnect error:'); _scheduleReconnect() }
   }, RECONNECT_DELAY_MS)
 }
 
@@ -40,40 +42,52 @@ export function startTicker(apiKey, accessToken) {
     console.warn('[ticker] missing api_key/access_token — not starting')
     return
   }
-  _apiKey = apiKey; _accessToken = accessToken
   _stopped = false
   _subscribed.add(NIFTY_INDEX_TOKEN)
 
   // reconnect:false — we manage reconnection ourselves (see note above).
   _ticker = new KiteTicker({ api_key: apiKey, access_token: accessToken, reconnect: false })
 
+  const socket = _ticker
   _ticker.on('connect', () => {
+    if (socket !== _ticker || _connected) return
+    console.log(JSON.stringify({ist:ist(Date.now()),event:'WebSocket connected'}))
+    clearTimeout(_reconnectTimer)
+    _reconnectTimer = null
     _connected = true
     const tokens = [..._subscribed]
     if (tokens.length) {
       _ticker.subscribe(tokens)
-      _ticker.setMode(_ticker.modeLTP, tokens)   // LTP mode = smallest packets, enough for our rules
+      _ticker.setMode(_ticker.modeFull, [NIFTY_INDEX_TOKEN])
+      const options = tokens.filter(id => id !== NIFTY_INDEX_TOKEN)
+      if (options.length) _ticker.setMode(_ticker.modeLTP, options)
     }
     console.log(`[ticker] connected — subscribed ${tokens.length} tokens`)
   })
 
   _ticker.on('ticks', (ticks) => {
+    if (socket !== _ticker || !_connected) return
     const now = Date.now()
     for (const t of ticks) {
+      if (t?.instrument_token === NIFTY_INDEX_TOKEN && t.last_price > 0 && t.exchange_timestamp) {
+        spotListener?.({price:t.last_price,at:t.exchange_timestamp.getTime(),open:t.ohlc?.open,
+          high:t.ohlc?.high,low:t.ohlc?.low})
+      }
       if (t?.instrument_token != null && t.last_price > 0)
         _ltp.set(t.instrument_token, { price: t.last_price, at: now })
     }
   })
 
-  _ticker.on('error', (e) => console.error('[ticker] error:', e?.message ?? e))
-  _ticker.on('close', () => { _connected = false })
+  _ticker.on('error', () => console.error('[ticker] error:'))
+  _ticker.on('close', () => { if (socket === _ticker) { _connected = false; _scheduleReconnect() } })
   _ticker.on('disconnect', (e) => {
+    if (socket !== _ticker) return
     _connected = false
     console.warn(`[ticker] disconnected (code=${e?.code ?? '?'}) — retry in ${RECONNECT_DELAY_MS / 1000}s`)
     _scheduleReconnect()
   })
 
-  try { _ticker.connect() } catch (e) { console.error('[ticker] connect error:', e?.message ?? e); _scheduleReconnect() }
+  try { _ticker.connect() } catch { console.error('[ticker] connect error:'); _scheduleReconnect() }
 }
 
 // Subscribe the active option (or any extra token). Idempotent.
@@ -108,7 +122,7 @@ export function isConnected() { return _connected }
 export function stopTicker() {
   _stopped = true
   if (_reconnectTimer) { clearTimeout(_reconnectTimer); _reconnectTimer = null }
-  try { _ticker?.disconnect() } catch {}
+  try { _ticker?.disconnect() } catch { console.warn('[ticker] disconnect failed') }
   _ticker = null
   _connected = false
   _ltp.clear()

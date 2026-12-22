@@ -1,0 +1,37 @@
+export const MAX_LOTS = 25
+
+// The first threshold is inclusive. Subsequent tiers begin at each multiple of ₹50,000.
+export function marginLots(available) {
+  if (!Number.isFinite(available)) throw Error('Missing available margin')
+  const paise = Math.round(available * 100)
+  if (paise <= 60000 * 100) return 1
+  return Math.min(MAX_LOTS, 1 + Math.floor(paise / (50000 * 100)))
+}
+
+export function validLots(n) {
+  return Number.isInteger(n) && n >= 1 && n <= MAX_LOTS
+}
+
+// Prices and margin are in rupees. Compare in paise to include exact limits.
+export function sizeATM(requested, price, lotSize, available, expiry, protection = false) {
+  if (!validLots(requested) || !Number.isFinite(price) || price <= 0 ||
+      !Number.isSafeInteger(lotSize) || lotSize < 1 || !Number.isFinite(available))
+    throw Error('Invalid ATM sizing inputs')
+  const cost = Math.round(price * 100) * lotSize
+  const margin = Math.round(available * 100)
+  if (!cost) throw Error('Invalid ATM price')
+  let lots = requested
+  let reason = null
+  if (protection) {
+    lots = 1
+    reason = 'Weekly protection'
+  } else if (expiry) {
+    lots = Math.min(requested, Math.max(1, Math.floor(margin / (5 * cost))))
+    if (lots < requested || 5 * cost > margin) reason = 'Expiry margin cap (20%, minimum 1 lot)'
+  } else if (cost * requested * 10 > margin * 9) {
+    lots = 1
+    reason = 'Above 90% of available margin'
+  }
+  const affordable = margin >= cost * lots
+  return { lots, qty: lots * lotSize, affordable, reason: affordable ? reason : 'Insufficient margin for one lot' }
+}

@@ -1,0 +1,513 @@
+import {sizeATM,validLots,marginLots} from './lotSizing.js'
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {newDay, dailyLevels, observe, protect, entry, finish, blocked, since} from './ch.js'
+import {controller,entryEnabled,autoChoice,autoDecision} from './chExecution.js'
+
+const date = '2026-12-21'
+const at = time => Date.parse(date+'T'+time+'+05:30')
+const bars = [['2026-12-15',0,25200,24700],['2026-12-16',0,25100,24800],['2026-12-18',0,25000,24900]]
+const day = () => Object.assign(newDay(date),dailyLevels(date,bars))
+const noop = ()=>{}
+function spot(s,time,price,open=24950) {
+  return observe(s,{price,at:at(time),open},noop,true)
+}
+function signal(s,time='09:16') {
+  spot(s,'09:15',25000)
+  return spot(s,time,25035)
+}
+function stop(s,time,price=25010) {
+  s.exit={reason:'sl',at:at(time),price}
+  s.spot=price
+  return finish(s,at(time),-100,80,noop)
+}
+
+test('1 opening PDH to CE',()=>{
+  const s=day()
+  spot(s,'09:15',24999)
+  assert.equal(s.touchedLevel,null)
+  spot(s,'09:16',25000)
+  assert.equal(s.zones[0].upper,25011.25)
+  const t=spot(s,'09:17',25012)
+  assert.equal(t.type,'CE')
+  assert.equal(t.initialSL,24989.4892)
+})
+test('2 opening PDL to PE',()=>{
+  const s=day()
+  spot(s,'09:15',24900)
+  assert.equal(spot(s,'09:16',24888).type,'PE')
+})
+test('3 confirmed opening SL reverses at new spot',()=>{
+  const s=day()
+  s.trade=signal(s)
+  const t=stop(s,'09:17')
+  assert.equal(t.type,'PE')
+  assert.equal(t.initialSL,25032.509)
+  assert.equal(s.slCountPreNoon,1)
+})
+test('4 second SL cannot reverse',()=>{
+  const s=day()
+  s.trade=signal(s)
+  s.trade=stop(s,'09:17')
+  assert.equal(stop(s,'09:18'),undefined)
+  assert.equal(s.slCount,2)
+})
+test('5 09:20 changes zone only',()=>{
+  const s=day()
+  s.trade=signal(s)
+  s.status='active'
+  const old=s.trade.slLevel
+  spot(s,'09:20',25030)
+  assert.equal(s.trade.slLevel,old)
+  assert.equal(s.zones[0].upper,25030)
+  assert.equal(stop(s,'09:20'),undefined)
+})
+test('6 regular CE and PE SL',()=>{
+  const s=day()
+  spot(s,'09:20',25000)
+  assert.equal(entry(s,'CE',25030,at('09:20')).slLevel,25004.97)
+  assert.equal(entry(s,'PE',24970,at('09:20')).slLevel,24994.97)
+  assert.equal(spot(s,'09:21',25031).type,'CE')
+})
+for(const [name,open,price,want] of [
+  ['7 gap up',25080,25103,25100],['8 gap down',24820,24799,24800],
+  ['9 PDH first',25005,24700,25000],['10 historical first of several',25220,24900,25200],
+  ['12 overnight gap skips 25100',25150,25190,undefined]
+]) test(name,()=>{
+  const s=day()
+  spot(s,'09:15',price,open)
+  assert.equal(s.touchedLevel?.level,want)
+})
+test('11 wick equality invalidates, incomplete candles ignored, gaps preserved',()=>{
+  const data=dailyLevels(date,[...bars,['2026-12-17',0,25200,25150],[date,0,26000,24000]])
+  assert.equal(data.levels.find(l=>l.level===25200).date,'2026-12-17')
+  assert.ok(data.levels.some(l=>l.level===25100))
+  assert.equal(data.pdhDate,'2026-12-18')
+  assert.equal(since('2024-02-29'),'2023-02-28')
+})
+function fallback(){
+  const s=day()
+  spot(s,'09:15',24910)
+  spot(s,'10:14:59',24990)
+  spot(s,'10:15',24980)
+  return s
+}
+test('13 day range frozen at cutoff',()=>{
+  const s=fallback()
+  assert.ok(s.fallback)
+  assert.deepEqual(s.zones.map(z=>z.level),[24990,24910])
+  spot(s,'10:16',25050)
+  assert.equal(s.zones[0].level,24990)
+})
+test('14 fallback zone does not require centre',()=>{
+  const s=fallback()
+  assert.equal(s.touchedLevel.name,'Day high')
+  assert.equal(spot(s,'10:16',24950).type,'PE')
+})
+test('15 fallback recalculates on SL',()=>{
+  const s=fallback()
+  s.trade=spot(s,'10:16',25050)
+  stop(s,'10:17')
+  assert.equal(s.zones[0].level,25050)
+  assert.equal(s.touchedLevel,null)
+})
+test('16 inside at SL qualifies for fresh crossing',()=>{
+  const s=day()
+  s.trade=signal(s,'09:30')
+  stop(s,'09:31')
+  assert.equal(spot(s,'09:32',25031).type,'CE')
+})
+test('17 morning suspension',()=>{
+  const s=day()
+  s.slCountPreNoon=2
+  assert.equal(signal(s),undefined)
+})
+test('18 noon resumes on retained level',()=>{
+  const s=day()
+  s.slCountPreNoon=2
+  spot(s,'09:15',25000)
+  assert.equal(spot(s,'12:00',25031).type,'CE')
+  assert.equal(s.touchedLevel.name,'PDH')
+})
+test('19 afternoon termination and idempotence',()=>{
+  const s=day()
+  s.trade=signal(s,'12:00')
+  s.slCountPostNoon=1
+  stop(s,'12:01')
+  finish(s,at('12:02'),0,0,noop)
+  assert.equal(s.slCountPostNoon,2)
+  assert.ok(s.dayDone)
+})
+for (const [name,move,want] of [['20 stage one',50,30],['21 stage two',87.5,67.5],['22 direct jump',120,67.5],['32 expiry parity',90,67.5]]) {
+  test(name,()=>{
+    for(const expiry of [true,false]) for(const type of ['CE','PE']){
+      const sign=type==='CE'?1:-1
+      const t={entrySpot:25000,slLevel:25000-25*sign,type,stage:0,expiry}
+      protect(t,25000+sign*move,noop)
+      protect(t,25000+sign*200,noop)
+      assert.equal(t.slLevel,25000+sign*67.5)
+      t.stage=0
+      t.slLevel=25000-25*sign
+      protect(t,25000+sign*move,noop)
+      assert.equal(t.slLevel,25000+sign*want)
+      assert.equal(protect(t,t.slLevel,noop),'lock_profit')
+    }
+  })
+}
+function won() {
+  const s=day()
+  s.cumulPnl=-500
+  s.trade=signal(s)
+  s.exit={reason:'lock_profit',price:25065,at:at('09:17')}
+  finish(s,at('09:17'),100,102,noop)
+  return s
+}
+test('23 profit ends negative session',()=>{
+  const s=won()
+  assert.equal(s.slCount,0)
+  assert.ok(s.dayDone && s.cumulPnl<0)
+  assert.ok(blocked(s,'12:00'))
+})
+test('24 cutoff',()=>assert.equal(signal(day(),'14:30'),undefined))
+test('29 restart preserves completed day',()=>assert.ok(newDay(date,structuredClone(won())).dayDone))
+
+// Independent order book and position snapshots. Never imports the server or SDK.
+test('AUTO defaults only at open, manual hold survives restart and next day',()=>{
+  const next='2026-12-22'
+  assert.equal(autoDecision(null,date,false),false)
+  assert.equal(autoDecision(null,date,true),true)
+  const hold=autoChoice(date,false,day())
+  assert.equal(autoDecision(hold,date,true),false)
+  assert.equal(autoDecision(JSON.parse(JSON.stringify(hold)),next,true),false)
+  assert.equal(autoDecision(autoChoice(next,true,day()),next,false),true)
+  const off=autoChoice(date,false,{date,trade:{bought:65}})
+  assert.equal(autoDecision(off,date,true),false)
+  assert.equal(autoDecision(off,next,false),false)
+  assert.equal(autoDecision(off,next,true),true)
+})
+function mock() {
+  let ms=at('09:15'), net=0, state=day(), engine
+  const orders=[]
+  const io={now:()=>ms,log:noop,save:noop,freeze:1755,connected:()=>true,enabled:()=>true,occupied:()=>false,
+    tag:()=>String(orders.length+1),closed:noop,cancel:noop,
+    prepare:t=>({symbol:'NIFTY'+t.type,qty:65,expiry:false,product:'MIS'}),
+    price:()=>100,
+    snapshot:t=>({positions:[{tradingsymbol:t.symbol,product:t.product,quantity:net}],orders}),
+    send(t,side,quantity,price,tag) {
+      orders.push({order_id:tag,tag,quantity,product:t.product,tradingsymbol:t.symbol,
+        transaction_type:side,filled_quantity:0,average_price:price,status:'OPEN'})
+      return tag
+    }}
+  engine=controller(state,io)
+  return {orders,io,get s(){return state},get e(){return engine},
+    restart(){ state=newDay(date,structuredClone(state)); engine=controller(state,io) },
+    async tick(time,price){ms=at(time);await engine.tick({price,open:24950,at:ms})},
+    async beat(time){ms=at(time);await engine.heartbeat()},
+    fill(n=65,status='COMPLETE',price=100){
+      const o=orders.at(-1)
+      Object.assign(o,{filled_quantity:n,status,average_price:price})
+      net+=o.transaction_type==='BUY'?n:-n
+    }}
+}
+for (const auto of [false,true]) {
+  test('same breakout with paper enabled and AUTO '+auto,async()=>{
+    const live=mock(), paper=mock(), settings={targetMode:true,enabled:auto}
+    live.io.enabled=()=>entryEnabled(false,settings,true)
+    paper.io.enabled=()=>entryEnabled(true,settings,false)
+    for (const [time,price] of [['09:15',25000],['09:16',25015]]) {
+      await Promise.all([live.tick(time,price),paper.tick(time,price)])
+    }
+    assert.equal(paper.orders.length,1)
+    assert.equal(live.orders.length,Number(auto))
+    if (auto) {
+      assert.equal(live.s.trade.at,paper.s.trade.at)
+      assert.equal(live.s.trade.type,paper.s.trade.type)
+      assert.equal(entryEnabled(false,settings,false),false)
+    }
+    settings.enabled=!auto
+    paper.fill()
+    await paper.beat('09:16:02')
+    assert.equal(paper.s.status,'active')
+    assert.equal(live.orders.length,Number(auto))
+  })
+}
+test('AUTO switched off during pricing prevents live submission',async()=>{
+  const m=mock(), settings={targetMode:true,enabled:true}
+  m.io.enabled=()=>entryEnabled(false,settings,true)
+  m.io.price=()=>{settings.enabled=false;return 100}
+  await m.tick('09:15',25000)
+  await m.tick('09:16',25015)
+  assert.equal(m.orders.length,0)
+})
+async function placed(){
+  const m=mock()
+  await m.tick('09:15',25000)
+  await m.tick('09:16',25015)
+  assert.equal(m.orders.length,1)
+  return m
+}
+async function active(){
+  const m=await placed()
+  m.fill()
+  await m.beat('09:16:02')
+  assert.equal(m.s.status,'active')
+  return m
+}
+test('25 square-off verifies exit',async()=>{
+  const m=await active()
+  await m.beat('15:15')
+  assert.equal(m.s.status,'closing')
+  m.fill()
+  await m.beat('15:15:02')
+  assert.equal(m.s.status,'done')
+})
+test('26 no price change needed, no repeat sells',async()=>{
+  const m=await active()
+  await m.beat('15:15')
+  await m.beat('15:15:03')
+  assert.deepEqual(m.orders.map(o=>o.transaction_type),['BUY','SELL'])
+})
+test('27 duplicate ticks',async()=>{
+  const m=await placed()
+  await Promise.all([m.tick('09:16',25015),m.tick('09:16',25015)])
+  assert.equal(m.orders.length,1)
+})
+test('28 restart reconciles active position',async()=>{
+  const m=await active()
+  m.restart()
+  await m.beat('09:17')
+  assert.equal(m.s.status,'active')
+  assert.equal(m.orders.length,1)
+})
+test('30 rejection does not count and partial fill sizes exit',async()=>{
+  const r=await placed()
+  r.fill(0,'REJECTED')
+  await r.beat('09:17')
+  assert.equal(r.s.slCount,0)
+  assert.equal(r.s.trade,null)
+  const m=await placed()
+  m.fill(30,'CANCELLED')
+  await m.beat('09:17')
+  await m.beat('15:15')
+  assert.equal(m.orders.at(-1).quantity,30)
+  m.fill(10,'CANCELLED')
+  await m.beat('15:15:03')
+  assert.equal(m.orders.at(-1).quantity,20)
+})
+test('31 simultaneous SL, manual and clock',async()=>{
+  const m=await active()
+  await Promise.all([m.tick('15:15',24980),m.beat('15:15'),m.e.manual()])
+  assert.equal(m.orders.length,2)
+})
+test('no reversal until confirmed flat, fresh strike after restart',async()=>{
+  const m=await active()
+  await m.tick('09:17',24990)
+  await m.beat('09:17:01')
+  assert.equal(m.orders.length,2)
+  m.restart()
+  m.fill(65,'COMPLETE',90)
+  await m.beat('09:17:02')
+  assert.equal(m.orders.length,3)
+  assert.equal(m.orders.at(-1).tradingsymbol,'NIFTYPE')
+  assert.equal(m.s.slCount,1)
+})
+test('failed position lookup never implies flat',async()=>{
+  const m=await active()
+  m.io.snapshot=()=>{throw Error()}
+  await m.beat('09:18')
+  assert.ok(m.s.trade)
+  assert.equal(m.orders.length,1)
+})
+test('unknown submission never resubmits',async()=>{
+  const m=mock()
+  let calls=0
+  m.io.send=()=>{calls++;throw Error()}
+  await m.tick('09:15',25000)
+  await m.tick('09:16',25015)
+  m.restart()
+  await m.beat('09:17')
+  assert.equal(calls,1)
+  assert.ok(m.s.pending)
+})
+test('stale and out of order ticks cannot activate a level',async()=>{
+  const m=mock()
+  await m.tick('09:16',24995)
+  await m.e.tick({price:25000,open:24950,at:at('09:15')})
+  assert.equal(m.s.touchedLevel,null)
+  await m.tick('09:17',25000)
+  await m.e.tick({price:25040,at:at('09:16:59')})
+  assert.equal(m.orders.length,0)
+})
+test('GTT conflict blocks duplicate exit and reversal',async()=>{
+  const m=await active()
+  const snapshot=m.io.snapshot
+  m.io.snapshot=t=>({...snapshot(t),protectedSymbols:[t.symbol]})
+  await m.tick('09:17',24980)
+  assert.equal(m.orders.length,1)
+  assert.match(m.s.fault,/GTT/)
+  assert.equal(m.s.slCount,0)
+})
+test('blocked overlapping NIFTY position',async()=>{
+  const m=mock()
+  m.io.snapshot=()=>({positions:[{tradingsymbol:'NIFTYPE',product:'MIS',quantity:65}],orders:[]})
+  await m.tick('09:15',25000)
+  await m.tick('09:16',25012)
+  assert.equal(m.orders.length,0)
+})
+test('cancel outstanding buy once at cutoff',async()=>{
+  const m=await placed()
+  let count=0
+  m.io.cancel=()=>count++
+  await m.beat('14:30')
+  await m.beat('14:31')
+  assert.equal(count,1)
+  assert.ok(m.s.pending)
+})
+test('SL time, not settlement, sets the counter',async()=>{
+  const m=await active()
+  await m.tick('11:59:59',24980)
+  m.fill(65,'COMPLETE',90)
+  await m.beat('12:00:03')
+  assert.equal(m.s.slCountPreNoon,1)
+  assert.equal(m.s.slCountPostNoon,0)
+})
+test('failed or late closing fill cannot reverse after 09:20',async()=>{
+  const m=await active()
+  await m.tick('09:19:58',24980)
+  m.fill(65,'COMPLETE',90)
+  await m.beat('09:20')
+  assert.equal(m.orders.length,2)
+  assert.equal(m.s.trade,null)
+})
+test('fresh crossing required when stop is outside',()=>{
+  const s=day()
+  s.trade=signal(s,'09:30')
+  stop(s,'09:32',25035)
+  assert.equal(spot(s,'09:33',25050),undefined)
+  assert.equal(spot(s,'09:34',25025),undefined)
+  assert.equal(spot(s,'09:35',25032).type,'CE')
+})
+test('first central level remains after cutoff even without a trade',()=>{
+  const s=day()
+  spot(s,'09:16',25001)
+  spot(s,'10:15',25010)
+  assert.equal(s.fallback,false)
+  assert.equal(s.touchedLevel.name,'PDH')
+  assert.equal(s.zones[0].upper,25030)
+})
+test('spot SL and profit lock survive restart',async()=>{
+  const m=await active()
+  await m.tick('09:18',25120)
+  m.restart()
+  assert.equal(m.s.trade.stage,2)
+  await m.tick('09:19',25072)
+  m.fill(65,'COMPLETE',110)
+  await m.beat('09:19:02')
+  assert.equal(m.s.slCount,0)
+  assert.ok(m.s.profitBooked)
+})
+test('exit retries stop at configured cap',async()=>{
+  const m=await active()
+  await m.beat('15:15')
+  for (let i=1;i<=3;i++) {
+    m.fill(0,'REJECTED')
+    await m.beat('15:15:0'+i)
+  }
+  assert.equal(m.orders.length,4)
+  assert.match(m.s.fault,/retry limit/)
+  assert.equal(m.s.slCount,0)
+})
+
+test('late start with unknown touch order is blocked',()=>{
+  const s=day()
+  observe(s,{price:24950,open:24950,high:25010,low:24890,at:at('09:45'),live:true},noop,true)
+  assert.match(s.fault,/Incomplete morning/)
+  assert.equal(spot(s,'09:46',25040),undefined)
+})
+test('late start with one provable touch preserves that level',()=>{
+  const s=day()
+  const action=observe(s,{price:25050,open:24950,high:25050,low:24940,at:at('09:45'),live:true},noop,true)
+  assert.equal(s.touchedLevel.name,'PDH')
+  assert.equal(action,undefined)
+})
+test('missing position row is not proof of external closure',async()=>{
+  const m=await active()
+  m.io.snapshot=()=>({positions:[],orders:m.orders})
+  await m.beat('09:17')
+  assert.ok(m.s.trade)
+  assert.match(m.s.fault,/Missing broker/)
+})
+
+
+test('selector permits only integer lots from 1 to 25',()=>{
+  for (const n of [0,26,-1,1.1,null,'5',NaN]) assert.equal(validLots(n),false)
+  for (let n=1;n<=25;n++) assert.ok(validLots(n))
+})
+test('regular margin includes exactly 90 percent',()=>{
+  assert.equal(sizeATM(9,100,65,65000,false).lots,9)
+  assert.equal(sizeATM(9,100,65,64999.99,false).lots,1)
+})
+test('expiry caps whole lots at 20 percent without increasing selection',()=>{
+  assert.equal(sizeATM(10,100,65,97500,true).lots,3)
+  assert.equal(sizeATM(10,100,65,97499.99,true).lots,2)
+  assert.equal(sizeATM(2,100,65,97500,true).lots,2)
+})
+test('one-lot minimum still requires enough actual margin',()=>{
+  for(const expiry of [false,true]){
+    const plan=sizeATM(25,100,65,6500,expiry)
+    assert.equal(plan.lots,1)
+    assert.equal(plan.affordable,true)
+    assert.equal(sizeATM(25,100,65,6499.99,expiry).affordable,false)
+  }
+})
+test('missing quote or margin fails closed',()=>{
+  assert.throws(()=>sizeATM(2,null,65,50000,false))
+  assert.throws(()=>sizeATM(2,100,65,NaN,false))
+})
+test('weekly protection and instrument-specific lot size',()=>{
+  assert.equal(sizeATM(25,100,40,200000,false,true).qty,40)
+  assert.equal(sizeATM(25,100,40,200000,false).qty,1000)
+})
+test('live margin tiers increase and decrease at each threshold with a 25 lot cap',()=>{
+  assert.equal(marginLots(60000),1)
+  assert.equal(marginLots(60000.01),2)
+  for (let n=3;n<=25;n++) {
+    const boundary=(n-1)*50000
+    assert.equal(marginLots(boundary),n)
+    assert.equal(marginLots(boundary-0.01),n-1)
+  }
+  assert.equal(marginLots(2500000),25)
+  assert.throws(()=>marginLots(NaN))
+  assert.throws(()=>marginLots(null))
+})
+test('auto tiers respect affordability, weekly protection, expiry and 90 percent checks',()=>{
+  const plan=(balance,price,expiry=false,weekly=false)=>sizeATM(marginLots(balance),price,65,balance,expiry,weekly)
+  assert.equal(plan(5000,100).affordable,false)
+  assert.equal(plan(100000,500).lots,1)
+  assert.equal(plan(150000,200,true).lots,2)
+  assert.equal(plan(150000,100,false,true).lots,1)
+})
+test('mock broker receives increasing and decreasing live quantities after repricing',async()=>{
+  for (const [available,expected] of [[60000,65],[70000,130],[100000,195],[150000,260],[99000,130],[59000,65]]) {
+    const m=mock()
+    m.io.price=t=>{
+      Object.assign(t,sizeATM(marginLots(available),100,65,available,false))
+      return 100
+    }
+    await m.tick('09:15',25000)
+    await m.tick('09:16',25015)
+    assert.equal(m.orders.length,1)
+    assert.equal(m.orders[0].quantity,expected)
+  }
+})
+test('broker receives revised order quantity after sizing',async()=>{
+  const m=mock()
+  m.io.prepare=t=>({symbol:'NIFTY'+t.type,qty:25*65,product:'MIS'})
+  m.io.price=t=>{
+    Object.assign(t,sizeATM(25,100,65,97500,true))
+    return 100
+  }
+  await m.tick('09:15',25000)
+  await m.tick('09:16',25015)
+  assert.equal(m.orders[0].quantity,195)
+})

@@ -1,3 +1,4 @@
+import {targetModeConfig as ch} from '../../strategies/ch.js'
 import { useState, useEffect } from 'react'
 import './OptionsPnLRules.css'
 
@@ -193,10 +194,11 @@ export default function OptionsPnLRules() {
   return (
     <div className="opr__page">
       <PaperTradingSection />
+      <Note>For current C-H rules see section 13. Sections 1–12 describe other modes and historical simulations.</Note>
 
       <div className="opr__hdr">
         <h1>Options P&amp;L — Strategy Rules</h1>
-        <p>Complete reference for the PDH / PDL options strategy used in the simulation and live auto-trading panel.</p>
+        <p>Historical PDH / PDL rules are included for reference. Only C-H is active.</p>
       </div>
 
       {/* nav pills */}
@@ -701,8 +703,7 @@ export default function OptionsPnLRules() {
       {/* ── 11. PRICING MODEL ───────────────────────────────────────────── */}
       <Sec id="pricing" title="10. Option Pricing (Simulation)">
         <p className="opr__desc">
-          The backtest uses Black-Scholes to estimate option premiums for historical dates
-          where actual traded data is unavailable.  Real parquet data is used when available.
+          The former offline backtest used Black-Scholes to estimate missing option premiums.
         </p>
         <Tbl
           cols={['Parameter', 'Value', 'Notes']}
@@ -714,7 +715,7 @@ export default function OptionsPnLRules() {
             ['Time to Expiry', 'Real calendar time', 'Uses actual weekly expiry dates (Thursday pre-Sep-2025, Tuesday after)'],
           ]}
         />
-        <Note>When actual historical premium data (parquet files) is present for a date, real traded prices are used and Black-Scholes is skipped for that day.</Note>
+
       </Sec>
 
       {/* ── 12. GAP & GO ─────────────────────────────────────────────────── */}
@@ -925,386 +926,26 @@ export default function OptionsPnLRules() {
       </Sec>
 
       {/* ── 14. TARGET MODE ──────────────────────────────────────────────── */}
-      <Sec id="targetmode" title="13. Target Mode">
-        <p className="opr__desc">
-          Target Mode is a capital-conservative auto-trading variant. It allocates only 30% of available margin per day,
-          enforces a hard 2-SL limit per day, and exits once a fixed cumulative profit target is reached.
-          Loss modes 1–3 are bypassed entirely; risk is controlled exclusively by the SL budget.
-        </p>
-
-        <Sub>Capital Allocation &amp; Lot Sizing</Sub>
-        <Grid>
-          <Card title="Non-Expiry Days" accent="blue">
-            <ul>
-              <li><strong>Target capital (tmCap)</strong> = <code>max(₹5,000, floor(total_margin × 0.30 / 5,000) × 5,000)</code></li>
-              <li>Rounded <em>down</em> to the nearest ₹5,000; minimum ₹5,000</li>
-              <li><strong>Lots</strong> = <code>round(tmCap / (entryPremium × lotSize))</code>, min 1 lot</li>
-              <li><strong>initialCapital</strong> (profit-target denominator) = <code>tmCap</code>, locked on first trade of the day</li>
-            </ul>
-            <Ex>Total margin ₹1,00,000 → tmCap = ₹30,000. Entry premium ₹120, lot size 65 → lots = round(30,000 / 7,800) = <strong>4 lots</strong> (₹31,200 deployed).</Ex>
-            <Ex>Total margin ₹5,00,000 → tmCap = ₹1,50,000. Premium ₹10 → lots = round(1,50,000 / 650) = <strong>231 lots</strong> — exceeds the 27-lot freeze limit → placed as 9 separate orders (see §3).</Ex>
-          </Card>
-          <Card title="Expiry Day (Tuesday)" accent="amber">
-            <ul>
-              <li>Lot sizing uses the <strong>same formula as non-expiry</strong>: <code>round(tmCap / (entryPremium × lotSize))</code>, min 1 lot</li>
-              <li><strong>initialCapital</strong> = <code>tmCap</code> — same as non-expiry (profit target and lock ladder both reference tmCap)</li>
-            </ul>
-            <Ex>Expiry. tmCap ₹30,000, entry premium ₹60, lot size 65 → lots = round(30,000 / 3,900) = <strong>8 lots</strong>, initialCapital = <strong>₹30,000</strong>.</Ex>
-          </Card>
-        </Grid>
-
-        <Sub>Entry Rules</Sub>
-        <Tbl
-          cols={['Window', 'Level type', 'Trigger']}
-          rows={[
-            ['9:15 AM – 10:15 AM', 'PDH / PDL / extra high or low / nearest older level', 'NIFTY must physically touch the level first, then break the ±0.11% zone'],
-            ['After 10:15 AM', 'Day High / Day Low', 'NIFTY enters the ±0.11% zone — no prior level touch required'],
-          ]}
-        />
-        <Note>Direction is determined by the zone breakout side: break above zone → CE; break below zone → PE.</Note>
-
-        <Sub>Stop Loss Rules</Sub>
-        <Tbl
-          cols={['Day type', 'SL type', 'Formula (CE)', 'Formula (PE)']}
-          rows={[
-            ['Expiry', 'Index SL', 'entrySpot − floor(entrySpot × 0.0012)', 'entrySpot + floor(entrySpot × 0.0012)'],
-            ['Non-expiry', 'Index SL', 'max(anchor − 25, entrySpot − 45)', 'min(anchor + 25, entrySpot + 45)'],
-          ]}
-        />
-        <Note>SL anchor = first PDH/PDL level touched on the day.</Note>
-
-        <Sub>SL Budget (Hard Limits)</Sub>
-        <p className="opr__desc">Maximum 2 SLs per day for both expiry and non-expiry. After 2 SL exits → day ends.</p>
-        <Grid>
-          <Card title="Non-Expiry Days (2-SL budget)" accent="blue">
-            <ul>
-              <li>After 1 SL → 2nd trade begins as the <strong>final trade</strong> with progressive loss-lock rules (see below)</li>
-              <li>After 2 SLs → day ends</li>
-              <li><strong>No DayHL provision</strong>: the Day H/L mechanism is fully disabled in target mode</li>
-            </ul>
-            <Ex>SL at 10:30 (SL 1) → 2nd trade (final trade). If that also SLs → day done.</Ex>
-          </Card>
-          <Card title="Expiry Day (2-SL budget)" accent="amber">
-            <ul>
-              <li>All SLs share a <strong>2-SL budget</strong> — same as non-expiry</li>
-              <li>After 2 SLs → day ends</li>
-            </ul>
-            <Ex>Expiry. SL hit at 9:35 (SL 1) → reversal trade. If that also SLs (SL 2) → day done.</Ex>
-          </Card>
-        </Grid>
-
-        <Sub>SL Rules by Day Type</Sub>
-        <Grid>
-          <Card title="Expiry Day — 15% Premium Drop, No Index SL" accent="red">
-            <ul>
-              <li>Applies to <strong>every trade</strong> on expiry (1-SL budget means all trades are final)</li>
-              <li>Index SL is <strong>suppressed entirely</strong> — premium drop is the only loss-side exit on expiry</li>
-              <li>Trigger: <code>(entryPremium − currentPremium) / entryPremium ≥ 0.15</code></li>
-              <li>Closes at entry premium × 0.85; counts as the 1 SL → day ends</li>
-              <li>Reason label: <code>emergency_sl_expiry</code></li>
-            </ul>
-            <Ex>Expiry. Entry ₹80 → SL fires when premium reaches ₹68 (15% drop). No NIFTY index level triggers an exit — only premium drop matters.</Ex>
-          </Card>
-          <Card title="Non-Expiry — All Trades (same rule, no premium cap)" accent="blue">
-            <ul>
-              <li>Both the first trade and the reversal trade use the <strong>same index SL formula</strong></li>
-              <li>CE: <code>max(anchor − 25, entrySpot − 45)</code></li>
-              <li>PE: <code>min(anchor + 25, entrySpot + 45)</code></li>
-              <li>No premium percentage cap — only the index level matters</li>
-              <li>After 2 SL exits → day ends (SL budget exhausted)</li>
-            </ul>
-            <Ex>CE entry at NIFTY 24,510, anchor PDH 24,500. SL = max(24,475, 24,465) = 24,475. If index falls to 24,475 → SL exits. Same formula applies if this is the 1st or 2nd trade.</Ex>
-          </Card>
-        </Grid>
-
-        <Sub>Final-Trade Loss Lock (Non-Expiry, 3rd Normal Trade)</Sub>
-        <p className="opr__desc">
-          When the 3rd normal-phase trade begins (after 2 SLs), the standard index SL is active as usual.
-          Once the trade goes in the desired direction and the cumulative loss starts recovering, a progressive
-          floor mechanism replaces the SL entirely — the standard index SL is suppressed once the first
-          milestone is crossed. Exit reason: <code>tm_loss_lock</code>; day ends as <code>disabled_loss</code>.
-        </p>
-        <Tbl
-          cols={['Milestone', 'Condition', 'Floor locked at', 'Exit triggers when']}
-          rows={[
-            ['Half-loss recovery', 'Cumulative loss reduces to ½ of the 2nd SL loss %', '2nd SL cumulative loss % (index SL suppressed from here)', 'Cumulative P&L drops back to the 2nd SL loss level'],
-            ['Zero recovery', 'Cumulative loss reaches 0%', '10% loss (tighter than half-lock)', 'Cumulative P&L drops to −10% of initialCapital'],
-          ]}
-        />
-        <Ex>
-          initialCapital ₹30,000. SL 1: −₹4,000 (cumulative −13%). SL 2: −₹3,500 (cumulative −25%).
-          Final trade goes in desired direction. At cumulative −12.5% (half of 25%): <strong>index SL suppressed, floor locked at −25%</strong>.
-          Trade continues improving. At cumulative 0%: <strong>floor upgrades to −10%</strong> (₹3,000 max loss from here).
-          If cumulative P&L then falls to −₹3,000 (−10%) → exit with <code>tm_loss_lock</code>, day ends.
-          If cumulative P&L reaches +₹3,000 (+10%) first → exit with <code>tm_target</code>, day ends.
-        </Ex>
-        <Note>
-          The floor only upgrades (tightens) — it never loosens. Reaching 0% upgrades the floor to −10% only
-          if −10% is tighter than the current floor (i.e., the 2nd SL loss was &gt; 10%); otherwise the existing
-          floor is kept. The standard SL is replaced from the moment the half-lock arms; if the trade reverses
-          before that milestone, the standard index SL still applies and a 3rd SL ends the day normally.
-        </Note>
-
-        <Sub>Profit Target (Day Exit)</Sub>
-        <Tbl
-          cols={['Day type', 'Target', 'Formula', '₹30,000 capital example']}
-          rows={[
-            ['Non-expiry', '10% of initialCapital', 'cumulative P&L ≥ initialCapital × 0.10', '₹3,000 profit → day done'],
-            ['Expiry', '17% of initialCapital', 'cumulative P&L ≥ initialCapital × 0.17', '₹5,100 profit → day done'],
-          ]}
-        />
-        <p className="opr__desc">
-          Cumulative P&L = all closed trade P&L this day + live unrealised P&L of the current open trade.
-          Once the threshold is crossed on any tick, the trade is exited with reason <code>tm_target</code> and status becomes <code>disabled_profit</code>.
-        </p>
-        <Ex>Non-expiry. initialCapital = ₹30,000. Trade 1 SL: −₹900. Trade 2 profits. When (−₹900 + live unrealised) ≥ ₹3,000 → ₹3,900 unrealised needed → exit at target.</Ex>
-
-        <Sub>Lock Profit — Cumulative P&L Ladder</Sub>
-        <p className="opr__desc">
-          In target mode, lock profit is based on the <strong>cumulative daily P&L %</strong> relative to initialCapital —
-          not on the individual trade's premium gain. The floor is a fraction of initialCapital:
-          if cumulative P&L drops to the floor level, the current trade is closed.
-        </p>
-        <Tbl
-          cols={['Peak cumulative P&L %', 'Protected floor', 'Cumulative P&L must stay above — ₹30,000 capital']}
-          rows={[
-            ['< 20%',      'None — SL / emergency SL only',  '—'],
-            ['20% – 29%',  'Breakeven (0%)',                  'P&L ≥ ₹0'],
-            ['30% – 44%',  '20% of initialCapital',           'P&L ≥ ₹6,000'],
-            ['45% – 59%',  '30% of initialCapital',           'P&L ≥ ₹9,000'],
-            ['60% – 74%',  '45% of initialCapital',           'P&L ≥ ₹13,500'],
-            ['75% – 89%',  '60% of initialCapital',           'P&L ≥ ₹18,000'],
-            ['90% – 104%', '75% of initialCapital',           'P&L ≥ ₹22,500'],
-            ['105% +',     '90% of initialCapital',           'P&L ≥ ₹27,000'],
-          ]}
-        />
-        <Ex>
-          initialCapital ₹30,000. Trade 1 profit ₹5,000 (16.7% cumul). Trade 2 opens — cumulative peaks at ₹10,000 (33.3%) →
-          floor arms at 20% = ₹6,000. If live P&L then causes cumulative to drop to ₹5,999 → exit (<code>lock_profit</code>).
-        </Ex>
-        <Note>The floor advances only upward — it never moves down when cumulative P&L falls.</Note>
-
-        <Sub>Index Lock &amp; Trail SL</Sub>
-        <p className="opr__desc">
-          These work identically to standard mode on non-expiry days (§5 Index Lock, §6 Trail SL). Both are disabled on expiry day.
-        </p>
-        <Tbl
-          cols={['Feature', 'Non-expiry', 'Expiry']}
-          rows={[
-            ['Index Lock', 'Active — peakMove ≥ 130 pts → floor = 90 + ⌊(peak−100)/15⌋ × 10 pts', 'Disabled'],
-            ['Trail SL (live mode)', 'Active — 100/150/200 pt milestones → 50/75/120 pt locks', 'Disabled'],
-          ]}
-        />
-
-        <Sub>Day End Conditions</Sub>
-        <Tbl
-          cols={['Condition', 'Status', 'What happened']}
-          rows={[
-            ['Cumulative P&L ≥ 10% of initialCapital (non-expiry)', 'disabled_profit', 'Profit target hit — no more trades'],
-            ['Cumulative P&L ≥ 17% of initialCapital (expiry)', 'disabled_profit', 'Profit target hit — no more trades'],
-            ['3rd index SL exits (non-expiry)', 'disabled_loss', 'SL budget exhausted'],
-            ['tm_loss_lock fires (non-expiry final trade)', 'disabled_loss', 'Loss lock floor hit on final trade'],
-            ['1st index or premium SL exits (expiry)', 'disabled_loss', 'SL budget exhausted'],
-            ['emergency_sl_expiry fires (expiry)', 'disabled_loss', '15% premium drop — no index SL on expiry'],
-          ]}
-        />
-        <Note>Target mode completely bypasses Loss Modes 1/2/3 — <code>pdhlLossModeHit</code> always returns false. The capital % cap and the 4/6-SL mode counts do not apply. Risk is governed entirely by the SL budget (2 non-expiry / 1 expiry) and the SL rules above.</Note>
-
-        <Sub>Comparison: Target Mode vs Default Mode</Sub>
-        <Tbl
-          cols={['Rule', 'Default Mode', 'Target Mode']}
-          rows={[
-            ['Capital per trade', 'User-selected amount', '30% of margin (tmCap), ₹5k min'],
-            ['Expiry lots', 'Calculated from capital', 'Same as non-expiry (round from tmCap)'],
-            ['SL budget (non-expiry)', '5 SLs (3 → Day H/L, 5 → stop)', '2 SLs (no Day H/L provision; 2nd = final trade with loss-lock)'],
-            ['SL budget (expiry)', '5 SLs shared', '2 SLs'],
-            ['FCE', 'User toggle', 'Removed'],
-            ['Profit target / day done', '15% of initialCapital', '10% (non-expiry) or 17% (expiry) of initialCapital'],
-            ['Lock profit basis', 'Per-trade premium % gain', 'Cumulative daily P&L % of initialCapital'],
-            ['Expiry SL', 'Index SL active', '15% premium drop from entry; index SL suppressed'],
-            ['Non-expiry SL (all trades)', 'Index SL', 'Same index SL formula max(anchor−25, entry−45) — no premium cap'],
-            ['Day H/L provision', 'At 3rd SL', 'Disabled'],
-            ['Loss modes (1/2/3)', 'Active', 'Bypassed — not applicable'],
-            ['Gap day entry levels', 'PDH / PDL (blocked by Gap & Go)', '15m High / 15m Low — after Gap & Go finishes'],
-            ['Range day entry levels', 'PDH → PDL → ORH → ORL (priority chain)', 'All four watched simultaneously — closest to candle close wins if multiple are spanned'],
-          ]}
-        />
-
-        <Sub>Gap Day Behaviour (Target Mode)</Sub>
-        <p className="opr__desc">
-          On a confirmed gap-up or gap-down day, Gap &amp; Go takes priority. Once Gap &amp; Go finishes its trading
-          (<code>dayDone</code>), target mode activates using the <strong>first-15-minute High and Low</strong>
-          as entry levels instead of PDH / PDL.
-        </p>
-
-        <Sub>Level Derivation</Sub>
-        <Tbl
-          cols={['Level', 'Definition', 'Example — gap up, 9:15 candle H=24,650, 9:20 H=24,680, 9:25 H=24,660']}
-          rows={[
-            ['15m High (orHigh)', 'Max of the highs of the 9:15, 9:20, and 9:25 five-minute candles', '24,680'],
-            ['15m Low (orLow)',   'Min of the lows of the 9:15, 9:20, and 9:25 five-minute candles', '24,580'],
-          ]}
-        />
-        <Note>These are the same Opening Range levels that Gap &amp; Go uses internally. They are finalised at 9:30 and cannot be revised once set.</Note>
-
-        <Sub>Touch &amp; Entry Rules</Sub>
-        <Tbl
-          cols={['Condition', 'Trade', 'SL anchor']}
-          rows={[
-            ['5-min candle spans 15m High (high ≥ orHigh AND low ≤ orHigh), candle closes ≥ orHigh', 'BUY CE — breakout', 'orHigh'],
-            ['5-min candle spans 15m High, candle closes < orHigh', 'BUY PE — rejection', 'orHigh'],
-            ['5-min candle spans 15m Low (low ≤ orLow AND high ≥ orLow), candle closes ≤ orLow', 'BUY PE — breakdown', 'orLow'],
-            ['5-min candle spans 15m Low, candle closes > orLow', 'BUY CE — bounce', 'orLow'],
-            ['Candle spans both levels simultaneously', 'Pick the level the close is nearer to; apply that level\'s rule', 'The nearer level'],
-          ]}
-        />
-        <Ex>Gap up. orHigh = 24,680. After Gap &amp; Go finishes, 11:05 candle: high = 24,692, low = 24,668, close = 24,688 → spans orHigh, close above → <strong>BUY CE at 24,688, SL anchor = 24,680</strong>.</Ex>
-        <Note>FCE is silenced on gap days — price opens outside PDH/PDL so the approach-from-other-side guard is never satisfied during 9:15–9:20. The first eligible entry is a candle-close after Gap &amp; Go finishes.</Note>
-
-        <Sub>Level Lock</Sub>
-        <p className="opr__desc">
-          Identical to the PDH/PDL rule: once the first trade fires from one level (15m High or 15m Low), all
-          subsequent re-entries that day watch only that level. The other level is ignored.
-        </p>
-        <Ex>First trade triggered by 15m High → all reversals and re-entries anchor to 15m High for the rest of the day. 15m Low is not checked again.</Ex>
-
-        <Sub>All Other Rules — Unchanged</Sub>
-        <p className="opr__desc">
-          Capital (30% tmCap), lot sizing, SL budget (2 non-expiry / 1 expiry), profit targets (10% / 20%),
-          lock profit ladder, emergency SLs, and reversal logic are identical to a normal target mode day.
-          The only difference is the base level used for touch detection.
-        </p>
-
-        <Sub>Gap Day Summary</Sub>
-        <Tbl
-          cols={['Phase', 'Time', 'What target mode does']}
-          rows={[
-            ['Gap detection', '9:15 – 9:30', 'Idle — FCE approach-guard prevents any trades'],
-            ['Gap &amp; Go active', '9:30 until dayDone', 'Idle — waiting for Gap &amp; Go to finish'],
-            ['Gap &amp; Go done', 'dayDone onwards', 'Watches 15m High / Low for candle-close entry'],
-            ['Gap invalidated before 9:30', 'Resumes from invalidation', 'FCE and normal PDH/PDL detection restart as a regular day'],
-          ]}
-        />
-
-        <Sub>Gap Day Simulation (Two-Phase)</Sub>
-        <p className="opr__desc">
-          When target mode is on and the day is classified as a gap day, the simulation runs
-          <strong> two independent phases</strong> using <code>optSimDayGapGoTargetMode</code>:
-        </p>
-        <Tbl
-          cols={['Phase', 'Function', 'Capital used', 'What it does']}
-          rows={[
-            ['1 — Gap & Go', 'optSimDayGapGo', '10% of user capital (unchanged)', 'Runs Gap & Go on OR levels (9:30 onwards) with a reduced SL budget — 2 SLs non-expiry, 1 SL expiry. Exits after the budget is used or lock-profit triggers, freeing time for TM.'],
-            ['2 — Target mode ORH/ORL', 'optSimDayGapGoTargetMode', '30% of margin (tmCap)', 'Starts from the first candle after Gap & Go\'s last exit. Watches orHigh / orLow for candle-close entries using all target mode rules.'],
-          ]}
-        />
-        <Note>The Gap &amp; Go in Phase 1 uses a reduced SL budget (2 non-expiry / 1 expiry — same as TM) to ensure it exits early enough for TM to run. The displayed GapGo column in the analysis always shows the full 4-SL standalone result; Phase 1 here is an internal capped version.</Note>
-
-        <Sub>How Results Are Reported</Sub>
-        <Tbl
-          cols={['Field in results', 'What it contains', 'Notes']}
-          rows={[
-            ['gapGo.pnl', 'Gap & Go P&L only', 'Always reported separately regardless of target mode'],
-            ['live.pnl', 'Target mode ORH/ORL P&L only', 'Only the TM contribution after Gap & Go finishes — does NOT include gapGo.pnl'],
-            ['live.n', 'Number of TM trades fired', '0 if no ORH/ORL touch was found in the remaining candles'],
-          ]}
-        />
-        <Ex>Gap day. Gap &amp; Go exits its last trade at 11:30. Target mode then watches ORH/ORL from 11:35 onwards. At 13:05 a candle spans orHigh → CE entry. Profit target hit at 13:40. <strong>gapGo.pnl</strong> = Gap &amp; Go result (e.g. +₹4,200). <strong>live.pnl</strong> = TM result (e.g. +₹3,000). Shown as separate columns in the analysis.</Ex>
-
-        <Sub>Edge Cases</Sub>
-        <Tbl
-          cols={['Scenario', 'Result']}
-          rows={[
-            ['Gap & Go uses both SLs on a lock-profit exit before EOD', 'TM starts from next candle after lock-profit exit'],
-            ['Gap & Go has no entry at all (ORH/ORL never touched during 9:30 phase)', 'TM starts from 9:30 — watches full post-OR session'],
-            ['Gap & Go still running to EOD (lock-profit not hit, only 1 SL used + open reversal)', 'Rare with 2-SL cap. If the reversal trade stays open to EOD, live.n = 0'],
-            ['Gap invalidated before 9:30', 'Treated as a normal PDH/PDL target mode day — optSimDayTargetMode used instead'],
-          ]}
-        />
-
-        <Sub>Range Day Behaviour (Target Mode)</Sub>
-        <p className="opr__desc">
-          When a Range Day is confirmed at 10:15, target mode activates using <strong>four levels simultaneously</strong>:
-          PDH, PDL, Opening Range High (ORH), and Opening Range Low (ORL).
-          All entry, SL, and exit rules are identical to a normal target mode day — only the level set is different.
-        </p>
-
-        <Sub>Level Derivation</Sub>
-        <Tbl
-          cols={['Level', 'Definition', 'Notes']}
-          rows={[
-            ['PDH', 'Previous day\'s high', 'Fixed before market open'],
-            ['PDL', 'Previous day\'s low', 'Fixed before market open'],
-            ['ORH (Opening Range High)', 'Max of the highs of the 9:15, 9:20, and 9:25 five-minute candles', 'Same formula as Gap & Go — finalised at 9:30'],
-            ['ORL (Opening Range Low)',  'Min of the lows of the 9:15, 9:20, and 9:25 five-minute candles', 'Same formula as Gap & Go — finalised at 9:30'],
-          ]}
-        />
-        <Note>On a range day, ORH/ORL are always narrower than PDH/PDL because the index stayed inside PDH/PDL all morning. ORH ≤ PDH and ORL ≥ PDL.</Note>
-
-        <Sub>Touch &amp; Entry Rules</Sub>
-        <p className="opr__desc">
-          After 10:15 AM, every incoming 5-min candle close is checked against all four levels. The candle must
-          <em>span</em> a level (high ≥ level AND low ≤ level). If more than one level is spanned, the one
-          whose price is <strong>closest to the candle close</strong> is used.
-        </p>
-        <Tbl
-          cols={['Scenario', 'Trade taken', 'SL anchor']}
-          rows={[
-            ['Candle spans only PDH — close ≥ PDH', 'BUY CE (breakout)', 'PDH'],
-            ['Candle spans only PDH — close < PDH', 'BUY PE (rejection)', 'PDH'],
-            ['Candle spans only PDL — close ≤ PDL', 'BUY PE (breakdown)', 'PDL'],
-            ['Candle spans only PDL — close > PDL', 'BUY CE (bounce)', 'PDL'],
-            ['Candle spans only ORH — close ≥ ORH', 'BUY CE (breakout)', 'ORH'],
-            ['Candle spans only ORH — close < ORH', 'BUY PE (rejection)', 'ORH'],
-            ['Candle spans only ORL — close ≤ ORL', 'BUY PE (breakdown)', 'ORL'],
-            ['Candle spans only ORL — close > ORL', 'BUY CE (bounce)', 'ORL'],
-            ['Candle spans multiple levels', 'Pick the level closest to candle close; apply that level\'s CE/PE rule', 'The closest level'],
-          ]}
-        />
-        <Ex>Range day confirmed. ORH = 24,480, PDH = 24,560. 10:30 candle: high = 24,575, low = 24,462, close = 24,490. Spans both ORH (24,480) and PDH (24,560). |close − ORH| = 10, |close − PDH| = 70 → <strong>ORH is closer → entry from ORH. Close 24,490 &gt; ORH 24,480 → BUY CE. SL anchor = 24,480.</strong></Ex>
-
-        <Sub>Stop Loss</Sub>
-        <p className="opr__desc">
-          Identical to the target mode SL formula used on normal PDH/PDL days:
-        </p>
-        <Tbl
-          cols={['Trade type', 'SL formula (CE)', 'SL formula (PE)']}
-          rows={[
-            ['First trade', 'max(anchor − 25, entrySpot − 45)', 'min(anchor + 25, entrySpot + 45)'],
-            ['Reversal after SL', 'max(prevAnchor − 25, newEntry − 45)', 'min(prevAnchor + 25, newEntry + 45)'],
-          ]}
-        />
-
-        <Sub>Level Lock</Sub>
-        <p className="opr__desc">
-          Once the first trade fires from any of the four levels, that level becomes the <strong>locked level</strong>
-          for the rest of the day. Only candles spanning that specific level trigger subsequent entries or reversals.
-          The other three levels are ignored after the first trade.
-        </p>
-        <Ex>First trade fires from ORH. All subsequent re-entries and reversals watch only ORH. PDH, PDL, and ORL are no longer checked.</Ex>
-
-        <Sub>FCE on Range Days</Sub>
-        <Note>FCE does not fire on range days. FCE requires the index to touch PDH or PDL during 9:15–9:20, but on a range day the index stays inside PDH/PDL all morning — so the approach-from-other-side guard is never satisfied. The first eligible entry is a candle-close after 10:15.</Note>
-
-        <Sub>All Other Rules — Unchanged</Sub>
-        <p className="opr__desc">
-          Capital (30% tmCap), lot sizing (round not floor), SL budget (2 non-expiry / 1 expiry),
-          profit targets (10% / 17% of tmCap), lock profit cumulative ladder, emergency SLs,
-          and reversal logic are identical to any other target mode day.
-        </p>
-
-        <Sub>Range Day Phase Summary</Sub>
-        <Tbl
-          cols={['Phase', 'Time', 'What target mode does']}
-          rows={[
-            ['Detection', '9:15 – 10:14', 'Monitors LTP — if LTP breaches PDH or PDL, Range Day is cancelled and normal target mode takes over'],
-            ['ORH/ORL fixed', '9:30', 'Opening Range High and Low locked in from the first three 5-min candles'],
-            ['Confirmation', '10:15', 'Range Day confirmed — four-level watch begins immediately'],
-            ['Trading', '10:15 onwards', 'Candle-close entries from PDH / PDL / ORH / ORL; closest-to-close wins if multiple spanned'],
-            ['Level lock set', 'After first trade', 'Only the level that triggered the first trade is watched for the rest of the day'],
-            ['Day done', 'Target or SL budget hit', 'Same as all other target mode day types'],
-          ]}
-        />
+      <Sec id="targetmode" title="13. Target Mode · C-H">
+        <Sub>Spot levels and entries (IST)</Sub>
+        <p>From {ch.marketOpenTime}, watch the previous session high and low. On a gap outside that range,
+          include untouched daily highs and lows from the last {ch.historicalLookbackYears} calendar year.
+          The first centre touched fixes the level for the session. A wick counts, an overnight gap does not.</p>
+        <p>Buy ATM CE above the selected zone or ATM PE below it. Before {ch.openingStrategyEndTime},
+          the zone extends {ch.openingZonePercentage}% each way and the initial stop is {ch.openingSLPercentage}% from entry.
+          Afterward use {ch.regularZonePercentage}% and {ch.regularSLPercentage}%. Existing stops stay in place.</p>
+        <p>If no centre was touched by {ch.levelSelectionCutoff}, freeze the day high and low and wait for a zone
+          entry followed by a breakout. Rebuild both zones after a stop.</p>
+        <Sub>Exits and re-entry</Sub>
+        <p>Allow {ch.maxSLBeforeNoon} stops before {ch.afternoonSessionStart} and {ch.maxSLAfterNoon} afterward.
+          Only the first opening stop may reverse immediately, after confirmed closure before {ch.openingStrategyEndTime}.
+          Otherwise require a return inside the zone and a fresh crossing.</p>
+        <p>On all days lock {ch.firstProfitLockPoints} spot points at +{ch.firstProfitTriggerPoints} points,
+          then {ch.secondProfitLockPercentage}% at +{ch.secondProfitTriggerPercentage}%. Never loosen the stop.
+          A locked exit ends the day even if cumulative P&amp;L is negative.</p>
+        <Note>Last entry before {ch.lastEntryTime}. Mandatory square-off at {ch.squareOffTime}.
+          Weekly sizing applies. The daily benchmark is not a fixed exit target.
+          Chart View displays broker candles and levels.</Note>
       </Sec>
 
     </div>

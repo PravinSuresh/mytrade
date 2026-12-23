@@ -1,17 +1,15 @@
-// Entry and initial protection use spot. Expiry profit locks use option premiums.
+// Entry and initial protection use spot. Both profit locks use option premiums.
 export const targetModeConfig = Object.freeze({
-  strategy: 'C-H', historicalLevelsEnabled: true, historicalLookbackYears: 1,
+  strategy: 'Scenario H', historicalLevelsEnabled: true, historicalLookbackYears: 1,
   marketOpenTime: '09:15', openingStrategyEndTime: '09:20', levelSelectionCutoff: '10:15',
-  afternoonSessionStart: '12:00', lastEntryTime: '14:30', squareOffTime: '15:15',
+  afternoonSessionStart: '12:00', lastEntryTime: '13:30', squareOffTime: '15:15',
   openingZonePercentage: 0.045, openingSLPercentage: 0.09,
-  regularZonePercentage: 0.12, regularSLPercentage: 0.10,
-  expirySLPercentage: 0.12,
+  regularZonePercentage: 0.12, regularSLPercentage: 0.12,
   immediateReversalEnabled: true, maxImmediateReversals: 1,
   maxSLBeforeNoon: 2, maxSLAfterNoon: 2,
-  profitLockOnExpiry: true, profitLockOnNonExpiry: true,
-  firstProfitTriggerPoints: 50, firstProfitLockPoints: 30,
-  secondProfitTriggerPercentage: 0.35, secondProfitLockPercentage: 0.27,
-  stopAfterProfit: true, allowAdditionalTradeAfterProfit: false,
+  expiryStep:100, expiryLockStep:50, expiryThirdLock:200,
+  intermediate:[[50,5],[75,20],[100,50],[150,75],[200,100],[300,200]],
+  startingCapital:30000, milestone:50000, maxLots:27,
   maxTickAgeMs: 5000, orderTimeoutMs: 10000, maxExitAttempts: 3,
 })
 const c = targetModeConfig
@@ -54,11 +52,39 @@ export function dailyLevels(date, candles) {
 
 export function newDay(date, saved) {
   if (saved?.strategy === c.strategy && (saved.date === date || saved.trade || saved.pending)) return saved
+  if (saved?.trade || saved?.pending) return {...saved,invalid:true,fault:'Legacy order or position. Reconcile manually before migration'}
   const legacy = saved && (saved.openTrade || (saved.date === date && (saved.dayDone || saved.status !== 'idle' || saved.tradeHistory?.length)))
-  return {date, strategy:c.strategy, status:legacy?'done':'idle', dayDone:!!legacy,
+  return {availableCapital:saved?.strategy===c.strategy ? saved.availableCapital : c.startingCapital, date, strategy:c.strategy, status:legacy?'done':'idle', dayDone:!!legacy,
     invalid:!!saved?.openTrade, reason:legacy?'Previous strategy state requires review':null, trade:null, pending:null,
     slCountPreNoon:0, slCountPostNoon:0, slCount:0, reversals:0, tradeHistory:[], cumulPnl:0,
     levels:[], zones:[], touchedLevel:null, armed:false, fallback:false, lastTick:0}
+}
+
+export const calculateLots = capital => Math.min(c.maxLots, Math.max(1, Math.floor(capital/c.milestone)+1))
+
+export function planPurchase(capital, price, lotSize, freeze, charges) {
+  const lots = calculateLots(capital), qty = lots*lotSize
+  if (!Number.isSafeInteger(lotSize) || lotSize <= 0 || !(qty <= freeze)) throw Error('Invalid lot or quantity limit')
+  if (!(price > 0 && Number.isFinite(capital) && price*qty + charges(price,price,qty) <= capital))
+    throw Error('Insufficient capital including charges')
+  return {lots,qty}
+}
+
+export function nearestOption(instruments,date,type,spot) {
+  return instruments.filter(i=>i.name==='NIFTY' && i.type===type && i.expiry>=date && i.strike>0)
+    .sort((a,b)=>a.expiry.localeCompare(b.expiry) || Math.abs(a.strike-spot)-Math.abs(b.strike-spot) || b.strike-a.strike)[0]
+}
+
+export function windowInfo(s,time) {
+  const windows = s.expiryDay ? [[c.marketOpenTime,c.lastEntryTime]] :
+    [[c.marketOpenTime,c.openingStrategyEndTime],[c.afternoonSessionStart,c.lastEntryTime]]
+  const current = windows.find(([a,b])=>time>=a && time<b)
+  const extra = !!s.profitBooked && !s.expiryDay && !s.additionalUsed && !s.dayDone &&
+    time<c.openingStrategyEndTime && s.slCountPreNoon<c.maxSLBeforeNoon
+  const next = s.dayDone || s.profitBooked || s.slCountPostNoon>=c.maxSLAfterNoon ? null :
+    s.slCountPreNoon>=c.maxSLBeforeNoon && time<c.afternoonSessionStart ? c.afternoonSessionStart :
+    windows.find(([a])=>time<a)?.[0]
+  return {window:current?.join(' – '),next,extra}
 }
 
 export function blocked(s, time) {
@@ -69,6 +95,10 @@ export function blocked(s, time) {
   if (time >= c.lastEntryTime) return 'Entry cutoff'
   if (time < c.afternoonSessionStart ? s.slCountPreNoon >= c.maxSLBeforeNoon : s.slCountPostNoon >= c.maxSLAfterNoon)
     return 'SL allowance exhausted'
+  if (s.expiryDay == null) return 'Waiting for expiry'
+  const {window,extra} = windowInfo(s,time)
+  if (s.profitBooked && !extra) return 'Profit booked'
+  if (!window) return 'Outside entry window'
   if (!s.opening) return 'Waiting for official open'
   return null
 }
@@ -88,6 +118,9 @@ function resetFallback(s, log) {
 }
 
 export function advance(s, time, log) {
+  if (s.profitBooked && !s.trade && !s.dayDone && time>=c.openingStrategyEndTime) {
+    Object.assign(s,{dayDone:true,status:'done',reason:'Additional entry window closed'})
+  }
   const phase = time < c.openingStrategyEndTime ? 'opening' : 'regular'
   if (phase !== s.phase) {
     s.phase = phase
@@ -103,27 +136,25 @@ export function entry(s, type, spot, at, reversal = false) {
   const opening = clock(at) < c.openingStrategyEndTime
   const distance = pct(spot, opening ? c.openingSLPercentage : c.regularSLPercentage)
   const initialSL = clean(spot + (type === 'CE' ? -distance : distance))
-  return {type, entrySpot:spot, at, opening, reversal, openedAt:ist(at).slice(11,19),
-    initialSL, slLevel:initialSL, stage:0, confirmedQty:0,
+  return {tradeId:s.date+'-'+at+'-'+type, reference:s.touchedLevel,zone:s.zones?.find(z=>z.name===s.touchedLevel?.name),
+    expiry:s.expiryDay, additional:!!s.profitBooked, type, entrySpot:spot, at, opening, reversal, openedAt:ist(at).slice(11,19),
+    initialSL, slLevel:initialSL, confirmedQty:0,
     entryReason:reversal ? 'Opening reversal' : s.touchedLevel.name + (type === 'CE' ? ' upper breakout' : ' lower breakout')}
 }
 
-export function applyExpiryStop(t) {
-  if (!t.expiry || t.opening || t.manualPosition) return
-  const distance = pct(t.entrySpot,c.expirySLPercentage)
-  t.initialSL = t.slLevel = clean(t.entrySpot + (t.type === 'CE' ? -distance : distance))
-}
-
 export function protectPremium(t, price, log) {
-  if (!t.expiry || !c.profitLockOnExpiry || t.held || t.manualPosition ||
-      !(t.entryPremium > 0) || !Number.isFinite(price) || price <= 0) return
-  t.peakPremium = Math.max(t.peakPremium ?? t.entryPremium, price)
-  const stage = Math.floor(clean(t.peakPremium / t.entryPremium)) - 1
-  if (stage > (t.premiumStage ?? 0)) {
-    t.premiumStage = stage
-    t.lockedPct = stage <= 2 ? stage * 50 : 200 + (stage - 3) * 50
-    t.premiumFloor = clean(t.entryPremium + pct(t.entryPremium,t.lockedPct))
-    log('expiry profit lock',{stage,lockedPct:t.lockedPct,floor:t.premiumFloor})
+  if (t.held || t.manualPosition || !(t.entryPremium>0 && Number.isFinite(price) && price>0)) return
+  t.currentPremium = price
+  t.peakPremium = Math.max(t.peakPremium ?? t.entryPremium,price)
+  t.profitPct = clean((price/t.entryPremium-1)*100)
+  t.highestPct = clean((t.peakPremium/t.entryPremium-1)*100)
+  const stage = Math.floor(t.highestPct/c.expiryStep)
+  const lock = t.expiry ? (stage>=3 ? c.expiryThirdLock+(stage-3)*c.expiryLockStep : stage*c.expiryLockStep) :
+    c.intermediate.findLast(([threshold])=>t.highestPct>=threshold)?.[1]
+  if (lock > (t.lockedPct ?? 0)) {
+    t.lockedPct = lock
+    t.premiumFloor = clean(t.entryPremium + pct(t.entryPremium,lock))
+    log('premium lock',{lock,floor:t.premiumFloor})
   }
   if (price <= t.premiumFloor) return 'lock_profit'
 }
@@ -132,19 +163,7 @@ export function protect(t, price, log) {
   const sign = t.type === 'CE' ? 1 : -1
   if (t.held) return (price - t.entrySpot) * sign <= 0 ? 'hold_entry' : undefined
   if (t.manualPosition) return
-  const move = clean((price - t.entrySpot) * sign)
-  if (!t.expiry && c.profitLockOnNonExpiry) {
-    const stage = move >= clean(pct(t.entrySpot,c.secondProfitTriggerPercentage)) ? 2
-      : move >= c.firstProfitTriggerPoints ? 1 : 0
-    if (stage > t.stage) {
-      const lock = stage === 2 ? pct(t.entrySpot,c.secondProfitLockPercentage) : c.firstProfitLockPoints
-      const sl = clean(t.entrySpot + sign * lock)
-      if ((sl - t.slLevel)*sign > 0) t.slLevel = sl
-      t.stage = stage
-      log('profit lock',{stage,sl:t.slLevel})
-    }
-  }
-  if ((price - t.slLevel)*sign <= 0) return t.stage ? 'lock_profit' : 'sl'
+  if ((price - t.slLevel)*sign <= 0) return 'sl'
 }
 
 export function observe(s, tick, log, allow) {
@@ -192,8 +211,15 @@ export function observe(s, tick, log, allow) {
   }
   if (s.fault || !s.opening || s.dayDone || s.status !== 'idle' || time >= c.lastEntryTime) return
   if (!s.fallback && !s.touchedLevel) {
-    const first = s.levels.filter(l => (!l.historical || s.opening !== 'Normal') && crossed(prev,price,l.level))
+    const eligible = s.levels.filter(l => !l.historical || s.opening !== 'Normal')
+    const wick = eligible.filter(l=>tick.low<=l.level && l.level<=tick.high)
+    if (wick.length>1 && !eligible.some(l=>crossed(prev,price,l.level))) {
+      s.fault='Ambiguous first touch in index range'
+      return
+    }
+    const first = eligible.filter(l => crossed(prev,price,l.level))
       .sort((a,b) => Math.abs(a.level-prev) - Math.abs(b.level-prev))[0]
+      ?? wick[0]
     if (!first) return
     s.touchedLevel = first
     s.zones = [zone(first,s.phase)]
@@ -202,7 +228,7 @@ export function observe(s, tick, log, allow) {
     log('zone',s.zones[0])
     log('zone entered',s.zones[0])
   }
-  if (s.fallback && !s.touchedLevel) {
+  if (s.fallback && !s.armed) {
     const z = s.zones.filter(z => inside(z,price) || (wasFallback && (inside(z,prev) || crossed(prev,price,z.level))))
       .sort((a,b) => Math.abs(a.level-prev)-Math.abs(b.level-prev))[0]
     if (!z) return
@@ -217,26 +243,32 @@ export function observe(s, tick, log, allow) {
     return
   }
   const type = prev <= z.upper && price > z.upper ? 'CE' : prev >= z.lower && price < z.lower ? 'PE' : null
-  if (!type) return
+  if (gapInFeed && tick.live && !inside(z,price)) {
+    s.armed=false
+    if (s.fallback) s.touchedLevel=null
+  }
+  if (!type || (gapInFeed && tick.live)) return
+  s.armed=false
   const reason = blocked(s,time) || (!allow && 'AUTO disabled')
   log('breakout',{type,price,reason})
   if (!reason) return entry(s,type,price,at)
+  if (s.fallback) s.touchedLevel=null
 }
 
 // Called only once, after every exit order is terminal and the broker confirms flat.
 export function finish(s, now, pnl, exitPrem, log) {
   if (!s.trade || !s.exit) return
   const t = s.trade, x = s.exit
-  const time = clock(x.at)
+  const time = clock(x.filledAt ?? x.at)
   log("exit confirmed",{reason:x.reason,spot:x.price,pnl})
-  s.tradeHistory.push({...t,reason:x.reason,exitSpot:x.price,exitPrem,pnl,closedAt:ist(now).slice(11,19)})
+  s.tradeHistory.push({...t,reason:x.reason,exitSpot:x.price,exitPrem,pnl,closedAt:ist(x.filledAt ?? now).slice(11,19)})
   s.cumulPnl += pnl ?? 0
   s.lastClosedSymbol = t.symbol
   s.lastClosedAt = now
   s.trade = s.exit = s.pending = null
   s.status = 'idle'
   s.armed = false
-  if (x.reason === 'sl') {
+  if (x.reason === 'sl' && !t.additional) {
     s.slCount++
     if (time < c.afternoonSessionStart) s.slCountPreNoon++
     else s.slCountPostNoon++
@@ -244,16 +276,21 @@ export function finish(s, now, pnl, exitPrem, log) {
     else s.armed = s.zones.some(z => inside(z,x.price) || inside(z,s.spot))
     log('stop executed',{time,count:s.slCount})
   }
-  s.profitBooked = x.reason === 'lock_profit' || pnl > 0
-  if ((s.profitBooked && c.stopAfterProfit && !c.allowAdditionalTradeAfterProfit) ||
-      x.reason !== 'sl' || s.slCountPostNoon >= c.maxSLAfterNoon || clock(now) >= c.squareOffTime) {
+  s.profitBooked ||= pnl > 0
+  if (s.profitBooked && !t.expiry && !t.additional && ['sl','lock_profit'].includes(x.reason) &&
+      windowInfo(s,clock(now)).extra) {
+    s.armed=false
+    return
+  }
+  if (s.profitBooked || t.additional || !['sl','lock_profit'].includes(x.reason) ||
+      s.slCountPostNoon >= c.maxSLAfterNoon || clock(now) >= c.squareOffTime) {
     s.dayDone = true
     s.status = 'done'
     s.reason = s.profitBooked ? 'Profit booked' : x.reason === 'sl' ? 'Afternoon SL limit' : x.reason
     log('trading terminated',{reason:s.reason})
     return
   }
-  if (c.immediateReversalEnabled && !t.reversal && t.opening && !s.profitBooked && !t.stage &&
+  if (x.reason==='sl' && c.immediateReversalEnabled && !t.reversal && t.opening && !s.profitBooked &&
       s.reversals < c.maxImmediateReversals && time < c.openingStrategyEndTime &&
       clock(now) < c.openingStrategyEndTime && !blocked(s,clock(now))) {
     return entry(s,t.type === 'CE' ? 'PE' : 'CE',s.spot,now,true)

@@ -1,13 +1,13 @@
 import {sizeATM,validLots,marginLots} from './lotSizing.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {newDay, dailyLevels, observe, protect, entry, finish, blocked, since, applyExpiryStop, protectPremium} from './ch.js'
+import {newDay, dailyLevels, observe, protect, entry, finish, blocked, since, nearestOption,calculateLots,planPurchase, protectPremium} from './ch.js'
 import {controller,entryEnabled,autoChoice,autoDecision,holdMetrics} from './chExecution.js'
 
 const date = '2026-12-21'
 const at = time => Date.parse(date+'T'+time+'+05:30')
 const bars = [['2026-12-15',0,25200,24700],['2026-12-16',0,25100,24800],['2026-12-18',0,25000,24900]]
-const day = () => Object.assign(newDay(date),dailyLevels(date,bars))
+const day = () => Object.assign(newDay(date),{expiryDay:true},dailyLevels(date,bars))
 const noop = ()=>{}
 function spot(s,time,price,open=24950) {
   return observe(s,{price,at:at(time),open},noop,true)
@@ -65,8 +65,8 @@ test('5 09:20 changes zone only',()=>{
 test('6 regular CE and PE SL',()=>{
   const s=day()
   spot(s,'09:20',25000)
-  assert.equal(entry(s,'CE',25030,at('09:20')).slLevel,25004.97)
-  assert.equal(entry(s,'PE',24970,at('09:20')).slLevel,24994.97)
+  assert.equal(entry(s,'CE',25030,at('09:20')).slLevel,24999.964)
+  assert.equal(entry(s,'PE',24970,at('09:20')).slLevel,24999.964)
   assert.equal(spot(s,'09:21',25031).type,'CE')
 })
 for(const [name,open,price,want] of [
@@ -138,28 +138,20 @@ test('19 afternoon termination and idempotence',()=>{
   assert.equal(s.slCountPostNoon,2)
   assert.ok(s.dayDone)
 })
-for (const [name,move,want] of [['20 stage one',50,30],['21 stage two',87.5,67.5],['22 direct jump',120,67.5]]) {
-  test(name,()=>{
-    for(const type of ['CE','PE']){
-      const sign=type==='CE'?1:-1
-      const t={entrySpot:25000,slLevel:25000-25*sign,type,stage:0,expiry:false}
-      protect(t,25000+sign*move,noop)
-      protect(t,25000+sign*200,noop)
-      assert.equal(t.slLevel,25000+sign*67.5)
-      t.stage=0
-      t.slLevel=25000-25*sign
-      protect(t,25000+sign*move,noop)
-      assert.equal(t.slLevel,25000+sign*want)
-      assert.equal(protect(t,t.slLevel,noop),'lock_profit')
-    }
-  })
-}
+test('intermediate milestones never move spot SL or reduce the floor',()=>{
+  const t={entryPremium:100,type:'CE',entrySpot:25000,slLevel:24970,expiry:false}
+  for(const [price,floor] of [[149,undefined],[150,105],[175,120],[200,150],[250,175],[300,200],[400,300],[900,300]]) {
+    assert.equal(protectPremium(t,price,noop),undefined)
+    assert.equal(t.premiumFloor,floor)
+  }
+  assert.equal(protectPremium(t,300,noop),'lock_profit')
+  assert.equal(protect(t,24970,noop),'sl')
+})
 test('expiry spot SL uses signal time and remains independent of premium locks',()=>{
   for(const type of ['CE','PE']) for(const opening of [true,false]){
     const sign=type==='CE'?1:-1
     const t=entry({touchedLevel:{name:'test'}},type,25000,at(opening?'09:19':'09:20'))
     Object.assign(t,{expiry:true,entryPremium:20})
-    applyExpiryStop(t)
     protect(t,25000+sign*120,noop)
     protectPremium(t,120,noop)
     assert.equal(t.slLevel,25000-sign*(opening?22.5:30))
@@ -196,10 +188,10 @@ test('24 cutoff',()=>assert.equal(signal(day(),'14:30'),undefined))
 test('29 restart preserves completed day',()=>assert.ok(newDay(date,structuredClone(won())).dayDone))
 
 // Independent order book and position snapshots. Never imports the server or SDK.
-test('AUTO defaults only at open, manual hold survives restart and next day',()=>{
+test('AUTO requires daily opt-in, manual hold survives restart and next day',()=>{
   const next='2026-12-22'
   assert.equal(autoDecision(null,date,false),false)
-  assert.equal(autoDecision(null,date,true),true)
+  assert.equal(autoDecision(null,date,true),false)
   const hold=autoChoice(date,false,day())
   assert.equal(autoDecision(hold,date,true),false)
   assert.equal(autoDecision(JSON.parse(JSON.stringify(hold)),next,true),false)
@@ -207,10 +199,10 @@ test('AUTO defaults only at open, manual hold survives restart and next day',()=
   const off=autoChoice(date,false,{date,trade:{bought:65}})
   assert.equal(autoDecision(off,date,true),false)
   assert.equal(autoDecision(off,next,false),false)
-  assert.equal(autoDecision(off,next,true),true)
+  assert.equal(autoDecision(off,next,true),false)
 })
 function mock() {
-  let ms=at('09:15'), net=0, state=day(), engine
+  let ms=at('09:15'), net=0, state={...day(),expiryDay:false}, engine
   const orders=[]
   const io={now:()=>ms,log:noop,save:noop,freeze:1755,connected:()=>true,enabled:()=>true,occupied:()=>false,
     tag:()=>String(orders.length+1),closed:noop,cancel:noop,
@@ -411,11 +403,12 @@ test('HOLD persists and ignores locks until CE entry touch, without reversal',as
   const m=await active()
   quote(m,115)
   await m.tick('09:16:03',25070)
+  await m.e.premium(150)
   assert.equal(await m.e.setHold(m.s.trade,true,false),true)
   m.restart()
   await m.tick('09:17',25150)
   await m.tick('09:17:01',25020)
-  assert.equal(m.s.trade.stage,1)
+  assert.equal(m.s.trade.lockedPct,5)
   assert.equal(m.orders.length,1)
   await m.tick('09:17:02',25015)
   assert.equal(m.s.exit.reason,'hold_entry')
@@ -428,6 +421,7 @@ test('LEAVE requires profit and restores previous lock',async()=>{
   const m=await active()
   quote(m,121)
   await m.tick('09:16:03',25070)
+  await m.e.premium(150)
   assert.equal(await m.e.setHold(m.s.trade,true,true),true)
   quote(m,120)
   assert.equal(await m.e.setHold(m.s.trade,false,true),false)
@@ -435,7 +429,7 @@ test('LEAVE requires profit and restores previous lock',async()=>{
   quote(m,122)
   assert.equal(await m.e.setHold(m.s.trade,false,true),true)
   assert.equal(m.orders.length,1)
-  await m.tick('09:17',25040)
+  await m.e.premium(105)
   assert.equal(m.s.exit.reason,'lock_profit')
 })
 test('manual PE returns to entry, SELL and EOD override HOLD',async()=>{
@@ -504,17 +498,14 @@ function kiteStop(m) {
   m.orders.push(o)
   return o
 }
-test('Kite stop suppresses initial breach, cancellation uses current spot',async()=>{
+test('Kite stop cancellation preserves first index breach even after recovery',async()=>{
   const m=await active(), o=kiteStop(m)
   await m.tick('09:17',24980)
-  assert.equal(m.s.status,'active')
-  assert.equal(m.s.trade.kiteStopId,o.order_id)
+  assert.equal(m.s.status,'closing')
+  assert.equal(m.s.exit.cancelStop.id,o.order_id)
   await m.tick('09:17:02',25015)
   o.status='CANCELLED'
   await m.beat('09:17:03')
-  assert.equal(m.orders.length,2)
-  assert.equal(m.s.trade.kiteStopId,undefined)
-  await m.tick('09:17:04',24980)
   assert.equal(m.orders.length,3)
   assert.equal(m.s.exit.reason,'sl')
 })
@@ -547,9 +538,9 @@ test('profit lock cancels only once and needs explicit zero-fill confirmation',a
   const m=await active(), o=kiteStop(m), cancelled=[]
   m.io.cancel=x=>cancelled.push(x.order_id)
   await m.beat('09:17')
-  await m.tick('09:17:01',25070)
-  assert.equal(m.s.trade.stage,1)
-  await m.tick('09:17:02',25040)
+  await m.e.premium(150)
+  assert.equal(m.s.trade.lockedPct,5)
+  await m.e.premium(105)
   assert.equal(m.s.exit.reason,'lock_profit')
   await m.beat('09:17:03')
   assert.deepEqual(cancelled,['manual'])
@@ -565,8 +556,8 @@ test('profit lock cancels only once and needs explicit zero-fill confirmation',a
 test('Kite fill during cancellation closes externally without a second sell',async()=>{
   const m=await active()
   kiteStop(m)
-  await m.tick('09:17',25070)
-  await m.tick('09:17:02',25040)
+  await m.e.premium(150)
+  await m.e.premium(105)
   m.fill()
   await m.beat('09:17:04')
   assert.equal(m.orders.length,2)
@@ -578,8 +569,8 @@ test('partial or triggered stop is never automatically cancelled',async()=>{
     Object.assign(kiteStop(m),change)
     let count=0
     m.io.cancel=()=>count++
-    await m.tick('09:17',25070)
-    await m.tick('09:17:02',25040)
+    await m.e.premium(150)
+    await m.e.premium(105)
     assert.equal(count,0)
     assert.match(m.s.fault,/GTT/)
     assert.equal(m.orders.length,2)
@@ -610,10 +601,11 @@ test('cancel outstanding buy once at cutoff',async()=>{
   assert.equal(count,1)
   assert.ok(m.s.pending)
 })
-test('SL time, not settlement, sets the counter',async()=>{
+test('SL fill time sets the counter even when reconciliation crosses noon',async()=>{
   const m=await active()
   await m.tick('11:59:59',24980)
   m.fill(65,'COMPLETE',90)
+  m.orders.at(-1).exchange_update_timestamp=date+' 11:59:59'
   await m.beat('12:00:03')
   assert.equal(m.s.slCountPreNoon,1)
   assert.equal(m.s.slCountPostNoon,0)
@@ -644,10 +636,10 @@ test('first central level remains after cutoff even without a trade',()=>{
 })
 test('spot SL and profit lock survive restart',async()=>{
   const m=await active()
-  await m.tick('09:18',25120)
+  await m.e.premium(200)
   m.restart()
-  assert.equal(m.s.trade.stage,2)
-  await m.tick('09:19',25072)
+  assert.equal(m.s.trade.lockedPct,50)
+  await m.e.premium(150)
   m.fill(65,'COMPLETE',110)
   await m.beat('09:19:02')
   assert.equal(m.s.slCount,0)
@@ -663,6 +655,93 @@ test('exit retries stop at configured cap',async()=>{
   assert.equal(m.orders.length,4)
   assert.match(m.s.fault,/retry limit/)
   assert.equal(m.s.slCount,0)
+})
+
+for(const [time,normal,expiry] of [
+  ['09:19:59',true,true],['09:20:00',false,true],['11:59:59',false,true],
+  ['12:00:00',true,true],['13:29:59',true,true],['13:30:00',false,false]
+]) test('fresh breakout '+time,()=>{
+  for(const expiryDay of [false,true]) assert.equal(!!signal({...day(),expiryDay},time),expiryDay?expiry:normal)
+})
+test('restricted breakout cannot fire at noon without a fresh crossing',()=>{
+  const s={...day(),expiryDay:false}
+  assert.equal(signal(s,'11:59:59'),undefined)
+  assert.equal(spot(s,'12:00',25040),undefined)
+  spot(s,'12:01',25000)
+  assert.equal(spot(s,'12:02',25035).type,'CE')
+})
+test('one additional trade reserves a single allowance and ends the session',async()=>{
+  const m=await active()
+  await m.e.premium(400)
+  await m.e.premium(300)
+  m.fill(65,'COMPLETE',295)
+  await m.beat('09:17')
+  assert.ok(m.e.view().extra)
+  await m.tick('09:17:01',25018)
+  assert.equal(m.orders.length,2)
+  await m.tick('09:17:02',25000)
+  await m.tick('09:17:03',25015)
+  m.fill()
+  await m.beat('09:17:05')
+  assert.equal(m.s.slCountPreNoon,1)
+  await m.tick('09:18',24980)
+  m.fill(65,'COMPLETE',80)
+  await m.beat('09:18:02')
+  assert.ok(m.s.dayDone)
+  assert.equal(m.s.slCountPreNoon,1)
+  assert.equal(m.orders.length,4)
+})
+test('profitable morning cannot resume at noon',()=>{
+  const s={...day(),expiryDay:false}
+  s.trade=signal(s)
+  s.exit={reason:'lock_profit',at:at('09:17')}
+  finish(s,at('09:17'),20,110,noop)
+  spot(s,'09:20',25000)
+  assert.ok(s.dayDone)
+  assert.equal(spot(s,'12:00',25040),undefined)
+})
+test('holiday shifted Monday contract and nearest available strike',()=>{
+  const rows=[[date,24950],[date,25050],['2026-12-29',25000]].map(([expiry,strike])=>({expiry,strike,type:'PE',name:'NIFTY'}))
+  assert.equal(nearestOption(rows,date,'PE',25002),rows[1])
+  assert.equal(nearestOption(rows,'2026-12-23','PE',25002),rows[2])
+})
+test('capital rises and falls, charges and quantity cap',()=>{
+  for(let n=1;n<=28;n++){
+    assert.equal(calculateLots(n*50000),Math.min(27,n+1))
+    assert.equal(calculateLots(n*50000-1),Math.min(27,n))
+  }
+  assert.throws(()=>planPurchase(30000,500,60,1755,()=>1))
+  assert.throws(()=>planPurchase(1300000,10,70,1755,()=>1))
+  assert.deepEqual(planPurchase(30000,100,60,1755,()=>50),{lots:1,qty:60})
+})
+test('day low remains available after blocked high breakout',()=>{
+  const s={...fallback(),expiryDay:false}
+  assert.equal(spot(s,'11:45',24955),undefined)
+  spot(s,'11:59',24910)
+  const t=spot(s,'12:00',24870)
+  assert.equal(t.reference.name,'Day low')
+  assert.equal(t.type,'PE')
+})
+test('mandatory exit waits for cancellation of matching broker stop',async()=>{
+  const m=await active(), stop=kiteStop(m)
+  await m.beat('15:15')
+  assert.equal(m.s.exit.cancelStop.id,stop.order_id)
+  stop.status='CANCELLED'
+  await m.beat('15:15:02')
+  assert.equal(m.orders.at(-1).transaction_type,'SELL')
+})
+test('wick reported in full packet selects level without close confirmation',()=>{
+  const s=day()
+  observe(s,{at:at('09:15'),open:24950,price:24995,high:25000,low:24950},noop,true)
+  assert.equal(s.touchedLevel.name,'PDH')
+})
+test('stop filled after noon uses afternoon quota',async()=>{
+  const m=await active()
+  await m.tick('11:59:59',24980)
+  m.fill(65,'COMPLETE',90)
+  m.orders.at(-1).exchange_update_timestamp=date+' 12:00:01'
+  await m.beat('12:00:03')
+  assert.equal(m.s.slCountPostNoon,1)
 })
 
 test('late start with unknown touch order is blocked',()=>{

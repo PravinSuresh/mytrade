@@ -1,6 +1,6 @@
 import { sessionTrades } from './strategies/sessionTrades.js'
-﻿import { validLots, sizeATM, marginLots } from './strategies/lotSizing.js'
-import { targetModeConfig as ch, dailyLevels, newDay, since, clock, dateIST, ist } from './strategies/ch.js'
+﻿import { validLots, sizeATM } from './strategies/lotSizing.js'
+import { targetModeConfig as ch, nearestOption, planPurchase, dailyLevels, newDay, since, clock, dateIST, ist } from './strategies/ch.js'
 import { controller, entryEnabled, autoChoice, autoDecision, holdMetrics } from './strategies/chExecution.js'
 import dns from 'dns'
 dns.setDefaultResultOrder('ipv4first')
@@ -1753,7 +1753,7 @@ async function getNfoInstruments() {
   const lines = csv.trim().split('\n')
   const h = lines[0].split(',')
   const fi = n => h.indexOf(n)
-  const cols = { token: fi('instrument_token'), sym: fi('tradingsymbol'), name: fi('name'), expiry: fi('expiry'), strike: fi('strike'), type: fi('instrument_type'), lot: fi('lot_size') }
+  const cols = { token: fi('instrument_token'), sym: fi('tradingsymbol'), name: fi('name'), expiry: fi('expiry'), strike: fi('strike'), type: fi('instrument_type'), lot: fi('lot_size'), tick:fi('tick_size') }
   const unq = s => (s || '').replace(/^"|"$/g, '').trim()  // strip CSV quotes
   const out = []
   let archiveChanged = false
@@ -1766,7 +1766,7 @@ async function getNfoInstruments() {
     const expiry        = unq(p[cols.expiry])
     const strike        = parseFloat(p[cols.strike])
     const token         = parseInt(p[cols.token])
-    out.push({ token, tradingsymbol, name, expiry, strike, type: t, lotSize: parseInt(p[cols.lot]) || 1 })
+    out.push({ token, tradingsymbol, name, expiry, strike, type: t, lotSize: parseInt(p[cols.lot]) || 1, contractLot:Number(p[cols.lot]), tickSize:Number(p[cols.tick]) })
     // Archive NIFTY option tokens so they remain available after expiry
     if (name === 'NIFTY' && token && tradingsymbol && !_nfoArchive[tradingsymbol]) {
       _nfoArchive[tradingsymbol] = { token, expiry, strike, type: t }
@@ -1808,7 +1808,7 @@ function buildOptionsInfo(instruments, underlying, ltp) {
 // Allow existing sell and non-NIFTY actions, never a competing NIFTY option entry.
 function guardManual(req,res,next) {
   if (String(req.body.transaction_type).toUpperCase() === 'BUY' && niftyOption(req.body))
-    return res.status(409).json({error:'NIFTY entries are managed by C-H'})
+    return res.status(409).json({error:'NIFTY entries are managed by Scenario H'})
   next()
 }
 app.post('/api/orders/place', guardManual, async (req, res) => {
@@ -4686,7 +4686,7 @@ let _pdhlLiveState = {
   dayHLFinalNear:       null,  // { side:'high'|'low', level } — LTP entered 20-pt near-zone of DayH/L
   customTriggerLevel:   null,  // user-set NIFTY index level to watch (number | null)
   customTriggerUsed:    false, // true once first trade fires from this level (day lock)
-  targetMode: true, // C-H
+  targetMode: true, // Scenario H
   tm2ndSlCumulPct:        null,   // cumulative P&L % (fraction) at moment 2nd normal-phase SL exits
   tmLossLockFloor:        null,   // active lock floor as fraction of initialCapital (e.g. -0.25); null = not armed
   tmLossLockSlSuppressed: false,  // true = index SL replaced by lock floor check on the final trade
@@ -5006,6 +5006,8 @@ async function brokerBook() {
 function makeCH(s,paper,saveOverride) {
   const file = paper ? TM_PAPER_DAY_STATE_FILE : TM_DAY_STATE_FILE
   const log = (event,fields) => auditCH(event,{paper,...fields})
+  if (!paper && !saveOverride && !s.trade) s.availableCapital=null
+  if (s.trade?.token) liveFeed.subscribeToken(s.trade.token)
   const enabled = () => entryEnabled(paper, _pdhlLiveState,
     paper || _weeklyState.weekStartDate === getWednesdayIST(s.date))
   return controller(s,{
@@ -5019,21 +5021,35 @@ function makeCH(s,paper,saveOverride) {
       fs.writeFileSync(file+'.tmp',JSON.stringify(state))
       fs.renameSync(file+'.tmp',file)
     },
+    subscribe:t=>liveFeed.subscribeToken(t.token),
+    release(t) {
+      if (t?.token && ![_tmState.trade,_tmPaperState.trade,_activeOptToken].some(p=>p?.token===t.token))
+        liveFeed.unsubscribeToken(t.token)
+    },
+    premium:t=>liveFeed.getTickAge(t.token)<=ch.maxTickAgeMs ? liveFeed.getLtp(t.token) : null,
+    paper, charges:saveOverride ? undefined : scenarioCharges,
     async prepare(t) {
-      // A live order is sized only after pricing and a fresh margin check.
-      const provisionalLots = paper ? selectedLots : 1
-      const info = await pdhlGetOptionInfo(t.entrySpot,t.type,0,0,provisionalLots,AbortSignal.timeout(ch.orderTimeoutMs))
-      if (!info) return null
-      const expiry = info.expiry === s.date
-      const lotSize = Number(info.lotSize)
-      return {symbol:info.symbol,strike:info.strike,lots:provisionalLots,lotSize,qty:provisionalLots*lotSize,
-        expiry,product:expiry?'NRML':'MIS'}
+      const i = nearestOption(await getNfoInstruments(),s.date,t.type,t.entrySpot)
+      if (!i || i.expiry!==s.expiryDate || !(i.contractLot>0 && i.tickSize>0 && i.token)) return null
+      return {symbol:i.tradingsymbol,strike:i.strike,token:i.token,lotSize:i.contractLot,tickSize:i.tickSize,
+        lots:1,qty:i.contractLot,expiryDate:i.expiry,expiry:s.expiryDay,product:s.expiryDay?'NRML':'MIS'}
     },
     async price(t,side) {
       const signal = AbortSignal.timeout(ch.orderTimeoutMs)
-      const price = paper ? await pdhlGetOptLtp(t.symbol,signal) : await protectedLimitPrice('NFO',t.symbol,side,signal)
-      if (side === 'BUY') await sizeEntry(t,price,paper)
-      if (paper && !(price > 0)) throw Error('Paper premium unavailable')
+      if (side==='SELL') {
+        if (!paper) return protectedLimitPrice('NFO',t.symbol,side,signal)
+        const price=await pdhlGetOptLtp(t.symbol,signal)
+        if (!(price>0)) throw Error('Missing exit premium')
+        return price
+      }
+      const key='NFO:'+t.symbol
+      const quote=(await kiteGet('/quote?i='+encodeURIComponent(key),signal)).data?.[key]
+      const timestamp=Date.parse(String(quote?.timestamp).replace(' ','T')+'+05:30')
+      if (!(quote?.last_price>0 && Math.abs(Date.now()-timestamp)<=ch.maxTickAgeMs)) throw Error('Missing or stale option quote')
+      const price=paper ? quote.last_price :
+        Number((Math.ceil(quote.last_price*(1+MARKET_PROTECTION_PCT)/t.tickSize)*t.tickSize).toFixed(2))
+      if (!paper) s.availableCapital=realisedCash((await kiteGet('/user/margins',signal)).data?.equity)
+      Object.assign(t,planPurchase(s.availableCapital,price,t.lotSize,OPT_FREEZE,scenarioCharges))
       return price
     },
     async snapshot(t) {
@@ -5041,13 +5057,13 @@ function makeCH(s,paper,saveOverride) {
       const p = s.pending
       const quantity = t.confirmedQty + (!p ? 0 : p.side==='BUY' ? p.qty : -p.qty)
       const key = {tradingsymbol:t.symbol,product:t.product}
-      const last_price = t.expiry && quantity > 0 && !s.exit && !t.held
+      const last_price = quantity > 0 && !s.exit && !t.held
         ? await pdhlGetOptLtp(t.symbol,AbortSignal.timeout(1000)) : null
       return {positions:[{...key,quantity,last_price}],orders:!p ? [] : [{...key,order_id:p.tag,tag:p.tag,
         transaction_type:p.side,status:'COMPLETE',quantity:p.qty,filled_quantity:p.qty,average_price:p.paperPrice}]}
     },
     async send(t,side,quantity,price,tag) {
-      if (paper) { s.pending.paperPrice = price; return tag }
+      if (paper) return tag
       const params = {exchange:'NFO',tradingsymbol:t.symbol,product:t.product,validity:'DAY',
         transaction_type:side,quantity,tag,order_type:price ? 'LIMIT' : 'MARKET',...(price ? {price} : {})}
       const resp = await fetch('https://api.kite.trade/orders/regular',{
@@ -5066,7 +5082,7 @@ function makeCH(s,paper,saveOverride) {
     closed(t,exit) {
       if (paper) return
       _weeklyState.weekChargesAccum = (_weeklyState.weekChargesAccum ?? 0) +
-        computeTradeCharges(t.entryPremium,exit,t.bought/(t.lotSize || OPT_LOT))
+        scenarioCharges(t.entryPremium,exit,t.bought)
       saveWeeklyState()
       bustFundsCache()
       bustDayActivityCache()
@@ -5114,17 +5130,10 @@ function setAuto(choice) {
   }
 }
 
-function syncAuto(date, tick) {
+function syncAuto(date) {
   if (autoDate !== date) {
     autoDate = date
-    _pdhlLiveState.enabled = autoDecision(autoSaved,date,false)
-  }
-  if (!tick || autoSaved?.date === date || !autoDecision(autoSaved,date,true)) return
-  const now = Date.now()
-  if (Number.isFinite(tick.at) && dateIST(tick.at) === date && Math.abs(now-tick.at) <= ch.maxTickAgeMs &&
-      clock(tick.at) >= ch.marketOpenTime && clock(tick.at) < ch.openingStrategyEndTime &&
-      clock(now) >= ch.marketOpenTime && clock(now) < ch.openingStrategyEndTime) {
-    setAuto({date,enabled:true,hold:false})
+    _pdhlLiveState.enabled = autoDecision(autoSaved,date)
   }
 }
 
@@ -5139,11 +5148,13 @@ function ensureCH(date) {
     paperCH = makeCH(_tmPaperState,true)
   }
   if (loadingLevels || Date.now()<retryLevelsAt ||
-      [_tmState,_tmPaperState].every(s=>s.levels.length || s.invalid || s.date !== date)) return
-  loadingLevels = fetchNiftyDailyCandles(date).then(candles=>{
-    const levels = dailyLevels(date,candles)
+      [_tmState,_tmPaperState].every(s=>(s.levels.length && s.expiryDate) || s.invalid || s.date !== date)) return
+  loadingLevels = Promise.all([fetchNiftyDailyCandles(date),getNfoInstruments()]).then(([candles,contracts])=>{
+    const option=nearestOption(contracts,date,'CE',1)
+    if (!option?.contractLot) throw Error('Missing NIFTY contracts')
+    const levels = {...dailyLevels(date,candles),expiryDate:option.expiry,expiryDay:option.expiry===date,lotSize:option.contractLot}
     for (const state of [_tmState,_tmPaperState]) {
-      if (!state.invalid && state.date===date && !state.levels.length) Object.assign(state,levels)
+      if (!state.invalid && state.date===date && (!state.levels.length || !state.expiryDate)) Object.assign(state,levels)
     }
     auditCH('daily levels validated',levels)
   }).catch(()=>{retryLevelsAt=Date.now()+30000; auditCH('daily levels unavailable')})
@@ -5154,7 +5165,6 @@ function driveCH(tick) {
   const date = dateIST(Date.now())
   if (!getAccessToken()) return
   ensureCH(date)
-  syncAuto(date,tick)
   try { manualDay(date) } catch { auditCH('manual state unreadable') }
   for (const t of _manualTrades) {
     if (!t.state?.trade || !(t.state.trade.held || t.state.exit || t.state.pending)) continue
@@ -5175,6 +5185,14 @@ function driveCH(tick) {
 }
 
 liveFeed.onSpot(tick => driveCH(tick))
+liveFeed.onOption((token,price)=>{
+  for (const [state,engine] of [[_tmState,liveCH],[_tmPaperState,paperCH]]) {
+    if (engine && !state.invalid && state.trade?.token===token) {
+      try { engine.premium(price)?.catch(()=>auditCH('premium worker error')) }
+      catch { auditCH('premium state error') }
+    }
+  }
+})
 // Independent of REST polling and price changes, including when AUTO is switched off.
 setInterval(()=>{
   const time = clock(Date.now())
@@ -6151,6 +6169,15 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
       if (_wsN != null && liveFeed.getTickAge(liveFeed.NIFTY_INDEX_TOKEN) < 5000) niftyLtp = _wsN
     }
     if (niftyLtp) _lastNiftyLtp = niftyLtp
+    // Use a timestamped REST quote for protection only during a ticker outage.
+    const backup = niftyR.value?.data?.['NSE:NIFTY 50']
+    if (backup?.last_price && liveFeed.getTickAge(liveFeed.NIFTY_INDEX_TOKEN)>ch.maxTickAgeMs) {
+      const at=Date.parse(String(backup.timestamp).replace(' ','T')+'+05:30')
+      for (const [state,engine] of [[_tmState,liveCH],[_tmPaperState,paperCH]]) {
+        if (state.trade && !state.invalid)
+          engine.tick({at,price:backup.last_price,backup:true})?.catch(()=>auditCH('backup spot error'))
+      }
+    }
 
     // After 4:00 PM: extra levels + historical nearest-level detection for next day.
     if ((nextDayPdh != null || nextDayPdl != null) && niftyLtp != null) {
@@ -6234,6 +6261,10 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
       const avl = eq?.available || {}
       const c   = Number(avl.live_balance ?? avl.cash ?? 0)
       const col = parseFloat(avl.collateral || 0)
+      if (!_tmState.trade) {
+        try { _tmState.availableCapital=realisedCash(eq) }
+        catch { _tmState.availableCapital=null }
+      }
       funds = {
         cash:      c,
         collateral: col,
@@ -7294,7 +7325,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
     }
     // ── End ATM Momentum Strategy ─────────────────────────────────────
 
-    // C-H observes spot updates directly. Polling only reads its state.
+    // Scenario H observes spot updates directly.
     // ── Manual Trade Management (Target Mode) ────────────────────────────
     // Detects manual NIFTY option positions and applies zone or far-mode rules.
     // Detection requires AUTO on; monitoring runs regardless of AUTO state.
@@ -8074,19 +8105,15 @@ function availableMargin(eq) {
   return Number(av.live_balance ?? av.cash) + Number(av.collateral ?? 0)
 }
 
-// Recheck the actual ATM direction and protected purchase price at each
-// entry (including reversals). An exit must never depend on free margin.
-async function sizeEntry(t, price, paper) {
-  if (t.confirmedQty) throw Error('Unexpected additional purchase')
-  const funds = await kiteGet('/user/margins', AbortSignal.timeout(ch.orderTimeoutMs))
-  const available = availableMargin(funds.data?.equity)
-  const requested = paper ? selectedLots : marginLots(available)
-  const plan = sizeATM(requested, price, t.lotSize, available, t.expiry, _weeklyState.weekProtectionActive)
-  if (plan.qty > OPT_FREEZE) throw Error('Quantity above single-order limit')
-  auditCH('ATM sizing',{paper,type:t.type,requested,lots:plan.lots,reason:plan.reason})
-  if (!plan.affordable) throw Error('Insufficient margin')
-  t.lots = plan.lots
-  t.qty = plan.qty
+function scenarioCharges(entry,exit,qty) {
+  return computeTradeCharges(entry,exit,qty/OPT_LOT)
+}
+
+function realisedCash(eq) {
+  const cash=Number(eq?.available?.cash)
+  const balance=Number(eq?.available?.live_balance)
+  if (!Number.isFinite(cash) || !Number.isFinite(balance)) throw Error('Missing cash balance')
+  return Math.min(cash,balance)
 }
 
 
@@ -8181,10 +8208,18 @@ app.post('/api/live/lots', async (req,res) => {
   } catch { res.status(500).json({error:'Unable to save lot selection'}) }
 })
 
+app.post('/api/live/scenario-paper-close', async (req,res) => {
+  ensureCH(dateIST(Date.now()))
+  if (!req.body?.tradeId || _tmPaperState.trade?.tradeId!==req.body.tradeId || _tmPaperState.invalid)
+    return res.status(409).json({error:'Paper trade changed or unavailable'})
+  await paperCH.manual()
+  res.json({status:_tmPaperState.status})
+})
+
 app.post('/api/live/pdhl-enable', (req,res) => {
   const {enabled} = req.body ?? {}
   if (typeof enabled !== 'boolean' || req.body.targetMode === false)
-    return res.status(400).json({error:'Only C-H AUTO can be changed'})
+    return res.status(400).json({error:'Only Scenario H AUTO can be changed'})
   if (enabled && !getAccessToken()) return res.status(401).json({error:'Connect Zerodha first'})
   const date = dateIST(Date.now())
   syncAuto(date)

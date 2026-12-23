@@ -1,4 +1,4 @@
-import {targetModeConfig as c, clock, dateIST, advance, blocked, observe, finish, protect, applyExpiryStop, protectPremium} from './ch.js'
+import {targetModeConfig as c, clock, dateIST, advance, blocked, observe, finish, protect, windowInfo, calculateLots, protectPremium} from './ch.js'
 
 const terminal = o => ['COMPLETE','REJECTED','CANCELLED'].includes(o.status)
 const conflict = 'Broker position or orders require review'
@@ -26,16 +26,14 @@ function pendingStop(o,t,net) {
 
 // Each controller owns one trade. Price observation is synchronous, including while
 // a broker call is outstanding. Only the serialized worker may submit an order.
-// Browser visits never enable trading. Only an opening exchange tick or a manual choice can.
-export function autoDecision(saved, date, opening) {
-  if (saved?.hold === true) return false
-  if (saved?.date === date) return saved.enabled === true
-  return opening === true
+// Require an explicit Scenario H opt-in for this session.
+export function autoDecision(saved, date) {
+  return saved?.strategy === c.strategy && saved.date === date && saved.enabled === true && !saved.hold
 }
 
 export function autoChoice(date, enabled, state) {
   const traded = state.date === date && (state.trade?.bought > 0 || state.tradeHistory?.length > 0)
-  return {date, enabled, hold: !enabled && !traded}
+  return {strategy:c.strategy,date, enabled, hold: !enabled && !traded}
 }
 
 export function entryEnabled(paper, live, weeklyReady) {
@@ -51,11 +49,11 @@ export function controller(s, io) {
     catch { s.fault = 'State write failed'; log('state failure'); throw Error(s.fault) }
   }
   function fresh() {
-    return s.lastTick && now() - s.lastTick <= c.maxTickAgeMs && io.connected()
+    return s.lastTick && !s.backupSpot && now() - s.lastTick <= c.maxTickAgeMs && io.connected()
   }
   function allowed(t) {
     const time = clock(now())
-    return io.enabled() && fresh() && !s.fault && !s.dayDone && dateIST(now()) === s.date &&
+    return windowInfo(s,time).window && (!t.additional || windowInfo(s,time).extra) && io.enabled() && fresh() && !s.fault && !s.dayDone && dateIST(now()) === s.date &&
       time < c.lastEntryTime && time >= c.marketOpenTime &&
       t.opening === (time < c.openingStrategyEndTime) &&
       (clock(t.at) < c.afternoonSessionStart) === (time < c.afternoonSessionStart) &&
@@ -68,12 +66,14 @@ export function controller(s, io) {
     persist()
   }
   function drop(reason) {
+    const cancelled=s.trade
     s.trade = s.pending = s.exit = null
     s.armed = false
     s.status = s.dayDone ? 'done' : 'idle'
     s.notice = reason
     log('entry cancelled',{reason})
     persist()
+    io.release?.(cancelled)
   }
   function start(t) {
     if (!allowed(t) || s.trade || s.status !== 'idle') return
@@ -108,17 +108,17 @@ export function controller(s, io) {
         log('level selection blocked',{reason:s.fault})
         persist()
       }
-      const before = s.phase + String(s.fallback)
+      const before = s.phase + String(s.fallback) + s.status
       advance(s,clock(now()),log)
-      if (before !== s.phase + String(s.fallback)) persist()
+      if (before !== s.phase + String(s.fallback) + s.status) persist()
     }
   }
   function tick(t) {
     if (!Number.isFinite(t.at) || !(t.price > 0) || now()-t.at > c.maxTickAgeMs || t.at-now() > 1000 || t.at < s.lastTick) return
     if (s.lastTick === t.at && t.price === s.spot) return
     if (clock(now()) >= c.squareOffTime) return heartbeat()
-    const action = observe(s,t,log,io.enabled() && !io.occupied())
-    if (action?.reason === 'sl' && s.trade?.kiteStopId) return pump()
+    s.backupSpot=!!t.backup
+    const action = observe(s,t,log,!t.backup && io.enabled() && !io.occupied())
     if (action?.reason) requestExit(action.reason,action.at,action.price)
     else if (action) start(action)
     persist()
@@ -126,7 +126,12 @@ export function controller(s, io) {
   }
 
   async function submit(t, side, quantity) {
-    const price = await io.price(t,side)
+    let price
+    try { price = await io.price(t,side) }
+    catch (error) {
+      if (side==='BUY' && !t.confirmedQty) return drop(error.message)
+      throw error
+    }
     if (s.trade !== t || s.pending) return
     if (side === 'BUY' && (!allowed(t) || s.exit)) {
       if (!t.confirmedQty) drop('Signal expired or disabled')
@@ -137,6 +142,7 @@ export function controller(s, io) {
     if (!(qty > 0)) return fail(conflict)
     const tag = io.tag()
     s.pending = {tag,side,qty,at:now()}
+    if (io.paper) s.pending.paperPrice=price
     if (side === 'BUY') s.status = 'pending_fill'
     else t.attempts = (t.attempts || 0) + 1
     persist() // Write ahead of the network call. Unknown outcomes are never resubmitted.
@@ -162,7 +168,7 @@ export function controller(s, io) {
       const info = await io.prepare(t)
       if (!info?.symbol || !Number.isSafeInteger(info.qty) || info.qty <= 0) return drop('No instrument')
       Object.assign(t,info)
-      applyExpiryStop(t)
+      io.subscribe?.(t)
       persist()
     }
     const {positions,orders,protectedSymbols=[]} = await io.snapshot(t)
@@ -186,7 +192,7 @@ export function controller(s, io) {
           o.quantity !== p.qty || !Number.isInteger(o.filled_quantity) || o.filled_quantity < 0 || o.filled_quantity > p.qty)
         return fail(conflict)
       if (!terminal(o)) {
-        const urgent = p.side === 'BUY' && (s.exit || clock(now()) >= c.lastEntryTime || !io.enabled())
+        const urgent = p.side === 'BUY' && (s.exit || !windowInfo(s,clock(now())).window || t.opening && clock(now())>=c.openingStrategyEndTime || !io.enabled())
         if (!p.cancel && (urgent || now()-p.at >= c.orderTimeoutMs)) {
           p.cancel = true
           persist()
@@ -204,12 +210,26 @@ export function controller(s, io) {
       }
       if (p.side === 'BUY') {
         if (!net) return drop('Entry rejected or cancelled')
+        t.orderId=o.order_id
         t.entryPremium = ((t.entryPremium || 0)*t.confirmedQty + n*(o.average_price || 0))/net
+        if (t.additional && !s.additionalUsed) {
+          s.additionalUsed=true
+          s.slCountPreNoon++
+          s.slCount++
+        }
         t.bought = net
+        t.peakPremium=t.currentPremium=t.entryPremium
+        t.highestPct=t.profitPct=0
+        if (t.lotSize) t.lots=net/t.lotSize
         t.capital = Math.round(net*t.entryPremium)
         s.dayCapital ??= t.capital
         if (n < p.qty) t.qty = net
       } else {
+        if (n && s.exit) {
+          const timestamp=o.exchange_update_timestamp || o.exchange_timestamp
+          const filledAt=Date.parse(String(timestamp).replace(' ','T')+'+05:30')
+          s.exit.filledAt=Number.isFinite(filledAt) ? filledAt : io.paper ? p.at : now()
+        }
         t.soldValue = (t.soldValue || 0) + n*(o.average_price || 0)
         if (n === p.qty) t.attempts = 0
       }
@@ -223,10 +243,11 @@ export function controller(s, io) {
     if (net !== t.confirmedQty) {
       if (!matching.length && t.confirmedQty) return fail('Missing broker position. Check broker')
       if (!net && t.confirmedQty && !outstanding.some(o=>o.tradingsymbol===t.symbol)) {
-        // External closure cannot safely be attributed to a C-H stop.
+        // External closure cannot safely be attributed to a strategy stop.
         s.exit = {reason:'external close',at:now(),price:s.spot}
         finish(s,now(),null,null,log)
         persist()
+        io.release?.(t)
         return
       }
       return fail(conflict)
@@ -234,9 +255,12 @@ export function controller(s, io) {
     if (t.bought && !net) {
       if (outstanding.some(o=>o.tradingsymbol===t.symbol)) return fail(conflict)
       const exitPrem = t.soldValue/t.bought
-      const pnl = Math.round(t.soldValue - t.entryPremium*t.bought)
+      t.charges = io.charges?.(t.entryPremium,exitPrem,t.bought) ?? 0
+      const pnl = Number((t.soldValue - t.entryPremium*t.bought - t.charges).toFixed(2))
+      if (Number.isFinite(s.availableCapital)) s.availableCapital = Number((s.availableCapital+pnl).toFixed(2))
       const reversal = finish(s,now(),pnl,exitPrem,log)
       persist()
+      io.release?.(t)
       io.closed(t,exitPrem)
       if (reversal && allowed(reversal)) { start(reversal); return reconcile() }
       return
@@ -278,7 +302,7 @@ export function controller(s, io) {
       if (s.fault === unknownStop) { s.fault = null; persist() }
       // Keep the ID through trigger, modification and cancellation transitions.
       if (!terminal(previous) && !stop) return fail(orderConflict)
-      if (s.fault === orderConflict && !s.exit) { s.fault = null; persist() }
+      if (s.fault === orderConflict && !gtt && (!same.length || stop)) { s.fault = null; persist() }
     }
     // A successful DELETE only acknowledges the request. Recheck both books before selling.
     if (s.exit?.cancelStop) {
@@ -292,34 +316,31 @@ export function controller(s, io) {
       if (s.fault === 'Kite stop cancellation unconfirmed. Check broker') s.fault = null
       persist()
     }
-    if (t.expiry && !t.held && !t.manualPosition && !s.exit && net > 0 && net === t.qty) {
-      const price = matching[0]?.last_price
+    if (!t.held && !t.manualPosition && !s.exit && net > 0 && net === t.qty) {
+      const price = io.premium?.(t) ?? matching[0]?.last_price
       const peak = t.peakPremium
       const reason = protectPremium(t,price,log)
       if (reason) requestExit(reason)
       else if (peak !== t.peakPremium) persist()
     }
-    if (stop && (!s.exit || s.exit.reason === 'sl')) {
-      // The first breach can arrive before the first snapshot showing the Kite stop.
-      if (s.exit || t.kiteStopId !== stop.order_id) {
+    if (stop && !s.exit) {
+      if (t.kiteStopId !== stop.order_id) {
         t.kiteStopId = stop.order_id
-        s.exit = null
-        s.status = 'active'
         if (s.fault === orderConflict) s.fault = null
-        log('initial SL paused',{id:t.kiteStopId})
+        log('broker stop detected',{id:t.kiteStopId})
         persist()
       }
       return
     }
     if (t.kiteStopId && !stop) {
       delete t.kiteStopId
-      log('initial SL resumed')
+      log('broker stop removed')
       if (!s.exit && fresh() && protect(t,s.spot,log) === 'sl') requestExit('sl',s.lastTick,s.spot)
       persist()
     }
     if (s.exit) {
       if (!net) return drop('Cancelled before submission')
-      if (stop && (s.exit.reason === 'lock_profit' || t.held)) {
+      if (stop && (!t.manualPosition || t.held)) {
         s.exit.cancelStop = {id:stop.order_id,at:now()}
         persist()
         await io.cancel(stop)
@@ -371,7 +392,8 @@ export function controller(s, io) {
     const time = clock(now())
     const reason = blocked(s,time) || io.unavailable?.() || (!io.enabled() && 'AUTO off') || (!fresh() && 'Waiting for fresh spot') ||
       (io.occupied() && 'Another position or order') || (!s.armed && 'Waiting for level or zone entry')
-    return {...s,blocked:reason || null, morningLeft:Math.max(0,c.maxSLBeforeNoon-s.slCountPreNoon),
+    const lots = Number.isFinite(s.availableCapital) ? calculateLots(s.availableCapital) : null
+    return {...s,...windowInfo(s,time),lots,quantity:lots && s.lotSize ? lots*s.lotSize : null,blocked:reason || null, morningLeft:Math.max(0,c.maxSLBeforeNoon-s.slCountPreNoon),
       afternoonLeft:Math.max(0,c.maxSLAfterNoon-s.slCountPostNoon)}
   }
   async function setHold(t,value,expiry) {
@@ -383,5 +405,13 @@ export function controller(s, io) {
     try { await pump(true); return cmd.applied }
     finally { holdCommand = null }
   }
-  return {tick,heartbeat,manual,view,setHold}
+  function premium(price) {
+    const t=s.trade
+    if (!t?.confirmedQty || s.exit || t.held || t.manualPosition) return
+    const peak=t.peakPremium
+    const reason=protectPremium(t,price,log)
+    if (reason) { requestExit(reason); return pump(true) }
+    if (peak!==t.peakPremium) persist()
+  }
+  return {premium,tick,heartbeat,manual,view,setHold}
 }

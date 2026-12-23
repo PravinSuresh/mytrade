@@ -1,8 +1,8 @@
 import { createPortal } from 'react-dom'
-import { MAX_LOTS, marginLots } from '../../strategies/lotSizing.js'
 import { useState, useRef, useEffect, useMemo } from 'react'
 import { createChart, ColorType, LineStyle } from 'lightweight-charts'
 import './Analysis.css'
+import {tradePnl,summary,formatResult} from '../tradePnl.js'
 
 function getISTNow() { return new Date(Date.now() + 330 * 60000) }
 
@@ -35,9 +35,9 @@ function PaperTrades({paper, readOnly}) {
     : paper.fault || paper.reason || paper.notice || (!active && paper.blocked)
   return <section className="an__live-history" aria-label="Paper trades">
     <div className="an__live-hist-title an__paper-title">
-      <strong>Paper Trades · C-H</strong>
+      <strong>Paper Trades · Scenario H</strong>
       {paper && <><span>ON · {paper.status.replaceAll('_',' ')}</span>
-        <span>Realised {fmtRs(paper.cumulPnl)}</span></>}
+        <span>{active ? 'Open trade' : 'Last trade'} {formatResult(summary({paper}))}</span></>}
     </div>
     {message && <div className="an__trade-note">{message}</div>}
     {rows.length > 0 && <div className="an__trade-scroll">
@@ -49,7 +49,7 @@ function PaperTrades({paper, readOnly}) {
             <td>{t.openedAt}</td><td>{t.symbol ?? t.type}</td><td>{open ? t.confirmedQty : t.bought}</td>
             <td>{premium(t.entryPremium)}</td><td>{premium(t.exitPrem)}</td>
             <td>{fmtLevel(t.entrySpot)} / {t.exitSpot == null ? '—' : fmtLevel(t.exitSpot)}</td>
-            <td>{t.closedAt ?? '—'}</td><td>{fmtRs(t.pnl)}</td>
+            <td>{t.closedAt ?? '—'}</td><td>{formatResult(tradePnl(t,open))}</td>
             <td>{open ? paper.status.replaceAll('_',' ') : t.reason}</td>
           </tr>
         })}</tbody>
@@ -83,15 +83,68 @@ function PositionActions({data,saving,update}) {
   })
 }
 
+function ScenarioPanel({liveData,closeTmTrade,tmCloseLoading,update}) {
+  if (!liveData?.tm) return null
+  const enabled=liveData.enabled
+  const paper = !enabled && !liveData.tm.trade && !liveData.trade && !liveData.controls?.length && !!liveData.paper
+  const tm = paper ? liveData.paper : liveData.tm
+  const t = tm.trade
+  const number = v => v == null ? '—' : v.toLocaleString('en-IN',{maximumFractionDigits:4})
+  const historical = (tm.levels ?? []).filter(l => l.historical)
+  return <div className="an__gg-panel">
+    <div className="an__gg-row">
+      <span className="an__gg-title">Target Mode · {tm.strategy} · {paper ? "Paper" : "Live"}</span>
+      <strong>{tm.status.toUpperCase()}</strong>
+      <span>{tm.phase ?? 'Pre-market'} · {tm.opening ?? 'Awaiting open'}</span>
+      {t && paper && !liveData.readOnly && <button className="an__live-close-btn" disabled={tm.status==='closing'}
+        onClick={()=>update('scenario-paper-close',{tradeId:t.tradeId})}>Close paper trade</button>}
+      {t && !paper && !liveData.controls && <button className="an__live-close-btn" disabled={tmCloseLoading} onClick={closeTmTrade}>
+        {tmCloseLoading ? 'Checking…' : 'Close'}
+      </button>}
+    </div>
+    <div className="an__live-market">
+      {[
+        ['NIFTY',number(tm.spot)],['Open',number(tm.open)],['PDH',number(tm.pdh)],['PDL',number(tm.pdl)],
+        ['Expiry',tm.expiryDate ? (tm.expiryDay?'Expiry day':'Non-expiry')+' · '+tm.expiryDate : 'Waiting'],
+        ['Window IST',tm.window ?? 'Closed'],['Next window IST',tm.next ?? '—'],
+        ['Day high',number(tm.high)],['Day low',number(tm.low)],['Zone armed',tm.armed?'Yes':'No'],
+        ['Additional trade',tm.additionalUsed?'Used':tm.extra?'Eligible':'No'],
+        ['Available capital',fmtRs(tm.availableCapital)],['Calculated lots',number(tm.lots)],['Calculated qty',number(tm.quantity)],
+        [t ? 'Open trade P&L' : 'Last trade P&L',formatResult(t && !paper ? summary(liveData) : tradePnl(t ?? tm.tradeHistory.at(-1),!!t))],
+        ['Active level',tm.touchedLevel ? tm.touchedLevel.name + ' ' + number(tm.touchedLevel.level) : 'Waiting'],
+        ...(tm.zones ?? []).map(z=>[z.name + ' zone',number(z.lower)+' – '+number(z.upper)]),
+        ['Morning SL',tm.slCountPreNoon+' used · '+tm.morningLeft+' left'],
+        ['Afternoon SL',tm.slCountPostNoon+' used · '+tm.afternoonLeft+' left'],
+        ['Entry',tm.blocked || 'Ready for breakout'],['Session',tm.dayDone ? 'Done' : 'Monitoring'],
+        ...(t ? [['Position',t.symbol || t.type],['Quantity',t.confirmedQty],['Entry spot',number(t.entrySpot)],
+          ['Entry premium',number(t.entryPremium)],['Initial SL',number(t.initialSL)],['Current SL',number(t.slLevel)],
+          ['Premium',number(t.currentPremium)],['Peak %',number(t.highestPct)],
+          ['Peak premium',number(t.peakPremium)],['Profit lock',t.lockedPct ? '+'+t.lockedPct+'%' : '—'],
+            ['Premium floor',number(t.premiumFloor)],
+          ['Reason',t.entryReason],['Exit',tm.exit?.reason ?? '—']] : [])
+      ].map(([name,v])=><div className="an__live-mitem" key={name}>
+        <span className="an__live-mlbl">{name}</span><span>{v}</span>
+      </div>)}
+    </div>
+    {(tm.fault || tm.notice || tm.reason) && <div role="status" className="an__live-note">{tm.fault || tm.reason || tm.notice}</div>}
+    <details className="an__live-settings">
+      <summary>Historical untouched levels ({historical.length})</summary>
+      {historical.map(l=><div key={l.level}>{l.date} · {l.side} · {number(l.level)}</div>)}
+    </details>
+    {tm.tradeHistory.slice().reverse().map((h,i)=><div className="an__gg-row" key={i}>
+      {h.openedAt} · {h.symbol} · {h.entryReason} · {number(h.entrySpot)} → {number(h.exitSpot)}
+      {' · '}{h.closedAt} · {h.reason} · {formatResult(tradePnl(h))}
+    </div>)}
+  </div>
+}
+
 function MobileOptions({data, saving, toggle, update, error, controls}) {
   const bot = data?.tm?.trade
   const active = bot ?? data?.trade
   const status = bot ? data.tm.status : data?.status
   const enabled = data?.enabled === true
   const locked = !data?.connected || data.readOnly || saving
-  const pnl = data?.kiteDayPnl
-  const capital = data?.tm?.dayCapital || data?.initialCapital
-  const percent = pnl != null && capital > 0 ? pnl * 100 / capital : null
+  const {label,pnl,percent} = summary(data)
   const rows = [...(data?.tradeHistory ?? [])].reverse()
   if (active) rows.unshift({...active, current:true})
   function sell() {
@@ -110,10 +163,10 @@ function MobileOptions({data, saving, toggle, update, error, controls}) {
       {(error || data?.autoError || data?.tm?.fault) && <div role="alert" className="an__error">
         {error || data.tm?.fault || 'AUTO disabled. Check server storage.'}</div>}
       <PositionActions data={data} saving={saving} update={update}/>
-      {data?.connected && !enabled && !active
+      {data?.connected && !enabled && !active && !data.controls?.length
         ? <PaperTrades paper={data.paper} readOnly={data.readOnly}/>
         : <div className="mob-result">
-          <span>{data?.connected ? 'Today’s P&L' : 'Connect Zerodha to view today’s P&L'}</span>
+          <span>{data?.connected ? label : 'Connect Zerodha to view trade P&L'}</span>
           <div className={pnl > 0 ? 'gain' : pnl < 0 ? 'loss' : ''}>
             <strong>{percent == null ? '—' : (percent > 0 ? '+' : '') + percent.toFixed(2)+'%'}</strong>
             <strong>{fmtRs(pnl)}</strong>
@@ -122,12 +175,13 @@ function MobileOptions({data, saving, toggle, update, error, controls}) {
             {status === 'active' && !data.readOnly && (!bot || !data.controls) && <button className="mob-sell" disabled={locked} onClick={sell}>SELL</button>}
           </>}
         </div>}
+      <ScenarioPanel liveData={data} closeTmTrade={sell} tmCloseLoading={locked} update={update}/>
       <h2>Session Trades</h2>
       <div className="mob-trades" role="region" aria-label="Session trades" tabIndex={0}>
         {rows.map((t,i)=><div className="mob-row" key={i}>
           <div><b>{t.symbol ?? t.type}</b><small>{t.openedAt} → {t.current ? status : t.closedAt}</small></div>
           <div>{t.quantity ?? t.confirmedQty ?? t.lots*(t.lotSize??65)} qty<small>{t.entryPremium == null ? '—' : '₹'+t.entryPremium.toFixed(2)} → {t.exitPremium == null ? '—' : '₹'+t.exitPremium.toFixed(2)}</small></div>
-          <b className={t.closedPnl > 0 ? 'gain' : t.closedPnl < 0 ? 'loss' : ''}>{t.current?'Live':fmtRs(t.closedPnl)}</b>
+          <b className={(t.current?pnl:t.closedPnl) > 0 ? 'gain' : (t.current?pnl:t.closedPnl) < 0 ? 'loss' : ''}>{formatResult(t.current ? {pnl,percent} : tradePnl(t))}</b>
         </div>)}
         {data?.ordersAvailable === false ? <p>Waiting for Kite orders</p> : !rows.length && <p>No session trades yet</p>}
       </div>
@@ -145,11 +199,9 @@ function OptionsPnL({mobile,controls,hidden}) {
   const status = !liveData?.connected ? 'Disconnected' : liveData.readOnly ? 'Read only' : liveData.tm?.status ?? 'idle'
   const trade = liveData?.trade
   const isActive = liveData?.status === 'active'
-  const displayPnl = liveData?.kiteDayPnl ?? liveData?.dayPnl ?? null
-  const displayCap = liveData?.tm?.dayCapital
-  const available = liveData?.funds?.available
-  const autoLots = Number.isFinite(available) && available > 0 ? marginLots(available) : null
-  const pnlPct = displayPnl != null && displayCap > 0 ? displayPnl / displayCap * 100 : null
+  const result = summary(liveData)
+  const displayPnl = result.pnl
+  const autoLots = liveData?.tm?.lots
 
   useEffect(() => {
     let active = true, timer
@@ -216,7 +268,7 @@ function OptionsPnL({mobile,controls,hidden}) {
       <div className="an__live">
       {/* ─ Header ─ */}
       <div className="an__live-hdr">
-        <span className="an__live-title">LIVE TRADING · C-H</span>
+        <span className="an__live-title">LIVE TRADING · Scenario H</span>
         {liveData && (
           <span className={`an__live-status an__live-status--${status}`}>
             {STATUS_LABEL[status] ?? status}
@@ -314,17 +366,12 @@ function OptionsPnL({mobile,controls,hidden}) {
               {liveData.funds?.total == null ? '—' : '₹' + liveData.funds.total.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
             </span>
             <span className="an__live-fsep">·</span>
-            <span className="an__live-flbl">Today P&amp;L</span>
+            <span className="an__live-flbl">{result.label}</span>
             <span className={`an__live-fval ${displayPnl == null ? '' : displayPnl >= 0 ? 'an__pnl--up' : 'an__pnl--dn'}`}>
-              {fmtRs(displayPnl)}
-              {pnlPct != null && (
-                <span className="an__pnl-pct-inline">
-                  &nbsp;({pnlPct >= 0 ? '+' : ''}{pnlPct.toFixed(1)}%)
-                </span>
-              )}
+              {formatResult(result)}
             </span>
             <span className="an__live-fsep">·</span>
-            <span className="an__live-flbl" title={liveData.readOnly ? "Executed NIFTY buy orders today" : "Closed C-H trades"}>Trades</span>
+            <span className="an__live-flbl" title={liveData.readOnly ? "Executed NIFTY buy orders today" : "Closed Scenario H trades"}>Trades</span>
             <span className="an__live-fval">{liveData.tradeCount ?? liveData.tm?.tradeHistory?.length ?? '—'}</span>
           </div>
           <div className="an__live-cap-row">
@@ -332,20 +379,12 @@ function OptionsPnL({mobile,controls,hidden}) {
             <strong>{liveData.tm?.trade
               ? (liveData.tm.trade.confirmedQty > 0 ? liveData.tm.trade.lots : 'Pending')
               : (autoLots ?? '—')}</strong>
-            <span className="an__live-cap-info">{liveData.tm?.trade ? 'Live lots' : 'Lots by margin · limits checked at entry'}</span>
+            <span className="an__live-cap-info">{liveData.tm?.trade ? 'Live lots' : 'Lots by realised cash · limits checked at entry'}</span>
           </div>
           <div className="an__live-cap-row">
-            <label className="an__live-cap-lbl" htmlFor="target-lots">Paper ATM lots</label>
-            <select id="target-lots" className="an__live-cap-select"
-              value={liveData.selectedLots ?? 1}
-              disabled={saving || liveData.readOnly || !!liveData.paper?.trade}
-              onChange={e => update('lots',{lots:Number(e.target.value)})}>
-              {Array.from({length:MAX_LOTS},(_,i) =>
-                <option key={i} value={i+1}>{i+1} {i ? 'lots' : 'lot'}</option>)}
-            </select>
-            <span className="an__live-cap-info">
-              {liveData.lotNotice || 'Above 90% margin: 1 lot · Expiry: up to 20%, minimum 1 lot'}
-            </span>
+            <span className="an__live-cap-lbl">Paper ATM lots</span>
+            <strong>{liveData.paper?.trade?.lots ?? liveData.paper?.lots ?? '—'}</strong>
+            <span className="an__live-cap-info">₹50,000 per step · 27 lots maximum</span>
           </div>
           {liveData.ordersAvailable === false && <p>Session Trades unavailable. Waiting for Kite orders.</p>}
           {(() => {
@@ -381,8 +420,8 @@ function OptionsPnL({mobile,controls,hidden}) {
                       <td>{bot.lots ?? '—'} / {bot.confirmedQty}</td>
                       <td>{bot.entryPremium > 0 ? '₹'+(bot.entryPremium*bot.confirmedQty).toFixed(2) : '—'}</td>
                       <td>{bot.entryPremium > 0 ? '₹'+bot.entryPremium.toFixed(2) : '—'}</td>
-                      <td>{fmtLevel(bot.entrySpot)}</td><td colSpan={2}>{liveData.tm.status.replaceAll('_',' ')}</td>
-                      <td>AUTO</td><td>—</td><td>C-H</td>
+                      <td>{fmtLevel(bot.entrySpot)}</td><td>{liveData.tm.status.replaceAll('_',' ')}</td><td>{formatResult(result)}</td>
+                      <td>AUTO</td><td>—</td><td>Scenario H</td>
                     </tr>}
                     {!bot && !rows.length && <tr><td colSpan={13}>No session trades yet</td></tr>}
                     {(() => {
@@ -390,10 +429,8 @@ function OptionsPnL({mobile,controls,hidden}) {
                       return rows.map((t, i) => {
                       const qty = t.quantity ?? (t.lots ?? 0) * (t.lotSize ?? 65)
                       const moneyUsed = t.entryPremium == null ? null : Math.round(qty * t.entryPremium)
-                      const pnlVal = t._isActive
-                        ? (t.currentPremium > 0 && t.entryPremium > 0 && qty > 0
-                          ? Math.round((t.currentPremium - t.entryPremium) * qty * 100) / 100 : null)
-                        : t.closedPnl
+                      const rowResult = tradePnl({...t,quantity:qty},t._isActive)
+                      const pnlVal = rowResult.pnl
                       const rowCls   = t._isActive
                         ? 'an__live-hist-active'
                         : pnlVal > 0 ? 'an__live-hist-win' : pnlVal < 0 ? 'an__live-hist-loss' : ''
@@ -433,7 +470,7 @@ function OptionsPnL({mobile,controls,hidden}) {
                           </td>
                           <td className="an__live-hist-time">{t._isActive ? <span className="an__live-open-badge">OPEN</span> : (t.closedAt ?? '—')}</td>
                           <td className={`an__r ${pnlVal > 0 ? 'an__pnl--up' : pnlVal < 0 ? 'an__pnl--dn' : ''}`} style={{ fontWeight: 700 }}>
-                            {fmtRs(pnlVal)}
+                            {formatResult(rowResult)}
                           </td>
                           <td>
                             {entryTag
@@ -465,49 +502,7 @@ function OptionsPnL({mobile,controls,hidden}) {
           <PaperTrades paper={liveData.paper} readOnly={liveData.readOnly} />
         </>
       )}
-      {liveData?.tm && (() => {
-        const tm = liveData.tm
-        const t = tm.trade
-        const number = v => v == null ? '—' : v.toLocaleString('en-IN',{maximumFractionDigits:4})
-        const historical = (tm.levels ?? []).filter(l => l.historical)
-        return <div className="an__gg-panel">
-          <div className="an__gg-row">
-            <span className="an__gg-title">Target Mode · {tm.strategy}</span>
-            <strong>{tm.status.toUpperCase()}</strong>
-            <span>{tm.phase ?? 'Pre-market'} · {tm.opening ?? 'Awaiting open'}</span>
-            {t && !liveData.controls && <button className="an__live-close-btn" disabled={tmCloseLoading} onClick={closeTmTrade}>
-              {tmCloseLoading ? 'Checking…' : 'Close'}
-            </button>}
-          </div>
-          <div className="an__live-market">
-            {[
-              ['NIFTY',number(tm.spot)],['Open',number(tm.open)],['PDH',number(tm.pdh)],['PDL',number(tm.pdl)],
-              ['Active level',tm.touchedLevel ? tm.touchedLevel.name + ' ' + number(tm.touchedLevel.level) : 'Waiting'],
-              ...(tm.zones ?? []).map(z=>[z.name + ' zone',number(z.lower)+' – '+number(z.upper)]),
-              ['Morning SL',tm.slCountPreNoon+' used · '+tm.morningLeft+' left'],
-              ['Afternoon SL',tm.slCountPostNoon+' used · '+tm.afternoonLeft+' left'],
-              ['Entry',tm.blocked || 'Ready for breakout'],['Session',tm.dayDone ? 'Done' : 'Monitoring'],
-              ['Realised',fmtRs(tm.cumulPnl)],
-              ...(t ? [['Position',t.symbol || t.type],['Quantity',t.confirmedQty],['Entry spot',number(t.entrySpot)],
-                ['Entry premium',number(t.entryPremium)],['Initial SL',number(t.initialSL)],['Current SL',number(t.slLevel)],
-                ...(t.expiry ? [['Peak premium',number(t.peakPremium)],['Profit lock',t.lockedPct ? '+'+t.lockedPct+'%' : '—'],
-                  ['Premium floor',number(t.premiumFloor)]] : [['Lock stage',t.stage]]),
-                ['Reason',t.entryReason],['Exit',tm.exit?.reason ?? '—']] : [])
-            ].map(([name,v])=><div className="an__live-mitem" key={name}>
-              <span className="an__live-mlbl">{name}</span><span>{v}</span>
-            </div>)}
-          </div>
-          {(tm.fault || tm.notice || tm.reason) && <div role="status" className="an__live-note">{tm.fault || tm.reason || tm.notice}</div>}
-          <details className="an__live-settings">
-            <summary>Historical untouched levels ({historical.length})</summary>
-            {historical.map(l=><div key={l.level}>{l.date} · {l.side} · {number(l.level)}</div>)}
-          </details>
-          {tm.tradeHistory.slice().reverse().map((h,i)=><div className="an__gg-row" key={i}>
-            {h.openedAt} · {h.symbol} · {h.entryReason} · {number(h.entrySpot)} → {number(h.exitSpot)}
-            {' · '}{h.closedAt} · {h.reason} · {fmtRs(h.pnl)}
-          </div>)}
-        </div>
-      })()}
+      <ScenarioPanel liveData={liveData} closeTmTrade={closeTmTrade} tmCloseLoading={tmCloseLoading} update={update}/>
 
     </div>
     </div>

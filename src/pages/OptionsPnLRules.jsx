@@ -1,4 +1,5 @@
 import {targetModeConfig as ch} from '../../strategies/ch.js'
+import {tradePnl,formatResult} from '../tradePnl.js'
 import { useState, useEffect } from 'react'
 import './OptionsPnLRules.css'
 
@@ -84,7 +85,8 @@ function PaperTradingSection() {
   if (loading) return null
   if (!data || data.enabled === false) return null
 
-  const pnlClass = data.cumulPnl > 0 ? 'pt__pnl--profit' : data.cumulPnl < 0 ? 'pt__pnl--loss' : ''
+  const result = tradePnl(data.activeTrade ?? data.tradeHistory.at(-1),!!data.activeTrade)
+  const pnlClass = result.pnl > 0 ? 'pt__pnl--profit' : result.pnl < 0 ? 'pt__pnl--loss' : ''
   const statusLabel = data.status === 'active' ? 'ACTIVE' : data.status === 'done' ? 'DONE' : data.dayDone ? 'DONE' : data.touchedLevel ? 'WATCHING' : 'IDLE'
 
   function fmtReason(r) {
@@ -103,7 +105,7 @@ function PaperTradingSection() {
   return (
     <section className="pt__wrap">
       <div className="pt__header">
-        <span className="pt__badge">PAPER TRADING</span>
+        <span className="pt__badge">PAPER TRADING · Scenario H</span>
         <span className="pt__sub">Simulated — no actual orders placed</span>
         <span className={`pt__status pt__status--${statusLabel.toLowerCase()}`}>{statusLabel}</span>
         {data.touchedLevel && (
@@ -129,9 +131,9 @@ function PaperTradingSection() {
       )}
 
       <div className="pt__summary">
-        <span className="pt__lbl">Today P&amp;L</span>
+        <span className="pt__lbl">{data.activeTrade ? 'Open trade' : 'Last trade'} P&amp;L</span>
         <span className={`pt__pnl ${pnlClass}`}>
-          {data.cumulPnl >= 0 ? '+' : ''}₹{data.cumulPnl}
+          {formatResult(result)}
         </span>
         <span className="pt__lbl" style={{ marginLeft: 16 }}>SLs hit</span>
         <span>{data.slCount ?? 0}</span>
@@ -171,7 +173,7 @@ function PaperTradingSection() {
                     <td>{h.exitPrem != null ? `₹${h.exitPrem}` : '—'}</td>
                     <td>{fmtExitReason(h.reason)}</td>
                     <td className={h.pnl > 0 ? 'pt__pnl--profit' : h.pnl < 0 ? 'pt__pnl--loss' : ''}>
-                      {h.pnl != null ? (h.pnl >= 0 ? '+' : '') + '₹' + h.pnl : '—'}
+                      {formatResult(tradePnl(h))}
                     </td>
                   </tr>
                 ))}
@@ -194,11 +196,11 @@ export default function OptionsPnLRules() {
   return (
     <div className="opr__page">
       <PaperTradingSection />
-      <Note>For current C-H rules see section 13. Sections 1–12 describe other modes and historical simulations.</Note>
+      <Note>For current Scenario H rules see section 13. Sections 1–12 describe other modes and historical simulations.</Note>
 
       <div className="opr__hdr">
         <h1>Options P&amp;L — Strategy Rules</h1>
-        <p>Historical PDH / PDL rules are included for reference. Only C-H is active.</p>
+        <p>Historical PDH / PDL rules are included for reference. Only Scenario H is active.</p>
       </div>
 
       {/* nav pills */}
@@ -926,7 +928,7 @@ export default function OptionsPnLRules() {
       </Sec>
 
       {/* ── 14. TARGET MODE ──────────────────────────────────────────────── */}
-      <Sec id="targetmode" title="13. Target Mode · C-H">
+      <Sec id="targetmode" title="13. Target Mode · Scenario H">
         <Sub>Spot levels and entries (IST)</Sub>
         <p>From {ch.marketOpenTime}, watch the previous session high and low. On a gap outside that range,
           include untouched daily highs and lows from the last {ch.historicalLookbackYears} calendar year.
@@ -940,12 +942,17 @@ export default function OptionsPnLRules() {
         <p>Allow {ch.maxSLBeforeNoon} stops before {ch.afternoonSessionStart} and {ch.maxSLAfterNoon} afterward.
           Only the first opening stop may reverse immediately, after confirmed closure before {ch.openingStrategyEndTime}.
           Otherwise require a return inside the zone and a fresh crossing.</p>
-        <p>On all days lock {ch.firstProfitLockPoints} spot points at +{ch.firstProfitTriggerPoints} points,
-          then {ch.secondProfitLockPercentage}% at +{ch.secondProfitTriggerPercentage}%. Never loosen the stop.
-          A locked exit ends the day even if cumulative P&amp;L is negative.</p>
-        <Note>Last entry before {ch.lastEntryTime}. Mandatory square-off at {ch.squareOffTime}.
-          Weekly sizing applies. The daily benchmark is not a fixed exit target.
-          Chart View displays broker candles and levels.</Note>
+        <p>On expiry days enter from {ch.marketOpenTime} until {ch.lastEntryTime} exclusive.
+          On other days pause entries from {ch.openingStrategyEndTime} until {ch.afternoonSessionStart}.
+          Breakouts during the pause expire. Keep managing open trades until exit or {ch.squareOffTime}.</p>
+        <Sub>Option premium locks</Sub>
+        <p>On non-expiry days the peak gain and locked gain pairs are {ch.intermediate.map(([a,b])=>a+'% → '+b+'%').join(', ')}.
+          On expiry days lock 50% at +100%, 100% at +200%, 200% at +300% and another 50 points per further 100 points.
+          Exit on retracement to the floor or breach of the fixed spot stop.</p>
+        <p>A booked profit ends trading on expiry days. Otherwise one extra fresh breakout before {ch.openingStrategyEndTime}
+          may use one remaining morning allowance. Trading ends when that position closes.</p>
+        <Note>Paper begins with ₹30,000. Buy one lot plus one per ₹50,000 of realised capital, capped at 27.
+          Skip purchases exceeding cash including estimated charges or the order limit. Live AUTO requires daily activation.</Note>
       </Sec>
 
     </div>

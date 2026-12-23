@@ -995,6 +995,7 @@
   .mob-trades { max-height:302px; overflow:auto; border:1px solid #273246; border-radius:10px; background:#111622; }
   .mob-row { display:grid; grid-template-columns:1.4fr 1.1fr auto; gap:5px; align-items:center; height:60px; padding:0 8px; font-size:clamp(10px,2.9vw,14px); border-bottom:1px solid #202939; }
   .mob-row small { display:block; margin-top:5px; color:#9baac1; font-size:0.9em; }
+  .mob-row > b { max-width: 9em; text-align: right; overflow-wrap: anywhere; }
   .mob-trades p { text-align:center; padding:20px; font-size:13px; color:#9baac1; }
   .mob-options .an__live-history { min-width:0; }
 }

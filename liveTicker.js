@@ -1,5 +1,7 @@
 import {ist} from './strategies/ch.js'
 let spotListener
+let optionListener
+export function onOption(fn) { optionListener=fn }
 export function onSpot(fn) { spotListener = fn }
 // ── Live WebSocket price feed (KiteTicker) ───────────────────────────
 // Maintains an in-memory LTP cache for the NIFTY index + the active option so
@@ -73,8 +75,10 @@ export function startTicker(apiKey, accessToken) {
         spotListener?.({price:t.last_price,at:t.exchange_timestamp.getTime(),open:t.ohlc?.open,
           high:t.ohlc?.high,low:t.ohlc?.low})
       }
-      if (t?.instrument_token != null && t.last_price > 0)
+      if (t?.instrument_token != null && t.last_price > 0) {
         _ltp.set(t.instrument_token, { price: t.last_price, at: now })
+        if (t.instrument_token !== NIFTY_INDEX_TOKEN) optionListener?.(t.instrument_token,t.last_price)
+      }
     }
   })
 

@@ -999,3 +999,41 @@
   .mob-trades p { text-align:center; padding:20px; font-size:13px; color:#9baac1; }
   .mob-options .an__live-history { min-width:0; }
 }
+
+/* Keep Scenario H metrics inside their own panel at every viewport width. */
+.an__gg-panel {
+  min-width: 0;
+  max-width: 100%;
+  text-align: left;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+.an__gg-panel .an__gg-row { flex-wrap: wrap; margin-bottom: 10px; }
+.an__gg-panel .an__live-market {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 148px), 1fr));
+  align-items: start;
+  gap: 1px;
+  padding: 0;
+  background: #202d40;
+  border-color: #202d40;
+  overflow: auto;
+}
+.an__gg-panel .an__live-mitem {
+  min-width: 0;
+  align-self: stretch;
+  padding: 12px;
+  gap: 5px;
+  background: #0d131f;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  color: #edf3fc;
+}
+.an__gg-panel .an__live-mlbl { color: #98aecb; letter-spacing: .05em; }
+.an__gg-panel .an__live-settings { max-height: 220px; overflow: auto; font-size: 13px; }
+@media (max-width: 760px) {
+  .an__gg-panel { padding: 10px; }
+  .an__gg-panel .an__live-market { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .an__gg-panel .an__live-mitem { padding: 10px 8px; font-size: 13px; }
+  .an .an__subtab { min-width: 0; font-size: clamp(11px,3.1vw,15px); }
+}

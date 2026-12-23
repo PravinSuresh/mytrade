@@ -1,3 +1,4 @@
+import OptionsPnLRules from './OptionsPnLRules'
 import { createPortal } from 'react-dom'
 import { useState, useRef, useEffect, useMemo } from 'react'
 import { createChart, ColorType, LineStyle } from 'lightweight-charts'
@@ -99,7 +100,7 @@ function ScenarioPanel({liveData,closeTmTrade,tmCloseLoading,update}) {
     <div className="an__gg-row">
       <span className="an__gg-title">Target Mode · {tm.strategy} · {paper ? "Paper" : "Live"}</span>
       <strong>{tm.status.toUpperCase()}</strong>
-      {tm.spotFresh != null && <span>NIFTY feed {tm.spotFresh ? 'fresh' : 'stale'} ? Last tick {tm.spotAgeSeconds == null ? 'unavailable' : tm.spotAgeSeconds+'s ago'}</span>}
+      {tm.spotFresh != null && <span>NIFTY feed {tm.spotFresh ? 'fresh' : 'stale'} &middot; Last tick {tm.spotAgeSeconds == null ? 'unavailable' : tm.spotAgeSeconds+'s ago'}</span>}
       {tm.rangeRecovery && <span>{tm.spotFresh ? 'Verifying morning candles' : 'Recovery waiting for live NIFTY'}</span>}
       <span>{tm.phase ?? 'Pre-market'} · {tm.opening ?? 'Awaiting open'}</span>
       {t && paper && !liveData.readOnly && <button className="an__live-close-btn" disabled={tm.status==='closing'}
@@ -1077,11 +1078,14 @@ export default function Analysis({mobile=false,controls}) {
             className={`an__subtab${subTab === 'weekly' ? ' an__subtab--active' : ''}`}
             onClick={() => setSubTab('weekly')}
           >
-            Weekly Target
+            {mobile ? 'Weekly' : 'Weekly Target'}
           </button>
+          {mobile && <button className={'an__subtab' + (subTab === 'rules' ? ' an__subtab--active' : '')}
+            onClick={() => setSubTab('rules')}>P&amp;L Rules</button>}
         </div>
       </div>
 
+      {subTab === 'rules' && <OptionsPnLRules />}
       {(mobile || subTab === 'options') && <OptionsPnL mobile={mobile} controls={controls} hidden={subTab !== 'options'} />}
       {subTab === 'chart'   && <ChartView />}
       {subTab === 'weekly'  && <WeeklyTracker />}

@@ -1,4 +1,4 @@
-import {rangeFault, recoverRange, targetModeConfig as c, clock, dateIST, advance, blocked, observe, finish, protect, windowInfo, calculateLots, protectPremium} from './ch.js'
+import {entryCutoff, rangeFault, recoverRange, targetModeConfig as c, clock, dateIST, advance, blocked, observe, finish, protect, windowInfo, calculateLots, protectPremium} from './ch.js'
 
 const terminal = o => ['COMPLETE','REJECTED','CANCELLED'].includes(o.status)
 const conflict = 'Broker position or orders require review'
@@ -54,7 +54,7 @@ export function controller(s, io) {
   function allowed(t) {
     const time = clock(now())
     return windowInfo(s,time).window && (!t.additional || windowInfo(s,time).extra) && io.enabled() && fresh() && !s.fault && !s.dayDone && dateIST(now()) === s.date &&
-      time < c.lastEntryTime && time >= c.marketOpenTime &&
+      time < entryCutoff(s) && time >= c.marketOpenTime &&
       t.opening === (time < c.openingStrategyEndTime) &&
       (clock(t.at) < c.afternoonSessionStart) === (time < c.afternoonSessionStart) &&
       now() - t.at <= c.maxTickAgeMs && !io.occupied()
@@ -377,7 +377,7 @@ export function controller(s, io) {
   function checkRange() {
     const time = clock(now())
     return io.morningBars && s.opening && s.status === 'idle' && !s.dayDone &&
-      dateIST(now()) === s.date && time > c.marketOpenTime && time < c.lastEntryTime &&
+      dateIST(now()) === s.date && time > c.marketOpenTime && time < entryCutoff(s) &&
       rangeFault(s)
   }
   const rangeEnd = () => clock(now()) < c.levelSelectionCutoff ? clock(now()) : c.levelSelectionCutoff

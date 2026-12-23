@@ -8,7 +8,7 @@ All times are Asia/Kolkata, with exclusive end times.
 
 | Rule | Expiry | Non-expiry |
 | --- | --- | --- |
-| Entries | 09:15–13:30 | 09:15–09:20 and 12:00–13:30 |
+| Entries | 09:15–13:30 | 09:15–09:20 and 12:00–14:00 |
 | Profit locks | D-Hybrid | Intermediate |
 | First positive net trade | Finished | At most one extra entry before 09:20 |
 | Mandatory exit request | 15:15 | 15:15 |

@@ -659,7 +659,8 @@ test('exit retries stop at configured cap',async()=>{
 
 for(const [time,normal,expiry] of [
   ['09:19:59',true,true],['09:20:00',false,true],['11:59:59',false,true],
-  ['12:00:00',true,true],['13:29:59',true,true],['13:30:00',false,false]
+  ['12:00:00',true,true],['13:29:59',true,true],['13:30:00',true,false],
+  ['13:59:59',true,false],['14:00:00',false,false]
 ]) test('fresh breakout '+time,()=>{
   for(const expiryDay of [false,true]) assert.equal(!!signal({...day(),expiryDay},time),expiryDay?expiry:normal)
 })
@@ -909,4 +910,16 @@ test('recovery cannot clear an order fault or a pending trade',()=>{
   s.fault='Missing spot feed at range cutoff'
   s.pending={tag:'pending'}
   assert.equal(recoverRange(s,morning()),false)
+})
+
+for (const paper of [false,true]) test('non-expiry afternoon cutoff, paper='+paper,async()=>{
+  for (const [time,count] of [['13:59:59',1],['14:00:00',0]]) {
+    const m=mock()
+    m.io.paper=paper
+    await m.tick('09:15',25000)
+    await m.tick('13:59:58',25000)
+    await m.tick(time,25035)
+    assert.equal(m.orders.length,count)
+    assert.equal(!!m.e.view().window,!!count)
+  }
 })

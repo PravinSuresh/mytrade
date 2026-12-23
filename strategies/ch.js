@@ -2,7 +2,7 @@
 export const targetModeConfig = Object.freeze({
   strategy: 'Scenario H', historicalLevelsEnabled: true, historicalLookbackYears: 1,
   marketOpenTime: '09:15', openingStrategyEndTime: '09:20', levelSelectionCutoff: '10:15',
-  afternoonSessionStart: '12:00', lastEntryTime: '13:30', squareOffTime: '15:15',
+  afternoonSessionStart: '12:00', expiryEntryEnd: '13:30', afternoonEntryEnd: '14:00', squareOffTime: '15:15',
   openingZonePercentage: 0.045, openingSLPercentage: 0.09,
   regularZonePercentage: 0.12, regularSLPercentage: 0.12,
   immediateReversalEnabled: true, maxImmediateReversals: 1,
@@ -75,9 +75,11 @@ export function nearestOption(instruments,date,type,spot) {
     .sort((a,b)=>a.expiry.localeCompare(b.expiry) || Math.abs(a.strike-spot)-Math.abs(b.strike-spot) || b.strike-a.strike)[0]
 }
 
+export const entryCutoff = s => s.expiryDay === false ? c.afternoonEntryEnd : c.expiryEntryEnd
+
 export function windowInfo(s,time) {
-  const windows = s.expiryDay ? [[c.marketOpenTime,c.lastEntryTime]] :
-    [[c.marketOpenTime,c.openingStrategyEndTime],[c.afternoonSessionStart,c.lastEntryTime]]
+  const windows = s.expiryDay ? [[c.marketOpenTime,entryCutoff(s)]] :
+    [[c.marketOpenTime,c.openingStrategyEndTime],[c.afternoonSessionStart,entryCutoff(s)]]
   const current = windows.find(([a,b])=>time>=a && time<b)
   const extra = !!s.profitBooked && !s.expiryDay && !s.additionalUsed && !s.dayDone &&
     time<c.openingStrategyEndTime && s.slCountPreNoon<c.maxSLBeforeNoon
@@ -92,7 +94,7 @@ export function blocked(s, time) {
   if (s.dayDone) return s.reason || 'Trading completed'
   if (s.status !== 'idle') return s.status
   if (time < c.marketOpenTime) return 'Before open'
-  if (time >= c.lastEntryTime) return 'Entry cutoff'
+  if (time >= entryCutoff(s)) return 'Entry cutoff'
   if (time < c.afternoonSessionStart ? s.slCountPreNoon >= c.maxSLBeforeNoon : s.slCountPostNoon >= c.maxSLAfterNoon)
     return 'SL allowance exhausted'
   if (s.expiryDay == null) return 'Waiting for expiry'
@@ -258,7 +260,7 @@ export function observe(s, tick, log, allow) {
     const reason = protect(s.trade,price,log)
     if (reason) return {reason,at,price}
   }
-  if (s.fault || !s.opening || s.dayDone || s.status !== 'idle' || time >= c.lastEntryTime) return
+  if (s.fault || !s.opening || s.dayDone || s.status !== 'idle' || time >= entryCutoff(s)) return
   if (!s.fallback && !s.touchedLevel) {
     const eligible = s.levels.filter(l => !l.historical || s.opening !== 'Normal')
     const wick = eligible.filter(l=>tick.low<=l.level && l.level<=tick.high)

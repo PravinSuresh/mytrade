@@ -942,8 +942,8 @@ export default function OptionsPnLRules() {
         <p>Allow {ch.maxSLBeforeNoon} stops before {ch.afternoonSessionStart} and {ch.maxSLAfterNoon} afterward.
           Only the first opening stop may reverse immediately, after confirmed closure before {ch.openingStrategyEndTime}.
           Otherwise require a return inside the zone and a fresh crossing.</p>
-        <p>On expiry days enter from {ch.marketOpenTime} until {ch.lastEntryTime} exclusive.
-          On other days pause entries from {ch.openingStrategyEndTime} until {ch.afternoonSessionStart}.
+        <p>On expiry days enter from {ch.marketOpenTime} until {ch.expiryEntryEnd} exclusive.
+          On other days enter from {ch.marketOpenTime} until {ch.openingStrategyEndTime} and from {ch.afternoonSessionStart} until {ch.afternoonEntryEnd}, excluding both end times.
           Breakouts during the pause expire. Keep managing open trades until exit or {ch.squareOffTime}.</p>
         <Sub>Option premium locks</Sub>
         <p>On non-expiry days the peak gain and locked gain pairs are {ch.intermediate.map(([a,b])=>a+'% → '+b+'%').join(', ')}.

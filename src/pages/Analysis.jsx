@@ -32,11 +32,15 @@ function PaperTrades({paper, readOnly}) {
   const rows = [...(active ? [active] : []), ...[...(paper?.tradeHistory ?? [])].reverse()]
   const premium = v => v > 0 ? '₹' + v.toFixed(2) : '—'
   const message = !paper ? (readOnly ? 'Paper trades are available on the bot server.' : 'Waiting for a connected trading server.')
+    : paper.rangeRecovery ? (paper.spotFresh
+      ? 'Morning feed gap. Paper entries paused while verifying the morning range with Kite.'
+      : 'Morning feed gap. Waiting for fresh NIFTY ticks to verify the morning range.')
     : paper.fault || paper.reason || paper.notice || (!active && paper.blocked)
   return <section className="an__live-history" aria-label="Paper trades">
     <div className="an__live-hist-title an__paper-title">
       <strong>Paper Trades · Scenario H</strong>
       {paper && <><span>ON · {paper.status.replaceAll('_',' ')}</span>
+        {paper.spotFresh != null && <span>NIFTY feed {paper.spotFresh ? 'fresh' : 'stale'}</span>}
         <span>{active ? 'Open trade' : 'Last trade'} {formatResult(summary({paper}))}</span></>}
     </div>
     {message && <div className="an__trade-note">{message}</div>}
@@ -95,6 +99,8 @@ function ScenarioPanel({liveData,closeTmTrade,tmCloseLoading,update}) {
     <div className="an__gg-row">
       <span className="an__gg-title">Target Mode · {tm.strategy} · {paper ? "Paper" : "Live"}</span>
       <strong>{tm.status.toUpperCase()}</strong>
+      {tm.spotFresh != null && <span>NIFTY feed {tm.spotFresh ? 'fresh' : 'stale'} ? Last tick {tm.spotAgeSeconds == null ? 'unavailable' : tm.spotAgeSeconds+'s ago'}</span>}
+      {tm.rangeRecovery && <span>{tm.spotFresh ? 'Verifying morning candles' : 'Recovery waiting for live NIFTY'}</span>}
       <span>{tm.phase ?? 'Pre-market'} · {tm.opening ?? 'Awaiting open'}</span>
       {t && paper && !liveData.readOnly && <button className="an__live-close-btn" disabled={tm.status==='closing'}
         onClick={()=>update('scenario-paper-close',{tradeId:t.tradeId})}>Close paper trade</button>}

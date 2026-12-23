@@ -43,6 +43,7 @@ const saveSession  = (d)   => writeJson(SESSION_FILE, d)
 
 function getAccessToken() {
   const s = loadSession()
+  if (s?.loggedOut) return null
   if (s?.access_token) return s.access_token
   const t = process.env.ZERODHA_ACCESS_TOKEN
   return (t && !t.toLowerCase().includes('dummy')) ? t : null
@@ -56,8 +57,16 @@ function kiteHeaders() {
 }
 
 async function kiteGet(path, signal) {
-  const res  = await fetch(`https://api.kite.trade${path}`, { headers: kiteHeaders(), signal })
+  const headers = kiteHeaders()
+  const res = await fetch(`https://api.kite.trade${path}`, {headers,signal})
   const data = await res.json()
+  // A delayed response from an old login must never disconnect a newer one.
+  if (res.status === 403 && data.error_type === 'TokenException' &&
+      getAccessToken() && headers.Authorization === kiteHeaders().Authorization) {
+    saveSession({loggedOut:true,expired:true,user_id:loadSession()?.user_id})
+    liveFeed.stopTicker()
+    console.warn('[kite] Session expired. Sign in again to resume.')
+  }
   if (!res.ok) throw new Error(data.message || `Kite API error ${res.status}`)
   return data
 }
@@ -116,8 +125,17 @@ app.get('/api/zerodha/callback', async (req, res) => {
     if (!r.ok) throw new Error(payload.message)
 
     const { access_token, user_id, user_name } = payload.data
+    const today = dateIST(Date.now())
+    const previous = loadSession()
+    const owner = (autoSaved?.date === today && autoSaved.userId) || previous?.user_id
+    if (owner && owner !== user_id && (autoSaved?.date === today && autoSaved.enabled ||
+        _tmState?.trade || _tmState?.pending || _manualTrades.some(t=>t.state?.trade)))
+      return res.status(409).send('Sign in with the same Kite account to resume trading.')
     saveSession({ access_token, user_id, user_name, created_at: new Date().toISOString() })
     startLiveFeed()   // (re)connect the WebSocket price feed with the fresh access token
+    retryLevelsAt = 0
+    autoDate = undefined
+    driveCH()
     const safe = escapeHtml(user_name || user_id)
     res.send(`<!DOCTYPE html><html><head><title>Connected</title></head>
 <body style="font-family:system-ui;background:#0f1117;color:#e0e0e0;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
@@ -134,11 +152,13 @@ app.get('/api/zerodha/status', (req, res) => {
   const s = loadSession()
   s?.access_token
     ? res.json({ connected:true, userName:s.user_name, userId:s.user_id, createdAt:s.created_at })
-    : res.json({ connected:false })
+    : res.json({ connected:false, expired:!!s?.expired })
 })
 
 app.post('/api/zerodha/logout', (req, res) => {
-  try { fs.unlinkSync(SESSION_FILE) } catch {}
+  // Keep the account identity for same-day resume, never the old credential.
+  saveSession({loggedOut:true,user_id:loadSession()?.user_id})
+  liveFeed.stopTicker()
   res.json({ ok:true })
 })
 
@@ -5003,6 +5023,19 @@ async function brokerBook() {
       .map(g=>g.condition.tradingsymbol)}
 }
 
+// Both controllers verify the same completed candles. Share one request
+// and exclude the forming minute even when Kite includes the end timestamp.
+let rangeRequest
+function morningBars(date,until) {
+  const key = date+until
+  if (rangeRequest?.key === key) return rangeRequest.promise
+  const promise = kiteGet('/instruments/historical/'+NIFTY_INDEX_TOKEN+'/minute?from='+date+'%20'+ch.marketOpenTime+':00&to='+date+'%20'+until+':00',AbortSignal.timeout(10000))
+    .then(result=>result.data?.candles?.filter(bar=>Date.parse(bar[0]) !== Date.parse(date+'T'+until+':00+05:30')))
+    .finally(()=>{ if (rangeRequest?.promise === promise) rangeRequest=null })
+  rangeRequest = {key,promise}
+  return promise
+}
+
 function makeCH(s,paper,saveOverride) {
   const file = paper ? TM_PAPER_DAY_STATE_FILE : TM_DAY_STATE_FILE
   const log = (event,fields) => auditCH(event,{paper,...fields})
@@ -5012,6 +5045,7 @@ function makeCH(s,paper,saveOverride) {
     paper || _weeklyState.weekStartDate === getWednesdayIST(s.date))
   return controller(s,{
     now:Date.now, log, enabled, connected:liveFeed.isConnected, requireCoverage:true,
+    morningBars:saveOverride ? null : morningBars,
     unavailable:()=>!paper && _pdhlLiveState.enabled && _weeklyState.weekStartDate !== getWednesdayIST(s.date)
       ? 'Weekly sizing unavailable' : null,
     occupied:() => !paper && otherBusy(), freeze:OPT_FREEZE,
@@ -5133,7 +5167,7 @@ function setAuto(choice) {
 function syncAuto(date) {
   if (autoDate !== date) {
     autoDate = date
-    _pdhlLiveState.enabled = autoDecision(autoSaved,date)
+    _pdhlLiveState.enabled = autoDecision(autoSaved,date) && (!autoSaved.userId || autoSaved.userId === loadSession()?.user_id)
   }
 }
 
@@ -5196,6 +5230,9 @@ liveFeed.onOption((token,price)=>{
 // Independent of REST polling and price changes, including when AUTO is switched off.
 setInterval(()=>{
   const time = clock(Date.now())
+  const weekday = new Date(Date.now()+330*60000).getUTCDay()
+  if (weekday > 0 && weekday < 6 && time >= ch.marketOpenTime && time < '15:30')
+    liveFeed.checkSpotFeed()
   if (time >= '09:00' && time <= '15:35' || _tmState.trade || _tmPaperState.trade) driveCH()
 },1000)
 
@@ -8223,7 +8260,7 @@ app.post('/api/live/pdhl-enable', (req,res) => {
   if (enabled && !getAccessToken()) return res.status(401).json({error:'Connect Zerodha first'})
   const date = dateIST(Date.now())
   syncAuto(date)
-  if (!setAuto(autoChoice(date,enabled,_tmState)))
+  if (!setAuto({...autoChoice(date,enabled,_tmState),userId:loadSession()?.user_id}))
     return res.status(503).json({error:'AUTO disabled. Could not save choice. Check server storage.'})
   res.json({enabled,targetMode:true,autoError:false})
 })

@@ -1,7 +1,7 @@
 import {sizeATM,validLots,marginLots} from './lotSizing.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {newDay, dailyLevels, observe, protect, entry, finish, blocked, since, nearestOption,calculateLots,planPurchase, protectPremium} from './ch.js'
+import {recoverRange,newDay, dailyLevels, observe, protect, entry, finish, blocked, since, nearestOption,calculateLots,planPurchase, protectPremium} from './ch.js'
 import {controller,entryEnabled,autoChoice,autoDecision,holdMetrics} from './chExecution.js'
 
 const date = '2026-12-21'
@@ -836,4 +836,77 @@ test('broker receives revised order quantity after sizing',async()=>{
   await m.tick('09:15',25000)
   await m.tick('09:16',25015)
   assert.equal(m.orders[0].quantity,195)
+})
+
+test('cutoff recovery verifies every minute and excludes later extremes',()=>{
+  const s=day()
+  spot(s,'09:15',24950)
+  s.fault='Missing spot feed at range cutoff'
+  spot(s,'10:35',24800)
+  const bars=Array.from({length:60},(_,i)=>[new Date(at('09:15')+60000*i).toISOString(),24950,24990,24920,24950])
+  assert.equal(recoverRange(s,bars.slice(1)),false)
+  assert.equal(recoverRange(s,bars.with(1,bars[0])),false)
+  assert.equal(recoverRange(s,bars.with(1,[bars[1][0],24950,25001,24899,24950])),false)
+  assert.equal(recoverRange(s,bars),true)
+  assert.deepEqual(s.zones.map(z=>z.level),[24990,24920])
+  assert.equal(s.low,24800)
+  assert.equal(s.armed,false)
+  assert.equal(s.trade,null)
+})
+
+const morning = () => Array.from({length:60},(_,i)=>[
+  new Date(at('09:15')+i*60000).toISOString(),24950,24990,24920,24950])
+
+for (const paper of [true,false]) for (const exhausted of [true,false]) {
+  test('server resumes at noon after cutoff outage, paper='+paper+', SLs exhausted='+exhausted, async()=>{
+    const m=mock()
+    let connected=false, requests=0
+    Object.assign(m.io,{paper,requireCoverage:true,connected:()=>connected,
+      morningBars:async(d,end)=>{
+        requests++
+        assert.equal(d,date)
+        assert.equal(end,'10:15')
+        return morning()
+      }})
+    await m.tick('09:15',24950)
+    m.s.slCountPostNoon=exhausted ? 2 : 1
+    await m.beat('10:15')
+    assert.match(m.s.fault,/Missing spot/)
+    m.restart()
+    await m.beat('12:01')
+    assert.equal(requests,0)
+    connected=true
+    await m.tick('12:01:01',24990)
+    await m.beat('12:01:01')
+    assert.equal(m.s.fault,null)
+    assert.equal(m.s.armed,true)
+    assert.equal(m.orders.length,0)
+    await m.tick('12:01:02',25030)
+    await m.tick('12:01:02',25030)
+    assert.equal(m.orders.length,exhausted ? 0 : 1)
+    assert.equal(m.s.slCountPostNoon,exhausted ? 2 : 1)
+    assert.equal(requests,1)
+  })
+}
+
+test('before cutoff, ordered candles prove which level came first after reconnect',()=>{
+  const s=day()
+  observe(s,{price:24995,at:at('09:45'),open:24950,high:25001,low:24899,live:true},noop,true)
+  const bars=morning().slice(0,30)
+  bars[1][2]=25001
+  bars[2][3]=24899
+  assert.equal(recoverRange(s,bars,'09:45'),true)
+  assert.equal(s.touchedLevel.name,'PDH')
+  assert.equal(s.armed,true)
+  assert.equal(s.fallback,false)
+})
+
+test('recovery cannot clear an order fault or a pending trade',()=>{
+  const s=day()
+  spot(s,'09:15',24950)
+  s.fault='Order outcome unknown. Check broker'
+  assert.equal(recoverRange(s,morning()),false)
+  s.fault='Missing spot feed at range cutoff'
+  s.pending={tag:'pending'}
+  assert.equal(recoverRange(s,morning()),false)
 })

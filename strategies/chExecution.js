@@ -1,4 +1,4 @@
-import {targetModeConfig as c, clock, dateIST, advance, blocked, observe, finish, protect, windowInfo, calculateLots, protectPremium} from './ch.js'
+import {rangeFault, recoverRange, targetModeConfig as c, clock, dateIST, advance, blocked, observe, finish, protect, windowInfo, calculateLots, protectPremium} from './ch.js'
 
 const terminal = o => ['COMPLETE','REJECTED','CANCELLED'].includes(o.status)
 const conflict = 'Broker position or orders require review'
@@ -105,7 +105,7 @@ export function controller(s, io) {
       if (io.requireCoverage && !s.touchedLevel && !s.fallback && !s.fault &&
           clock(now()) >= c.levelSelectionCutoff && !fresh()) {
         s.fault = 'Missing spot feed at range cutoff'
-        log('level selection blocked',{reason:s.fault})
+        log('level selection blocked',{reason:s.fault,connected:io.connected(),lastTick:s.lastTick,ageMs:s.lastTick ? now()-s.lastTick : null,backup:!!s.backupSpot})
         persist()
       }
       const before = s.phase + String(s.fallback) + s.status
@@ -373,9 +373,30 @@ export function controller(s, io) {
     }).finally(()=>{busy=null})
     return busy
   }
+  let retryRangeAt = 0
+  function checkRange() {
+    const time = clock(now())
+    return io.morningBars && s.opening && s.status === 'idle' && !s.dayDone &&
+      dateIST(now()) === s.date && time > c.marketOpenTime && time < c.lastEntryTime &&
+      rangeFault(s)
+  }
+  const rangeEnd = () => clock(now()) < c.levelSelectionCutoff ? clock(now()) : c.levelSelectionCutoff
+  async function restoreRange() {
+    retryRangeAt = Infinity
+    try {
+      const until = rangeEnd()
+      const bars = await io.morningBars(s.date,until)
+      if (checkRange() && fresh() && rangeEnd() === until && recoverRange(s,bars,until)) {
+        persist()
+        log('morning range recovered',{zones:s.zones})
+      } else log('morning range unverified')
+    } catch { log('morning range recovery failed') }
+    finally { retryRangeAt = now()+60000 }
+  }
   function heartbeat() {
     const was = s.exit
     timer()
+    if (now() >= retryRangeAt && checkRange() && fresh()) void restoreRange()
     return pump(!was && !!s.exit)
   }
   function manual() {
@@ -393,7 +414,7 @@ export function controller(s, io) {
     const reason = blocked(s,time) || io.unavailable?.() || (!io.enabled() && 'AUTO off') || (!fresh() && 'Waiting for fresh spot') ||
       (io.occupied() && 'Another position or order') || (!s.armed && 'Waiting for level or zone entry')
     const lots = Number.isFinite(s.availableCapital) ? calculateLots(s.availableCapital) : null
-    return {...s,...windowInfo(s,time),lots,quantity:lots && s.lotSize ? lots*s.lotSize : null,blocked:reason || null, morningLeft:Math.max(0,c.maxSLBeforeNoon-s.slCountPreNoon),
+    return {...s,spotAgeSeconds:s.lastTick ? Math.max(0,Math.floor((now()-s.lastTick)/1000)) : null,spotFresh:!!fresh(),rangeRecovery:!!checkRange(),...windowInfo(s,time),lots,quantity:lots && s.lotSize ? lots*s.lotSize : null,blocked:reason || null, morningLeft:Math.max(0,c.maxSLBeforeNoon-s.slCountPreNoon),
       afternoonLeft:Math.max(0,c.maxSLAfterNoon-s.slCountPostNoon)}
   }
   async function setHold(t,value,expiry) {

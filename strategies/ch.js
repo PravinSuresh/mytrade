@@ -117,6 +117,55 @@ function resetFallback(s, log) {
   log('day zones', {zones:s.zones})
 }
 
+// Rebuild only the frozen levels. Never replay an entry or use post-cutoff extremes.
+export const rangeFault = s => ['Missing spot feed at range cutoff',
+  'Incomplete morning feed. Cannot establish first touch or frozen range',
+  'Ambiguous first touch in index range'].includes(s.fault)
+
+export function recoverRange(s, bars, until = c.levelSelectionCutoff) {
+  if (!Array.isArray(bars) || !s.opening || !s.levels.length || s.touchedLevel || s.fallback ||
+      s.trade || s.pending || s.dayDone || s.status !== 'idle' || s.invalid ||
+      !rangeFault(s) || until <= c.marketOpenTime || until > c.levelSelectionCutoff) return false
+  const start = Date.parse(s.date+'T'+c.marketOpenTime+':00+05:30')
+  const end = Date.parse(s.date+'T'+until+':00+05:30')
+  if (bars.length !== (end-start)/60000 || bars[0]?.[1] !== s.open) return false
+  let high = -Infinity, low = Infinity, first = null
+  for (const [i,bar] of bars.entries()) {
+    if (!Array.isArray(bar)) return false
+    const [stamp,o,h,l,close] = bar
+    if (Date.parse(stamp) !== start+i*60000 || ![o,h,l,close].every(v=>Number.isFinite(v) && v>0) ||
+        h < Math.max(o,close) || l > Math.min(o,close)) return false
+    high = Math.max(high,h)
+    low = Math.min(low,l)
+    if (!first) {
+      const hits = s.levels.filter(x=>(!x.historical || s.opening !== 'Normal') && l<=x.level && x.level<=h)
+      if (hits.length > 1) return false
+      first = hits[0]
+    }
+  }
+  // Before the cutoff, a partial history must also explain any touch
+  // in the current minute. Never guess between levels in a single bar.
+  if (!first && until < c.levelSelectionCutoff) {
+    const hits = s.levels.filter(x=>(!x.historical || s.opening !== 'Normal') && s.low<=x.level && x.level<=s.high)
+    if (hits.length > 1) return false
+    first = hits[0]
+  }
+  s.phase = until < c.openingStrategyEndTime ? 'opening' : 'regular'
+  s.fault = null
+  s.armed = false
+  s.touchedLevel = first || null
+  s.fallback = !first && until === c.levelSelectionCutoff
+  s.zones = first ? [zone(first,s.phase)] : !s.fallback ? [] : [zone({name:'Day high',level:high},s.phase),zone({name:'Day low',level:low},s.phase)]
+  const current = s.zones.find(z=>inside(z,s.spot))
+  if (current) {
+    s.armed = true
+    if (s.fallback) s.touchedLevel = current
+  }
+  s.high = Math.max(s.high,high)
+  s.low = Math.min(s.low,low)
+  return true
+}
+
 export function advance(s, time, log) {
   if (s.profitBooked && !s.trade && !s.dayDone && time>=c.openingStrategyEndTime) {
     Object.assign(s,{dayDone:true,status:'done',reason:'Additional entry window closed'})

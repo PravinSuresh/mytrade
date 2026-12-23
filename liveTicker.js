@@ -1,4 +1,4 @@
-import {ist} from './strategies/ch.js'
+import {ist, targetModeConfig as ch} from './strategies/ch.js'
 let spotListener
 let optionListener
 export function onOption(fn) { optionListener=fn }
@@ -25,6 +25,26 @@ const _ltp        = new Map()   // instrument_token → { price, at: epoch-ms }
 const _subscribed = new Set()   // tokens we want subscribed (persists across reconnects)
 
 const RECONNECT_DELAY_MS = 10_000
+
+let lastSpotAt = 0, connectedAt = 0, resubscribedAt = 0
+
+// A transport heartbeat alone cannot establish NIFTY freshness.
+export function checkSpotFeed(now = Date.now()) {
+  if (!_connected || !_ticker || now - Math.max(connectedAt,lastSpotAt) <= ch.maxTickAgeMs) return
+  if (!resubscribedAt) {
+    resubscribedAt = now
+    console.warn(JSON.stringify({ist:ist(now),event:'NIFTY stale, requesting full mode',lastSpotAt}))
+    try {
+      _ticker.subscribe([NIFTY_INDEX_TOKEN])
+      _ticker.setMode(_ticker.modeFull,[NIFTY_INDEX_TOKEN])
+    } catch { console.warn('[ticker] full subscription failed') }
+  } else if (now-resubscribedAt >= 15000) {
+    console.warn('[ticker] no fresh NIFTY after subscription, reconnecting')
+    _connected = false
+    try { _ticker.disconnect() } catch { console.warn('[ticker] disconnect failed') }
+    _scheduleReconnect()
+  }
+}
 
 function _scheduleReconnect() {
   if (_stopped || _reconnectTimer) return
@@ -57,6 +77,8 @@ export function startTicker(apiKey, accessToken) {
     clearTimeout(_reconnectTimer)
     _reconnectTimer = null
     _connected = true
+    connectedAt = Date.now()
+    resubscribedAt = lastSpotAt = 0
     const tokens = [..._subscribed]
     if (tokens.length) {
       _ticker.subscribe(tokens)
@@ -72,7 +94,12 @@ export function startTicker(apiKey, accessToken) {
     const now = Date.now()
     for (const t of ticks) {
       if (t?.instrument_token === NIFTY_INDEX_TOKEN && t.last_price > 0 && t.exchange_timestamp) {
-        spotListener?.({price:t.last_price,at:t.exchange_timestamp.getTime(),open:t.ohlc?.open,
+        const at = t.exchange_timestamp.getTime()
+        if (at >= lastSpotAt && at <= now+1000 && now-at <= ch.maxTickAgeMs) {
+          lastSpotAt = at
+          resubscribedAt = 0
+        }
+        spotListener?.({price:t.last_price,at,open:t.ohlc?.open,
           high:t.ohlc?.high,low:t.ohlc?.low})
       }
       if (t?.instrument_token != null && t.last_price > 0) {
@@ -83,7 +110,7 @@ export function startTicker(apiKey, accessToken) {
   })
 
   _ticker.on('error', () => console.error('[ticker] error:'))
-  _ticker.on('close', () => { if (socket === _ticker) { _connected = false; _scheduleReconnect() } })
+  _ticker.on('close', () => { if (socket === _ticker && !socket.connected()) { _connected = false; _scheduleReconnect() } })
   _ticker.on('disconnect', (e) => {
     if (socket !== _ticker) return
     _connected = false

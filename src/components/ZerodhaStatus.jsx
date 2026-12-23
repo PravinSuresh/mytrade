@@ -87,7 +87,7 @@ function ZerodhaStatus({ mobile }) {
   }
 
   const handleLogout = async () => {
-    if (mobile && !window.confirm('Disconnect Zerodha from this dashboard on all devices?')) return
+    if (!window.confirm('Logging out pauses trading and position monitoring on all devices until you sign in again. Close the tab instead to keep AUTO running. Log out?')) return
     try {
       const res = await fetch('/api/zerodha/logout', { method: 'POST' })
       if (!res.ok || !(await res.json()).ok) throw Error()
@@ -115,6 +115,7 @@ function ZerodhaStatus({ mobile }) {
 
   return (
     <div className="zerodha-status">
+      {status.expired && <span role="alert" className="z-error">Kite session expired. Sign in to resume.</span>}
       {error && <span role="alert" className="z-error">{error}</span>}
       <span className="z-dot z-dot--off" />
       <button

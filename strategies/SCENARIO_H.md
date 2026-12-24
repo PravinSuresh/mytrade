@@ -8,14 +8,14 @@ All times are Asia/Kolkata, with exclusive end times.
 
 | Rule | Expiry | Non-expiry |
 | --- | --- | --- |
-| Entries | 09:15–13:30 | 09:15–09:20 and 12:00–14:00 |
-| Profit locks | D-Hybrid | Intermediate |
+| Entries | 09:15–13:30 | 09:15–09:20, 09:20–10:15 and 12:00–14:00 |
+| Profit locks | D-Hybrid | Weekday schedule |
 | First positive net trade | Finished | At most one extra entry before 09:20 |
 | Mandatory exit request | 15:15 | 15:15 |
 
 Use the nearest listed NIFTY option expiry, including holiday shifts. The instrument file serves as the expiry calendar. There is no independent holiday feed or weekday guess. Select the nearest listed strike for each entry, preferring the higher strike on a tie. Buy CE on an upper break and PE on a lower break.
 
-Use the previous completed session high and low. Gap opens also admit daily highs and lows from one calendar year untouched by later completed trading ranges. The first touch before 10:15 fixes the level. Otherwise freeze both pre-10:15 extremes and rebuild after an initial stop. Ambiguous missing morning data blocks entries. Restricted breakouts expire.
+Use the previous completed session high and low. Gap opens also admit daily highs and lows from one calendar year untouched by later completed trading ranges. The first touch before 10:15 fixes the level. Otherwise freeze both pre-10:15 extremes. On expiry days, use these zones immediately and rebuild after an initial stop. On non-expiry days both morning windows share two stops. Monitor PDH/PDL through the pause and until 14:00. From noon require a new zone entry and breakout. A frozen zone entered before a late PDH/PDL touch retains priority for that setup. After a stop use the first late PDH/PDL touch if available, otherwise retain the frozen extremes. Ambiguous missing morning data blocks entries. Restricted breakouts expire.
 
 Before 09:20 the zone extends 0.045% each way and the fixed spot stop is 0.09% from entry. Both distances are 0.12% thereafter. Zone expansion leaves an existing stop unchanged. Entry spot and time come from the signal. The broker average determines entry premium.
 
@@ -25,12 +25,21 @@ Use the highest confirmed-position premium observed. Apply the highest reached m
 
 | Peak gain | 50% | 75% | 100% | 150% | 200% | 300% | 400% and higher |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Intermediate lock | 5% | 20% | 50% | 75% | 100% | 200% | 200% |
+| Non-expiry Tuesday | 5% | 20% | 50% | 75% | 100% | 200% | 200% |
 | D-Hybrid lock | None | None | 50% | 50% | 100% | 200% | Add 50 percentage points per completed 100-point step above 300% |
 
 Allow two initial stops before noon and two from noon. Use final exchange fill time when reported, otherwise paper submission time or live reconciliation time. A confirmed opening stop may reverse once before 09:20. Other re-entries require a zone return and fresh breakout. The extra post-profit trade consumes a morning allowance on confirmed purchase, even if it wins. Its stop cannot consume the same allowance twice.
 
-Paper starts at ₹30,000 and carries realised capital forward. Live sizing uses the lower of broker cash and live balance, excluding collateral. Lots equal one plus whole ₹50,000 steps, capped at 27. Use contract lot size. Skip the full purchase if unaffordable with estimated round-trip costs or above the configured single-order freeze quantity. Check the broker's current freeze limit and tariff against the app's constants before deployment. Broker restrictions may still reject orders.
+Non-expiry peak → floor and booking thresholds in percent of entry premium gain
+
+| Day | Peak → floor | Book |
+|---|---|---|
+| Monday | 40→5, 60→20, 100→60, 150→90, 200→150 | >250 |
+| Wednesday | 20→5, 50→30, 65→50 | >75 |
+| Thursday | 25→5, 50→30, 70→50 | ≥100 |
+| Friday | 30→5, 60→30, 90→60, 120→90 | ≥150 |
+
+Paper starts at ₹30,000 and carries realised capital forward, checking estimated round-trip charges. Live sizing uses fresh Kite equity.net at entry. Lots equal one plus whole ₹50,000 steps, capped at 27. Reduce live lots to fit the protected premium and freeze quantity. Skip if one lot cannot fit. Broker restrictions may still reject orders.
 
 ## Operations and verification
 

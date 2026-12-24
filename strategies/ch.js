@@ -9,6 +9,12 @@ export const targetModeConfig = Object.freeze({
   maxSLBeforeNoon: 2, maxSLAfterNoon: 2,
   expiryStep:100, expiryLockStep:50, expiryThirdLock:200,
   intermediate:[[50,5],[75,20],[100,50],[150,75],[200,100],[300,200]],
+  weekdays:{
+    1:{day:'Monday',locks:[[40,5],[60,20],[100,60],[150,90],[200,150]],target:250,strict:true},
+    3:{day:'Wednesday',locks:[[20,5],[50,30],[65,50]],target:75,strict:true},
+    4:{day:'Thursday',locks:[[25,5],[50,30],[70,50]],target:100},
+    5:{day:'Friday',locks:[[30,5],[60,30],[90,60],[120,90]],target:150},
+  },
   startingCapital:30000, milestone:50000, maxLots:27,
   maxTickAgeMs: 5000, orderTimeoutMs: 10000, maxExitAttempts: 3,
 })
@@ -62,6 +68,17 @@ export function newDay(date, saved) {
 
 export const calculateLots = capital => Math.min(c.maxLots, Math.max(1, Math.floor(capital/c.milestone)+1))
 
+export function planLivePurchase(equity, price, lotSize, freeze) {
+  const margin = equity?.net
+  if (!Number.isFinite(margin) || equity.enabled === false) throw Error('Available margin unavailable')
+  if (!Number.isSafeInteger(lotSize) || lotSize <= 0 || !Number.isFinite(price) || price <= 0)
+    throw Error('Invalid option price or lot size')
+  const lots = Math.min(calculateLots(margin), Math.floor(freeze/lotSize),
+    Math.floor(Math.round(margin*100)/(Math.round(price*100)*lotSize)))
+  if (!(lots >= 1)) throw Error('Insufficient available margin for one lot')
+  return {lots,qty:lots*lotSize}
+}
+
 export function planPurchase(capital, price, lotSize, freeze, charges) {
   const lots = calculateLots(capital), qty = lots*lotSize
   if (!Number.isSafeInteger(lotSize) || lotSize <= 0 || !(qty <= freeze)) throw Error('Invalid lot or quantity limit')
@@ -79,7 +96,8 @@ export const entryCutoff = s => s.expiryDay === false ? c.afternoonEntryEnd : c.
 
 export function windowInfo(s,time) {
   const windows = s.expiryDay ? [[c.marketOpenTime,entryCutoff(s)]] :
-    [[c.marketOpenTime,c.openingStrategyEndTime],[c.afternoonSessionStart,entryCutoff(s)]]
+    [[c.marketOpenTime,c.openingStrategyEndTime],[c.openingStrategyEndTime,c.levelSelectionCutoff],
+      [c.afternoonSessionStart,entryCutoff(s)]]
   const current = windows.find(([a,b])=>time>=a && time<b)
   const extra = !!s.profitBooked && !s.expiryDay && !s.additionalUsed && !s.dayDone &&
     time<c.openingStrategyEndTime && s.slCountPreNoon<c.maxSLBeforeNoon
@@ -119,12 +137,41 @@ function resetFallback(s, log) {
   log('day zones', {zones:s.zones})
 }
 
+// After the non-expiry cutoff, keep the first PDH/PDL touch even
+// while an earlier afternoon range setup or position has priority.
+function watchLateLevel(s,log) {
+  if (!s.fallback || s.expiryDay !== false || s.lateLevel || s.dayDone || s.fault) return
+  const hits = s.levels.filter(l=>!l.historical && s.low<=l.level && l.level<=s.high)
+  if (hits.length > 1) {
+    s.lateAmbiguous = true
+    return
+  }
+  if (hits.length) {
+    s.lateLevel = hits[0]
+    log('late central touch',s.lateLevel)
+  }
+}
+
+function selectLateLevel(s,log) {
+  if (s.lateAmbiguous) {
+    s.fault = 'Cannot determine first PDH or PDL touch after cutoff'
+    log('level selection blocked',{reason:s.fault})
+    return
+  }
+  if (!s.lateLevel) return
+  s.fallback = false
+  s.armed = false
+  s.touchedLevel = s.lateLevel
+  s.zones = [zone(s.lateLevel,'regular')]
+  log('late zone selected',s.zones[0])
+}
+
 // Rebuild only the frozen levels. Never replay an entry or use post-cutoff extremes.
 export const rangeFault = s => ['Missing spot feed at range cutoff',
   'Incomplete morning feed. Cannot establish first touch or frozen range',
   'Ambiguous first touch in index range'].includes(s.fault)
 
-export function recoverRange(s, bars, until = c.levelSelectionCutoff) {
+export function recoverRange(s, bars, until = c.levelSelectionCutoff, log = ()=>{}) {
   if (!Array.isArray(bars) || !s.opening || !s.levels.length || s.touchedLevel || s.fallback ||
       s.trade || s.pending || s.dayDone || s.status !== 'idle' || s.invalid ||
       !rangeFault(s) || until <= c.marketOpenTime || until > c.levelSelectionCutoff) return false
@@ -158,13 +205,19 @@ export function recoverRange(s, bars, until = c.levelSelectionCutoff) {
   s.touchedLevel = first || null
   s.fallback = !first && until === c.levelSelectionCutoff
   s.zones = first ? [zone(first,s.phase)] : !s.fallback ? [] : [zone({name:'Day high',level:high},s.phase),zone({name:'Day low',level:low},s.phase)]
+  s.high = Math.max(s.high,high)
+  s.low = Math.min(s.low,low)
+  const time = clock(s.lastTick)
+  if (s.expiryDay === false && s.fallback) {
+    watchLateLevel(s,log)
+    selectLateLevel(s,log)
+    if (s.fault || time < c.afternoonSessionStart) return true
+  }
   const current = s.zones.find(z=>inside(z,s.spot))
   if (current) {
     s.armed = true
     if (s.fallback) s.touchedLevel = current
   }
-  s.high = Math.max(s.high,high)
-  s.low = Math.min(s.low,low)
   return true
 }
 
@@ -200,13 +253,15 @@ export function protectPremium(t, price, log) {
   t.profitPct = clean((price/t.entryPremium-1)*100)
   t.highestPct = clean((t.peakPremium/t.entryPremium-1)*100)
   const stage = Math.floor(t.highestPct/c.expiryStep)
+  const rule = !t.expiry && Number.isFinite(t.at) && c.weekdays[new Date(t.at+330*60000).getUTCDay()]
   const lock = t.expiry ? (stage>=3 ? c.expiryThirdLock+(stage-3)*c.expiryLockStep : stage*c.expiryLockStep) :
-    c.intermediate.findLast(([threshold])=>t.highestPct>=threshold)?.[1]
+    (rule?.locks ?? c.intermediate).findLast(([threshold])=>t.highestPct>=threshold)?.[1]
   if (lock > (t.lockedPct ?? 0)) {
     t.lockedPct = lock
     t.premiumFloor = clean(t.entryPremium + pct(t.entryPremium,lock))
     log('premium lock',{lock,floor:t.premiumFloor})
   }
+  if (rule && (rule.strict ? t.profitPct > rule.target : t.profitPct >= rule.target)) return 'target'
   if (price <= t.premiumFloor) return 'lock_profit'
 }
 
@@ -248,6 +303,7 @@ export function observe(s, tick, log, allow) {
     }
     prev = price
   }
+  const beforeNoon = !s.lastTick || clock(s.lastTick) < c.afternoonSessionStart
   s.lastTick = at
   s.spot = price
   const wasFallback = s.fallback
@@ -256,11 +312,21 @@ export function observe(s, tick, log, allow) {
     s.high = Math.max(s.high,price,tick.high || price)
     s.low = Math.min(s.low,price,tick.low || price)
   }
+  if (s.opening && time < c.afternoonEntryEnd) watchLateLevel(s,log)
   if (s.trade && !s.exit) {
     const reason = protect(s.trade,price,log)
     if (reason) return {reason,at,price}
   }
   if (s.fault || !s.opening || s.dayDone || s.status !== 'idle' || time >= entryCutoff(s)) return
+  if (!s.expiryDay && (s.fallback || s.lateLevel)) {
+    // A pre-noon price cannot arm an afternoon breakout.
+    if (beforeNoon || time < c.afternoonSessionStart) {
+      s.armed = false
+      if (s.fallback) s.touchedLevel = null
+    }
+    if (s.fallback && !s.armed) selectLateLevel(s,log)
+    if (s.fault || time < c.afternoonSessionStart) return
+  }
   if (!s.fallback && !s.touchedLevel) {
     const eligible = s.levels.filter(l => !l.historical || s.opening !== 'Normal')
     const wick = eligible.filter(l=>tick.low<=l.level && l.level<=tick.high)
@@ -280,7 +346,7 @@ export function observe(s, tick, log, allow) {
     log('zone entered',s.zones[0])
   }
   if (s.fallback && !s.armed) {
-    const z = s.zones.filter(z => inside(z,price) || (wasFallback && (inside(z,prev) || crossed(prev,price,z.level))))
+    const z = s.zones.filter(z => inside(z,price) || (s.expiryDay && wasFallback && (inside(z,prev) || crossed(prev,price,z.level))))
       .sort((a,b) => Math.abs(a.level-prev)-Math.abs(b.level-prev))[0]
     if (!z) return
     s.touchedLevel = z
@@ -323,12 +389,13 @@ export function finish(s, now, pnl, exitPrem, log) {
     s.slCount++
     if (time < c.afternoonSessionStart) s.slCountPreNoon++
     else s.slCountPostNoon++
-    if (s.fallback) resetFallback(s,log)
+    if (s.fallback && s.expiryDay) resetFallback(s,log)
+    else if (s.fallback) { s.touchedLevel=null; selectLateLevel(s,log) }
     else s.armed = s.zones.some(z => inside(z,x.price) || inside(z,s.spot))
     log('stop executed',{time,count:s.slCount})
   }
   s.profitBooked ||= pnl > 0
-  if (s.profitBooked && !t.expiry && !t.additional && ['sl','lock_profit'].includes(x.reason) &&
+  if (s.profitBooked && !t.expiry && !t.additional && ['sl','lock_profit','target'].includes(x.reason) &&
       windowInfo(s,clock(now)).extra) {
     s.armed=false
     return

@@ -116,7 +116,7 @@ function ScenarioPanel({liveData,closeTmTrade,tmCloseLoading,update}) {
         ['Window IST',tm.window ?? 'Closed'],['Next window IST',tm.next ?? '—'],
         ['Day high',number(tm.high)],['Day low',number(tm.low)],['Zone armed',tm.armed?'Yes':'No'],
         ['Additional trade',tm.additionalUsed?'Used':tm.extra?'Eligible':'No'],
-        ['Available capital',fmtRs(tm.availableCapital)],['Calculated lots',number(tm.lots)],['Calculated qty',number(tm.quantity)],
+        ['Available margin',fmtRs(tm.availableCapital)],['Calculated lots',number(tm.lots)],['Calculated qty',number(tm.quantity)],
         [t ? 'Open trade P&L' : 'Last trade P&L',formatResult(t && !paper ? summary(liveData) : tradePnl(t ?? tm.tradeHistory.at(-1),!!t))],
         ['Active level',tm.touchedLevel ? tm.touchedLevel.name + ' ' + number(tm.touchedLevel.level) : 'Waiting'],
         ...(tm.zones ?? []).map(z=>[z.name + ' zone',number(z.lower)+' – '+number(z.upper)]),
@@ -386,7 +386,7 @@ function OptionsPnL({mobile,controls,hidden}) {
             <strong>{liveData.tm?.trade
               ? (liveData.tm.trade.confirmedQty > 0 ? liveData.tm.trade.lots : 'Pending')
               : (autoLots ?? '—')}</strong>
-            <span className="an__live-cap-info">{liveData.tm?.trade ? 'Live lots' : 'Lots by realised cash · limits checked at entry'}</span>
+            <span className="an__live-cap-info">{liveData.tm?.trade ? 'Live lots' : 'Lots by available margin · limits checked at entry'}</span>
           </div>
           <div className="an__live-cap-row">
             <span className="an__live-cap-lbl">Paper ATM lots</span>

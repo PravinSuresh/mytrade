@@ -1,6 +1,6 @@
 import { sessionTrades } from './strategies/sessionTrades.js'
 ﻿import { validLots, sizeATM } from './strategies/lotSizing.js'
-import { targetModeConfig as ch, nearestOption, planPurchase, dailyLevels, newDay, since, clock, dateIST, ist } from './strategies/ch.js'
+import { targetModeConfig as ch, nearestOption, planPurchase, planLivePurchase, dailyLevels, newDay, since, clock, dateIST, ist } from './strategies/ch.js'
 import { controller, entryEnabled, autoChoice, autoDecision, holdMetrics } from './strategies/chExecution.js'
 import dns from 'dns'
 dns.setDefaultResultOrder('ipv4first')
@@ -5082,8 +5082,12 @@ function makeCH(s,paper,saveOverride) {
       if (!(quote?.last_price>0 && Math.abs(Date.now()-timestamp)<=ch.maxTickAgeMs)) throw Error('Missing or stale option quote')
       const price=paper ? quote.last_price :
         Number((Math.ceil(quote.last_price*(1+MARKET_PROTECTION_PCT)/t.tickSize)*t.tickSize).toFixed(2))
-      if (!paper) s.availableCapital=realisedCash((await kiteGet('/user/margins',signal)).data?.equity)
-      Object.assign(t,planPurchase(s.availableCapital,price,t.lotSize,OPT_FREEZE,scenarioCharges))
+      if (paper) Object.assign(t,planPurchase(s.availableCapital,price,t.lotSize,OPT_FREEZE,scenarioCharges))
+      else {
+        const equity = (await kiteGet('/user/margins',signal)).data?.equity
+        s.availableCapital = equity?.net ?? null
+        Object.assign(t,planLivePurchase(equity,price,t.lotSize,OPT_FREEZE))
+      }
       return price
     },
     async snapshot(t) {
@@ -6299,8 +6303,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
       const c   = Number(avl.live_balance ?? avl.cash ?? 0)
       const col = parseFloat(avl.collateral || 0)
       if (!_tmState.trade) {
-        try { _tmState.availableCapital=realisedCash(eq) }
-        catch { _tmState.availableCapital=null }
+        _tmState.availableCapital=eq?.net ?? null
       }
       funds = {
         cash:      c,
@@ -8146,12 +8149,6 @@ function scenarioCharges(entry,exit,qty) {
   return computeTradeCharges(entry,exit,qty/OPT_LOT)
 }
 
-function realisedCash(eq) {
-  const cash=Number(eq?.available?.cash)
-  const balance=Number(eq?.available?.live_balance)
-  if (!Number.isFinite(cash) || !Number.isFinite(balance)) throw Error('Missing cash balance')
-  return Math.min(cash,balance)
-}
 
 
 function liveTickCoalesced(query) {

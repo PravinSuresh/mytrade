@@ -386,9 +386,9 @@ export function controller(s, io) {
     try {
       const until = rangeEnd()
       const bars = await io.morningBars(s.date,until)
-      if (checkRange() && fresh() && rangeEnd() === until && recoverRange(s,bars,until)) {
+      if (checkRange() && fresh() && rangeEnd() === until && recoverRange(s,bars,until,log)) {
         persist()
-        log('morning range recovered',{zones:s.zones})
+        if (!s.fault) log('morning range recovered',{zones:s.zones})
       } else log('morning range unverified')
     } catch { log('morning range recovery failed') }
     finally { retryRangeAt = now()+60000 }

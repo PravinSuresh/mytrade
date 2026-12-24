@@ -1,4 +1,5 @@
 import {sizeATM,validLots,marginLots} from './lotSizing.js'
+import {planLivePurchase} from './ch.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {recoverRange,newDay, dailyLevels, observe, protect, entry, finish, blocked, since, nearestOption,calculateLots,planPurchase, protectPremium} from './ch.js'
@@ -138,8 +139,33 @@ test('19 afternoon termination and idempotence',()=>{
   assert.equal(s.slCountPostNoon,2)
   assert.ok(s.dayDone)
 })
-test('intermediate milestones never move spot SL or reduce the floor',()=>{
-  const t={entryPremium:100,type:'CE',entrySpot:25000,slLevel:24970,expiry:false}
+test('live purchases use margin and reduce lots within available funds',()=>{
+  const equity={net:22825,available:{cash:801.8,live_balance:22825}}
+  assert.deepEqual(planLivePurchase(equity,148,65,1755),{lots:1,qty:65})
+  assert.equal(planLivePurchase({net:52000},800,65,1755).lots,1)
+  assert.throws(()=>planLivePurchase({net:51999.99},800,65,1755))
+  assert.throws(()=>planLivePurchase({available:{cash:50000}},148,65,1755))
+})
+for (const [day,levels,target,strict] of [
+  [21,[[40,5],[60,20],[100,60],[150,90],[200,150]],250,true],
+  [23,[[20,5],[50,30],[65,50]],75,true],
+  [24,[[25,5],[50,30],[70,50]],100,false],
+  [25,[[30,5],[60,30],[90,60],[120,90]],150,false],
+]) test('non-expiry locks and booking on December '+day,()=>{
+  const t={entryPremium:100,expiry:false,at:Date.parse('2026-12-'+day+'T10:00:00+05:30')}
+  for (const [gain,floor] of levels) {
+    protectPremium(t,100+gain-0.05,noop)
+    assert.ok((t.lockedPct??0)<floor)
+    assert.equal(protectPremium(t,100+gain,noop),undefined)
+    assert.equal(t.lockedPct,floor)
+    assert.equal(protectPremium({...t},100+floor,noop),'lock_profit')
+  }
+  assert.equal(protectPremium(t,100+target-0.05,noop),undefined)
+  assert.equal(protectPremium(t,100+target,noop),strict?undefined:'target')
+  assert.equal(protectPremium(t,100+target+0.05,noop),'target')
+})
+test('Tuesday milestones never move spot SL or reduce the floor',()=>{
+  const t={at:Date.parse('2026-12-22T10:00:00+05:30'),entryPremium:100,type:'CE',entrySpot:25000,slLevel:24970,expiry:false}
   for(const [price,floor] of [[149,undefined],[150,105],[175,120],[200,150],[250,175],[300,200],[400,300],[900,300]]) {
     assert.equal(protectPremium(t,price,noop),undefined)
     assert.equal(t.premiumFloor,floor)
@@ -638,8 +664,8 @@ test('spot SL and profit lock survive restart',async()=>{
   const m=await active()
   await m.e.premium(200)
   m.restart()
-  assert.equal(m.s.trade.lockedPct,50)
-  await m.e.premium(150)
+  assert.equal(m.s.trade.lockedPct,60)
+  await m.e.premium(160)
   m.fill(65,'COMPLETE',110)
   await m.beat('09:19:02')
   assert.equal(m.s.slCount,0)
@@ -658,7 +684,7 @@ test('exit retries stop at configured cap',async()=>{
 })
 
 for(const [time,normal,expiry] of [
-  ['09:19:59',true,true],['09:20:00',false,true],['11:59:59',false,true],
+  ['09:19:59',true,true],['09:20:00',true,true],['10:14:59',true,true],['10:15:00',false,true],['11:59:59',false,true],
   ['12:00:00',true,true],['13:29:59',true,true],['13:30:00',true,false],
   ['13:59:59',true,false],['14:00:00',false,false]
 ]) test('fresh breakout '+time,()=>{
@@ -719,7 +745,8 @@ test('day low remains available after blocked high breakout',()=>{
   const s={...fallback(),expiryDay:false}
   assert.equal(spot(s,'11:45',24955),undefined)
   spot(s,'11:59',24910)
-  const t=spot(s,'12:00',24870)
+  spot(s,'12:00',24910)
+  const t=spot(s,'12:00:01',24870)
   assert.equal(t.reference.name,'Day low')
   assert.equal(t.type,'PE')
 })
@@ -922,4 +949,91 @@ for (const paper of [false,true]) test('non-expiry afternoon cutoff, paper='+pap
     assert.equal(m.orders.length,count)
     assert.equal(!!m.e.view().window,!!count)
   }
+})
+
+function frozenDay() {
+  const s={...day(),expiryDay:false}
+  spot(s,'09:15',24910)
+  spot(s,'10:14:59',24990)
+  spot(s,'10:15',24980)
+  return s
+}
+
+for (const paper of [true,false]) {
+  test('second morning window shares opening SLs, paper='+paper,async()=>{
+    for (const used of [1,2]) {
+      const m=mock()
+      m.io.paper=paper
+      m.s.slCountPreNoon=used
+      await m.tick('09:19:59',25000)
+      await m.tick('09:20',25015)
+      assert.equal(m.orders.length,0)
+      assert.equal(m.s.zones[0].upper,25030)
+      await m.tick('09:20:01',25035)
+      assert.equal(m.orders.length,used===1 ? 1 : 0)
+      if (used===1) assert.equal(m.s.trade.initialSL,25004.958)
+      else assert.equal(m.e.view().blocked,'SL allowance exhausted')
+    }
+  })
+  test('late PDH persists through restart and needs afternoon zone entry, paper='+paper,async()=>{
+    const m=mock()
+    m.io.paper=paper
+    Object.assign(m.s,frozenDay())
+    await m.tick('10:30',25000)
+    assert.equal(m.s.touchedLevel.name,'PDH')
+    await m.tick('11:59:59',25020)
+    m.restart()
+    await m.tick('12:00',25040)
+    assert.equal(m.orders.length,0)
+    await m.tick('12:01',25010)
+    await m.tick('12:01:01',25031)
+    assert.equal(m.orders.length,1)
+    assert.equal(m.s.trade.reference.name,'PDH')
+    assert.equal(m.s.trade.type,'CE')
+  })
+}
+
+test('first frozen zone has priority through breakout, then late PDH after SL',()=>{
+  const s=frozenDay()
+  assert.equal(s.armed,false)
+  spot(s,'12:01',24985)
+  assert.equal(s.touchedLevel.name,'Day high')
+  spot(s,'12:02',25000)
+  s.trade=spot(s,'12:03',25025)
+  assert.equal(s.trade.reference.name,'Day high')
+  assert.equal(s.trade.type,'CE')
+  stop(s,'12:04',24990)
+  assert.equal(s.touchedLevel.name,'PDH')
+  assert.equal(s.slCountPostNoon,1)
+  spot(s,'12:05',25002)
+  s.trade=spot(s,'12:06',24969)
+  assert.equal(s.trade.type,'PE')
+  stop(s,'12:07',25002)
+  assert.equal(s.dayDone,true)
+})
+
+test('late PDL wick selects the regular zone and can break down until 14:00',()=>{
+  const s=frozenDay()
+  observe(s,{at:at('12:20'),price:24935,low:24900,high:24990},noop,true)
+  assert.equal(s.touchedLevel.name,'PDL')
+  assert.equal(s.armed,false)
+  spot(s,'13:59:58',24920)
+  assert.equal(spot(s,'13:59:59',24870).type,'PE')
+})
+
+test('non-expiry fallback keeps the cutoff extremes after a stop',()=>{
+  const s=frozenDay()
+  spot(s,'12:01',24998)
+  s.trade=spot(s,'12:02',24950)
+  assert.equal(s.trade.type,'PE')
+  stop(s,'12:03',24981)
+  assert.deepEqual(s.zones.map(z=>z.level),[24990,24910])
+})
+
+test('recovery selects a single post-cutoff touch without arming before noon',()=>{
+  const s={...day(),expiryDay:false}
+  observe(s,{at:at('11:00'),price:25001,high:25010,low:24920,open:24950,live:true},noop,true)
+  assert.ok(recoverRange(s,morning()))
+  assert.equal(s.touchedLevel.name,'PDH')
+  assert.equal(s.armed,false)
 })

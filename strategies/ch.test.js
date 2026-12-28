@@ -142,6 +142,7 @@ test('19 afternoon termination and idempotence',()=>{
 test('live purchases use margin and reduce lots within available funds',()=>{
   const equity={net:22825,available:{cash:801.8,live_balance:22825}}
   assert.deepEqual(planLivePurchase(equity,148,65,1755),{lots:1,qty:65})
+  assert.equal(planLivePurchase({net:100000},100,65,5200,50000).lots,1)
   assert.equal(planLivePurchase({net:52000},800,65,1755).lots,1)
   assert.throws(()=>planLivePurchase({net:51999.99},800,65,1755))
   assert.throws(()=>planLivePurchase({available:{cash:50000}},148,65,1755))
@@ -731,9 +732,9 @@ test('holiday shifted Monday contract and nearest available strike',()=>{
   assert.equal(nearestOption(rows,'2026-12-23','PE',25002),rows[2])
 })
 test('capital rises and falls, charges and quantity cap',()=>{
-  for(let n=1;n<=28;n++){
-    assert.equal(calculateLots(n*50000),Math.min(27,n+1))
-    assert.equal(calculateLots(n*50000-1),Math.min(27,n))
+  for(let n=2;n<=81;n++){
+    assert.equal(calculateLots(50000+(n-1)*30000),Math.min(80,n+1))
+    assert.equal(calculateLots(50000+(n-1)*30000-1),Math.min(80,n))
   }
   assert.throws(()=>planPurchase(30000,500,60,1755,()=>1))
   assert.throws(()=>planPurchase(1300000,10,70,1755,()=>1))
@@ -791,9 +792,9 @@ test('missing position row is not proof of external closure',async()=>{
 })
 
 
-test('selector permits only integer lots from 1 to 25',()=>{
-  for (const n of [0,26,-1,1.1,null,'5',NaN]) assert.equal(validLots(n),false)
-  for (let n=1;n<=25;n++) assert.ok(validLots(n))
+test('selector permits only integer lots from 1 to 80',()=>{
+  for (const n of [0,81,-1,1.1,null,'5',NaN]) assert.equal(validLots(n),false)
+  for (let n=1;n<=80;n++) assert.ok(validLots(n))
 })
 test('regular margin includes exactly 90 percent',()=>{
   assert.equal(sizeATM(9,100,65,65000,false).lots,9)
@@ -820,15 +821,15 @@ test('weekly protection and instrument-specific lot size',()=>{
   assert.equal(sizeATM(25,100,40,200000,false,true).qty,40)
   assert.equal(sizeATM(25,100,40,200000,false).qty,1000)
 })
-test('live margin tiers increase and decrease at each threshold with a 25 lot cap',()=>{
-  assert.equal(marginLots(60000),1)
-  assert.equal(marginLots(60000.01),2)
-  for (let n=3;n<=25;n++) {
-    const boundary=(n-1)*50000
+test('live margin tiers increase and decrease at each threshold with a 80 lot cap',()=>{
+  assert.equal(marginLots(50000),1)
+  assert.equal(marginLots(50000.01),2)
+  for (let n=3;n<=80;n++) {
+    const boundary=50000+(n-2)*30000
     assert.equal(marginLots(boundary),n)
     assert.equal(marginLots(boundary-0.01),n-1)
   }
-  assert.equal(marginLots(2500000),25)
+  assert.equal(marginLots(2500000),80)
   assert.throws(()=>marginLots(NaN))
   assert.throws(()=>marginLots(null))
 })
@@ -840,7 +841,7 @@ test('auto tiers respect affordability, weekly protection, expiry and 90 percent
   assert.equal(plan(150000,100,false,true).lots,1)
 })
 test('mock broker receives increasing and decreasing live quantities after repricing',async()=>{
-  for (const [available,expected] of [[60000,65],[70000,130],[100000,195],[150000,260],[99000,130],[59000,65]]) {
+  for (const [available,expected] of [[50000,65],[70000,130],[100000,195],[150000,325],[99000,195],[59000,130]]) {
     const m=mock()
     m.io.price=t=>{
       Object.assign(t,sizeATM(marginLots(available),100,65,available,false))
@@ -851,6 +852,19 @@ test('mock broker receives increasing and decreasing live quantities after repri
     assert.equal(m.orders.length,1)
     assert.equal(m.orders[0].quantity,expected)
   }
+})
+test('80 lots enter in whole-lot batches within the order limit',async()=>{
+  const m=mock()
+  m.io.prepare=t=>({symbol:'NIFTY'+t.type,qty:80*65,lotSize:65,product:'MIS'})
+  await m.tick('09:15',25000)
+  await m.tick('09:16',25015)
+  for (const qty of [1755,1755,1690]) {
+    assert.equal(m.orders.at(-1).quantity,qty)
+    m.fill(qty)
+    await m.beat('09:16:0'+m.orders.length)
+  }
+  assert.equal(m.s.trade.confirmedQty,5200)
+  assert.equal(m.orders.length,3)
 })
 test('broker receives revised order quantity after sizing',async()=>{
   const m=mock()

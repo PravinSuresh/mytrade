@@ -1,11 +1,13 @@
-export const MAX_LOTS = 25
+export const MAX_LOTS = 80
+export const STEP = 30000
+export const minimumMargin = n => n===1 ? 0 : 50000 + (n===2 ? 0.01 : (n-2)*STEP)
 
-// The first threshold is inclusive. Subsequent tiers begin at each multiple of ₹50,000.
+// The first threshold is inclusive. Three lots start at ₹80,000.
 export function marginLots(available) {
   if (!Number.isFinite(available)) throw Error('Missing available margin')
   const paise = Math.round(available * 100)
-  if (paise <= 60000 * 100) return 1
-  return Math.min(MAX_LOTS, 1 + Math.floor(paise / (50000 * 100)))
+  if (paise <= 50000 * 100) return 1
+  return Math.min(MAX_LOTS, 2 + Math.floor((paise - 50000 * 100) / (STEP * 100)))
 }
 
 export function validLots(n) {

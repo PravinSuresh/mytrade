@@ -32,7 +32,7 @@ test('registry, documentation and migration preserve selections, states and bala
   assert.equal(comparison.length,26)
   assert.ok(comparison.every(row=>row.length===3 && !row.includes(undefined)))
   assert.equal(tables.length,8)
-  assert.equal(tables.at(-1)[2].length,27)
+  assert.equal(tables.at(-1)[2].length,80)
 })
 test('previous sessions exclude current date, count actual holiday-shifted expiry, select historical gap level',()=>{
   const bars=[14,15,16,17,18,21].map(i=>['2026-12-'+i,24950,i===14?25200:25000,24500])
@@ -48,8 +48,8 @@ test('previous sessions exclude current date, count actual holiday-shifted expir
 test('inside open requires full breakout, outside uses accelerated threshold and observed extremes',()=>{
   const s=day()
   tick(s,'09:15',25000)
-  assert.equal(tick(s,'09:16',25040),undefined)
-  assert.equal(tick(s,'09:17',25041).initialSL,24960)
+  assert.equal(tick(s,'09:16',25037.5),undefined)
+  assert.equal(tick(s,'09:17',25041).initialSL,24962.5)
   const a=day()
   tick(a,'09:15',25100,25100)
   tick(a,'09:16',25000)
@@ -78,7 +78,7 @@ for (const [close,type] of [[25036,'CE'],[24964,'PE'],[25000,undefined]]) test('
   tick(s,'09:15',25010)
   tick(s,'10:14',25038)
   assert.equal(tick(s,'10:15',25000),undefined)
-  assert.equal(s.zones[0].upper,25035)
+  assert.equal(s.zones[0].upper,25032.5)
   tick(s,'10:17',25060)
   assert.equal(tick(s,'10:19',close),undefined)
   assert.equal(tick(s,'10:20',close)?.type,type)
@@ -111,7 +111,7 @@ test('V2 and O1 independent, wick resets, no permanent loosening',()=>{
   const other=trade()
   other.favourable=true
   for(let i=0;i<6;i++) run(other,i,25010,25020)
-  assert.equal(other.slLevel,24965)
+  assert.equal(other.slLevel,24967.5)
   assert.equal(other.outside,0)
   const v=trade()
   v.favourable=true
@@ -130,7 +130,7 @@ for (const price of [25050,24950]) test('R2 full post-fill sequence and temporar
   assert.equal(t.type,price>25000?'CE':'PE')
   assert.equal(t.temporary,price>25000?24990:25100)
   manage(t,null,price,t.expires,noop)
-  assert.equal(t.slLevel,price>25000?24965:25035)
+  assert.equal(t.slLevel,price>25000?24967.5:25032.5)
 })
 test('S4 all carry cases and confirmed noon fill',()=>{
   for(let i=0;i<=3;i++) {
@@ -160,7 +160,7 @@ test('L11 one floor per session persists, no expiry or additional session lock',
   }
 })
 test('sizing reduces at milestones, margin, charges and freeze',()=>{
-  assert.deepEqual([40000,90000,89999,1340000,2000000].map(eligibleLots),[1,2,1,27,27])
+  assert.deepEqual([50000,50000.01,79999,80000,2390000].map(eligibleLots),[1,2,2,3,80])
   assert.equal(size(90000,6000,100,60,200,()=>1).lots,0)
   assert.equal(size(90000,12000,100,60,200,()=>1).lots,1)
   assert.equal(size(90000,90000,100,60,100,()=>1).lots,1)

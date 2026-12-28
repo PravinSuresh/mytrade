@@ -5094,13 +5094,15 @@ function makeCH(s,paper,saveOverride) {
         const ask=quote.depth?.sell?.find(row=>row.quantity>0 && row.price>0)?.price
         if (!ask) throw Error('No executable offer')
         const limit=Number((Math.ceil(ask*(1+MARKET_PROTECTION_PCT)/t.tickSize)*t.tickSize).toFixed(2))
+        if (t.confirmedQty) return paper?ask:limit
         let margin=s.availableCapital
         if (!paper) {
           const equity=(await kiteGet('/user/margins',signal)).data?.equity
-          margin=equity?.net
+          margin=availableMargin(equity)
+          s.sizingMargin=margin ?? null
           s.availableCapital=realisedFunds(equity)
         }
-        const plan=f7Size(s.availableCapital,margin,limit,t.lotSize,OPT_FREEZE,scenarioCharges)
+        const plan=f7Size(s.availableCapital,margin,limit,t.lotSize,ch.maxLots*t.lotSize,scenarioCharges)
         if (plan.lots!==s.sizing?.lots) log('lot change',{previous:s.sizing?.lots,...plan})
         s.sizing=plan
         if (!plan.lots) throw Error('Insufficient funds including charges and price buffer')
@@ -5109,11 +5111,13 @@ function makeCH(s,paper,saveOverride) {
       }
       const price=paper ? quote.last_price :
         Number((Math.ceil(quote.last_price*(1+MARKET_PROTECTION_PCT)/t.tickSize)*t.tickSize).toFixed(2))
-      if (paper) Object.assign(t,planPurchase(s.availableCapital,price,t.lotSize,OPT_FREEZE,scenarioCharges))
+      if (t.confirmedQty) return price
+      if (paper) Object.assign(t,planPurchase(s.availableCapital,price,t.lotSize,ch.maxLots*t.lotSize,scenarioCharges))
       else {
         const equity = (await kiteGet('/user/margins',signal)).data?.equity
+        s.sizingMargin = availableMargin(equity)
         s.availableCapital = equity?.net ?? null
-        Object.assign(t,planLivePurchase(equity,price,t.lotSize,OPT_FREEZE))
+        Object.assign(t,planLivePurchase(equity,price,t.lotSize,ch.maxLots*t.lotSize,s.sizingMargin))
       }
       return price
     },
@@ -6379,6 +6383,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
       const c   = Number(avl.live_balance ?? avl.cash ?? 0)
       const col = parseFloat(avl.collateral || 0)
       if (!_tmState.trade) {
+        _tmState.sizingMargin=availableMargin(eq)
         _tmState.availableCapital=isF7(_tmState)?realisedFunds(eq):eq?.net ?? null
       }
       funds = {
@@ -8305,7 +8310,7 @@ async function previewLots(requested) {
 let lotRevision = 0
 app.post('/api/live/lots', async (req,res) => {
   const lots = req.body?.lots
-  if (!validLots(lots)) return res.status(400).json({error:'Choose 1 to 25 lots'})
+  if (!validLots(lots)) return res.status(400).json({error:'Choose 1 to 80 lots'})
   if (_tmPaperState.trade || _tmPaperState.pending) return res.status(409).json({error:'Paper trade in progress'})
   const revision = ++lotRevision
   let plan

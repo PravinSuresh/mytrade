@@ -156,7 +156,8 @@ export function controller(s, io) {
       else requestExit('incomplete entry')
       return
     }
-    const qty = Math.min(side === 'BUY' ? t.qty - t.confirmedQty : quantity, io.freeze)
+    const batch = t.lotSize ? Math.floor(io.freeze/t.lotSize)*t.lotSize : io.freeze
+    const qty = Math.min(side === 'BUY' ? t.qty - t.confirmedQty : quantity, batch)
     if (!(qty > 0)) return fail(conflict)
     const tag = io.tag()
     s.pending = {tag,side,qty,at:now()}
@@ -444,7 +445,8 @@ export function controller(s, io) {
     const time = clock(now())
     const reason = (modern?rules.blocked:blocked)(s,time) || io.unavailable?.() || (!io.enabled() && 'AUTO off') || (!fresh() && 'Waiting for fresh spot') ||
       (io.occupied() && 'Another position or order') || (!s.armed && 'Waiting for level or zone entry')
-    const lots = Number.isFinite(s.availableCapital) ? (modern?eligibleLots:calculateLots)(s.availableCapital) : null
+    const margin = io.paper ? s.availableCapital : s.sizingMargin
+    const lots = Number.isFinite(margin) ? (modern?eligibleLots:calculateLots)(margin) : null
     if (modern) return {...s,...allocation(s,time),...windowAt(time),lots,quantity:lots && s.lotSize?lots*s.lotSize:null,
       triggers:rules.triggers(s,time),blocked:reason||null,spotFresh:!!fresh(),rangeRecovery:!!s.gap,
       spotAgeSeconds:s.lastTick?Math.max(0,Math.floor((now()-s.lastTick)/1000)):null}

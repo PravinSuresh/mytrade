@@ -1,4 +1,5 @@
 import {f7 as c} from './targetRegistry.js'
+import {marginLots,minimumMargin} from './lotSizing.js'
 import {clock,ist} from './ch.js'
 
 export const round = n=>Number(n.toFixed(8))
@@ -14,7 +15,7 @@ export function allocation(s,time) {
   const afternoonLeft=Math.max(0,c.base+carry-s.slCountPostNoon)
   return {morningLeft,carry,afternoonLeft,remaining:Math.min(c.maxStops-s.slCount,time<c.noon?morningLeft:afternoonLeft)}
 }
-export const eligibleLots = capital=>Math.min(c.maxLots,1+Math.floor(Math.max(0,capital-c.startingCapital)/c.milestone))
+export const eligibleLots = marginLots
 export function size(capital,margin,price,lot,freeze,charges) {
   if (![capital,margin,price,lot,freeze].every(Number.isFinite) || price<=0 || !Number.isSafeInteger(lot) || lot<=0)
     throw Error('Missing capital or contract data')
@@ -25,8 +26,8 @@ export function size(capital,margin,price,lot,freeze,charges) {
     if (price*qty+charges(price,price,qty)<=funds) break
     affordable--
   }
-  const eligible=eligibleLots(capital), lots=Math.min(eligible,affordable)
-  return {eligible,affordable,lots,qty:lots*lot,margin,capital,next:eligible<c.maxLots?c.startingCapital+eligible*c.milestone:null}
+  const eligible=eligibleLots(margin), lots=Math.min(eligible,affordable)
+  return {eligible,affordable,lots,qty:lots*lot,margin,capital,next:eligible<c.maxLots?minimumMargin(eligible+1):null}
 }
 
 export function premium(t,price,log) {

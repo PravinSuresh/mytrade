@@ -5,6 +5,7 @@ const pct=n=>'±'+n+'%'
 const money=n=>'₹'+n.toLocaleString('en-IN')
 const boundary='Opposite boundary'
 const late=pct(c.late),early=pct(c.early)
+import {minimumMargin} from './lotSizing.js'
 const periods=[c.marketOpenTime,c.openingStrategyEndTime,c.reduce,c.noon,c.cutoff,c.squareOffTime]
 const ranges=periods.slice(1).map((end,i)=>periods[i]+'–'+end)
 export const filterWindows=ranges.slice(0,4).map((range,i)=>[range,i%2?'Skip day':'Allow','Allow'])
@@ -40,8 +41,8 @@ export const tables=[
     ['Above upper','Buy CE'],['Below lower','Buy PE'],
     ['Stopped within '+c.duration/60000+' min','Check special candle'],
     ['No allowance','Block entry'],['Gross profit','Stop for day'],[c.cutoff,'Block entry']]],
-  ['Realised capital',['Lots','Minimum milestone'],
-    Array.from({length:c.maxLots},(_,i)=>[i+1,money(c.startingCapital+c.milestone*i)])]
+  ['Available margin',['Lots','Minimum margin'],
+    Array.from({length:c.maxLots},(_,i)=>[i+1,i===1?'> '+money(50000):money(minimumMargin(i+1))])]
 ]
 function values(r) {
   const f=isF7(r)

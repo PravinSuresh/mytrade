@@ -38,7 +38,7 @@ Non-expiry peak → floor and booking thresholds in percent of entry premium gai
 | Thursday and Monday | 50→5, 75→20, 100→50, 150→75, 200→100, 250→100, 300→200 | No fixed target |
 | Friday | 50→5, 75→20, 100→50, 150→100 | ≥200 |
 
-Paper starts at ₹30,000 and carries realised capital forward, checking estimated round-trip charges. Live sizing uses fresh Kite equity.net at entry. Lots equal one plus whole ₹50,000 steps, capped at 27. Reduce live lots to fit the protected premium and freeze quantity. Skip if one lot cannot fit. Broker restrictions may still reject orders.
+Paper starts at ₹30,000 and carries realised capital forward, checking estimated round-trip charges. Live sizing uses the dashboard available margin for tiers and Kite equity.net for affordability at entry. Use one lot through ₹50,000, two above it and three at ₹80,000. Add one per further ₹30,000 up to 80. Reduce live lots to fit the protected premium and split orders at the freeze quantity. Skip if one lot cannot fit. Broker restrictions may still reject orders.
 
 ## Operations and verification
 

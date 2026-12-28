@@ -1,4 +1,5 @@
 // Entry and initial protection use spot. Both profit locks use option premiums.
+import {MAX_LOTS, STEP, marginLots} from './lotSizing.js'
 export const targetModeConfig = Object.freeze({
   strategy: 'Scenario H', historicalLevelsEnabled: true, historicalLookbackYears: 1,
   marketOpenTime: '09:15', openingStrategyEndTime: '09:20', levelSelectionCutoff: '10:15',
@@ -13,7 +14,7 @@ export const targetModeConfig = Object.freeze({
     3:{day:'Wednesday',locks:[[50,30],[75,50]],target:100},
     5:{day:'Friday',locks:[[50,5],[75,20],[100,50],[150,100]],target:200},
   },
-  startingCapital:30000, milestone:50000, maxLots:27,
+  startingCapital:30000, milestone:STEP, maxLots:MAX_LOTS,
   maxTickAgeMs: 5000, orderTimeoutMs: 10000, maxExitAttempts: 3,
 })
 const c = targetModeConfig
@@ -64,14 +65,14 @@ export function newDay(date, saved) {
     levels:[], zones:[], touchedLevel:null, armed:false, fallback:false, lastTick:0}
 }
 
-export const calculateLots = capital => Math.min(c.maxLots, Math.max(1, Math.floor(capital/c.milestone)+1))
+export const calculateLots = marginLots
 
-export function planLivePurchase(equity, price, lotSize, freeze) {
+export function planLivePurchase(equity, price, lotSize, freeze, available = equity?.net) {
   const margin = equity?.net
   if (!Number.isFinite(margin) || equity.enabled === false) throw Error('Available margin unavailable')
   if (!Number.isSafeInteger(lotSize) || lotSize <= 0 || !Number.isFinite(price) || price <= 0)
     throw Error('Invalid option price or lot size')
-  const lots = Math.min(calculateLots(margin), Math.floor(freeze/lotSize),
+  const lots = Math.min(calculateLots(available), Math.floor(freeze/lotSize),
     Math.floor(Math.round(margin*100)/(Math.round(price*100)*lotSize)))
   if (!(lots >= 1)) throw Error('Insufficient available margin for one lot')
   return {lots,qty:lots*lotSize}

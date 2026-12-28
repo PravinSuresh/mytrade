@@ -1,3 +1,4 @@
+import {minimumMargin} from '../../strategies/lotSizing.js'
 import OptionsPnLRules from './OptionsPnLRules'
 import {registry,f7,isF7} from '../../strategies/targetRegistry.js'
 const strategyName=id=>registry.find(r=>r.strategy===id)?.name??id
@@ -137,7 +138,7 @@ function ScenarioPanel({liveData,closeTmTrade,tmCloseLoading,update}) {
           ['Afternoon base + carry',f7.base+' + '+tm.carry+(tm.carried==null?' projected':'')],
           ['L11 trigger',lock?'+'+lock[0]+'%':'None'],
           ['Affordable / final lots (last check)',number(tm.sizing?.affordable)+' / '+number(tm.sizing?.lots)],
-          ['Next milestone',tm.lots && tm.lots<f7.maxLots?fmtRs(f7.startingCapital+tm.lots*f7.milestone):'—'],
+          ['Next milestone',tm.lots && tm.lots<f7.maxLots?(tm.lots===1?'> ₹50,000':fmtRs(minimumMargin(tm.lots+1))):'—'],
           ...(t?[
             ['Entry IST',t.openedAt],['Strike / lots',number(t.strike)+' / '+number(t.lots)],
             ['SL source',t.source],['Distance to SL',number(Math.abs(tm.spot-t.slLevel))],
@@ -425,7 +426,7 @@ function OptionsPnL({mobile,controls,hidden}) {
           <div className="an__live-cap-row">
             <span className="an__live-cap-lbl">Paper ATM lots</span>
             <strong>{liveData.paper?.trade?.lots ?? liveData.paper?.lots ?? '—'}</strong>
-            <span className="an__live-cap-info">₹50,000 per step · 27 lots maximum</span>
+            <span className="an__live-cap-info">1 lot through ₹50,000 · 2 above · +1 every ₹30,000 from ₹80,000 · 80 max</span>
           </div>
           {liveData.ordersAvailable === false && <p>Session Trades unavailable. Waiting for Kite orders.</p>}
           {(() => {

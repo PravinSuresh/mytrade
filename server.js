@@ -1,7 +1,10 @@
 import { sessionTrades } from './strategies/sessionTrades.js'
 ﻿import { validLots, sizeATM } from './strategies/lotSizing.js'
 import { targetModeConfig as ch, nearestOption, planPurchase, planLivePurchase, dailyLevels, newDay, since, clock, dateIST, ist } from './strategies/ch.js'
-import { controller, entryEnabled, autoChoice, autoDecision, holdMetrics } from './strategies/chExecution.js'
+import { controller, entryEnabled, autoChoice, holdMetrics } from './strategies/chExecution.js'
+import {f7,isF7,registry,started,targetDay,chooseStrategy} from './strategies/targetRegistry.js'
+import {history as f7History} from './strategies/f7.js'
+import {size as f7Size} from './strategies/f7Risk.js'
 import dns from 'dns'
 dns.setDefaultResultOrder('ipv4first')
 
@@ -4529,7 +4532,7 @@ app.get('/api/analysis/chart', async (req, res) => {
     const fromDate = new Date(fromMs).toISOString().slice(0, 10)
 
     const kiteRes = await kiteGet(
-      `/instruments/historical/${NIFTY_INDEX_TOKEN}/5minute?from=${fromDate}+09:00:00&to=${date}+15:30:00`
+      `/instruments/historical/${NIFTY_INDEX_TOKEN}/5minute?from=${fromDate}+09:00:00&to=${date}+23:59:59`
     )
     const rawC = kiteRes.data?.candles
     if (!rawC?.length) return res.json({ connected: true, error: 'No NIFTY candle data available' })
@@ -4630,7 +4633,7 @@ app.get('/api/analysis/calendar', async (req, res) => {
     const fromDate   = new Date(fromMs).toISOString().slice(0, 10)
 
     const kr   = await kiteGet(
-      `/instruments/historical/${NIFTY_INDEX_TOKEN}/5minute?from=${fromDate}+09:00:00&to=${monthEnd}+15:30:00`
+      `/instruments/historical/${NIFTY_INDEX_TOKEN}/5minute?from=${fromDate}+09:00:00&to=${monthEnd}+23:59:59`
     )
     const rawC = kr.data?.candles
     if (!rawC?.length) return res.json({ connected: true, days: [] })
@@ -5036,17 +5039,24 @@ function morningBars(date,until) {
   return promise
 }
 
+function realisedFunds(eq) {
+  if (!Number.isFinite(eq?.net) || eq.enabled===false) return null
+  const cash=eq.available?.live_balance ?? eq.available?.cash
+  if (!Number.isFinite(cash)) return null
+  return Math.min(cash,eq.net-Math.max(0,eq.utilised?.m2m_unrealised??0))
+}
+
 function makeCH(s,paper,saveOverride) {
   const file = paper ? TM_PAPER_DAY_STATE_FILE : TM_DAY_STATE_FILE
-  const log = (event,fields) => auditCH(event,{paper,...fields})
+  const log = (event,fields) => auditCH(event,{paper,strategy:s.strategy,version:1,...fields})
   if (!paper && !saveOverride && !s.trade) s.availableCapital=null
   if (s.trade?.token) liveFeed.subscribeToken(s.trade.token)
   const enabled = () => entryEnabled(paper, _pdhlLiveState,
-    paper || _weeklyState.weekStartDate === getWednesdayIST(s.date))
+    paper || isF7(s) || _weeklyState.weekStartDate === getWednesdayIST(s.date))
   return controller(s,{
     now:Date.now, log, enabled, connected:liveFeed.isConnected, requireCoverage:true,
     morningBars:saveOverride ? null : morningBars,
-    unavailable:()=>!paper && _pdhlLiveState.enabled && _weeklyState.weekStartDate !== getWednesdayIST(s.date)
+    unavailable:()=>!paper && !isF7(s) && _pdhlLiveState.enabled && _weeklyState.weekStartDate !== getWednesdayIST(s.date)
       ? 'Weekly sizing unavailable' : null,
     occupied:() => !paper && otherBusy(), freeze:OPT_FREEZE,
     tag:() => 'ch'+crypto.randomBytes(8).toString('hex'),
@@ -5080,6 +5090,23 @@ function makeCH(s,paper,saveOverride) {
       const quote=(await kiteGet('/quote?i='+encodeURIComponent(key),signal)).data?.[key]
       const timestamp=Date.parse(String(quote?.timestamp).replace(' ','T')+'+05:30')
       if (!(quote?.last_price>0 && Math.abs(Date.now()-timestamp)<=ch.maxTickAgeMs)) throw Error('Missing or stale option quote')
+      if (isF7(s)) {
+        const ask=quote.depth?.sell?.find(row=>row.quantity>0 && row.price>0)?.price
+        if (!ask) throw Error('No executable offer')
+        const limit=Number((Math.ceil(ask*(1+MARKET_PROTECTION_PCT)/t.tickSize)*t.tickSize).toFixed(2))
+        let margin=s.availableCapital
+        if (!paper) {
+          const equity=(await kiteGet('/user/margins',signal)).data?.equity
+          margin=equity?.net
+          s.availableCapital=realisedFunds(equity)
+        }
+        const plan=f7Size(s.availableCapital,margin,limit,t.lotSize,OPT_FREEZE,scenarioCharges)
+        if (plan.lots!==s.sizing?.lots) log('lot change',{previous:s.sizing?.lots,...plan})
+        s.sizing=plan
+        if (!plan.lots) throw Error('Insufficient funds including charges and price buffer')
+        Object.assign(t,plan)
+        return paper?ask:limit
+      }
       const price=paper ? quote.last_price :
         Number((Math.ceil(quote.last_price*(1+MARKET_PROTECTION_PCT)/t.tickSize)*t.tickSize).toFixed(2))
       if (paper) Object.assign(t,planPurchase(s.availableCapital,price,t.lotSize,OPT_FREEZE,scenarioCharges))
@@ -5128,13 +5155,56 @@ function makeCH(s,paper,saveOverride) {
   })
 }
 
+const selectionFile=path.join(__dirname,'target_strategy.json')
+let selection={active:f7.strategy}
+try {
+  if (fs.existsSync(selectionFile)) {
+    const value=JSON.parse(fs.readFileSync(selectionFile,'utf8'))
+    if (![value.active,value.pending??value.active].every(id=>registry.some(r=>r.strategy===id))) throw Error()
+    selection=value
+  } else {
+    for (const file of [TM_DAY_STATE_FILE,TM_PAPER_DAY_STATE_FILE]) {
+      if (!fs.existsSync(file)) continue
+      const prior=JSON.parse(fs.readFileSync(file,'utf8'))
+      if (prior.strategy===ch.strategy && (prior.trade || prior.pending || prior.date===dateIST(Date.now()) && started(prior)))
+        selection={active:ch.strategy,pending:f7.strategy,date:dateIST(Date.now())}
+    }
+  }
+} catch { selection.error='Review strategy storage before trading' }
+
+function saveSelection(next) {
+  fs.writeFileSync(selectionFile+'.tmp',JSON.stringify(next))
+  fs.renameSync(selectionFile+'.tmp',selectionFile)
+  selection=next
+}
+
 function loadCH(date,file) {
   try {
     const saved = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file,'utf8')) : null
-    if (saved?.strategy === ch.strategy && (!saved.date || !Array.isArray(saved.tradeHistory) ||
+    if (registry.some(r=>r.strategy===saved?.strategy) && (!saved.date || !Array.isArray(saved.tradeHistory) ||
         (!!saved.trade !== ['placing','pending_fill','active','closing'].includes(saved.status)) ||
         (saved.pending && !saved.trade))) throw Error()
-    const state = newDay(date,saved)
+    const state = targetDay(date,saved,selection.active)
+    if (selection.error || state.strategy!==selection.active) state.fault=selection.error || 'Strategy mismatch. Review required'
+    if (isF7(state)) {
+      if (!Array.isArray(state.levels) || !Array.isArray(state.zones) ||
+          ![state.slCount,state.slCountPreNoon,state.slCountPostNoon].every(n=>Number.isInteger(n) && n>=0) ||
+          state.slCount!==state.slCountPreNoon+state.slCountPostNoon)
+        state.fault='Incomplete strategy state. Review required'
+      state.levels??=[]
+      state.zones??=[]
+      if (state.trade) {
+        const t=state.trade
+        if (!t.reference || !Number.isFinite(t.slLevel)) throw Error()
+        if (![t.o1,t.v2,t.changes].every(Array.isArray)) {
+          state.fault='Incomplete stop history. Review required'
+          t.o1Incomplete=true
+          t.o1=[]
+          t.v2=[]
+          t.changes=[]
+        }
+      }
+    }
     if (state.status === 'placing' && !state.pending) state.recoveredIntent = true
     return state
   } catch {
@@ -5171,11 +5241,15 @@ function setAuto(choice) {
 function syncAuto(date) {
   if (autoDate !== date) {
     autoDate = date
-    _pdhlLiveState.enabled = autoDecision(autoSaved,date) && (!autoSaved.userId || autoSaved.userId === loadSession()?.user_id)
+    _pdhlLiveState.enabled = false
   }
 }
 
 function ensureCH(date) {
+  if (selection.pending && date>selection.date && !_tmState.trade && !_tmPaperState.trade) {
+    try { saveSelection({active:selection.pending}) }
+    catch { selection.error='Could not activate queued strategy' }
+  }
   syncAuto(date)
   if (!liveCH || (_tmState.date !== date && !_tmState.trade)) {
     _tmState = loadCH(date,TM_DAY_STATE_FILE)
@@ -5190,9 +5264,11 @@ function ensureCH(date) {
   loadingLevels = Promise.all([fetchNiftyDailyCandles(date),getNfoInstruments()]).then(([candles,contracts])=>{
     const option=nearestOption(contracts,date,'CE',1)
     if (!option?.contractLot) throw Error('Missing NIFTY contracts')
-    const levels = {...dailyLevels(date,candles),expiryDate:option.expiry,expiryDay:option.expiry===date,lotSize:option.contractLot}
+    const levels = {expiryDate:option.expiry,expiryDay:option.expiry===date,lotSize:option.contractLot}
+    const expiries=new Set(Object.values(_nfoArchive).map(i=>i.expiry))
     for (const state of [_tmState,_tmPaperState]) {
-      if (!state.invalid && state.date===date && (!state.levels.length || !state.expiryDate)) Object.assign(state,levels)
+      if (!state.invalid && state.date===date && (!state.levels.length || !state.expiryDate))
+        Object.assign(state,levels,isF7(state)?f7History(date,candles,expiries,levels.expiryDay):dailyLevels(date,candles))
     }
     auditCH('daily levels validated',levels)
   }).catch(()=>{retryLevelsAt=Date.now()+30000; auditCH('daily levels unavailable')})
@@ -6303,7 +6379,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
       const c   = Number(avl.live_balance ?? avl.cash ?? 0)
       const col = parseFloat(avl.collateral || 0)
       if (!_tmState.trade) {
-        _tmState.availableCapital=eq?.net ?? null
+        _tmState.availableCapital=isF7(_tmState)?realisedFunds(eq):eq?.net ?? null
       }
       funds = {
         cash:      c,
@@ -8006,7 +8082,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
       if (position?.quantity === 0) return
       controls.push({source,status,fault,symbol:t.symbol,at:t.at,product:t.product,
         entrySpot:t.entrySpot,qty:t.confirmedQty,held:!!t.held,cancelling:!!t.holdCancel,
-        ...holdMetrics(t,position,isExpiry)})
+        ...holdMetrics(t,position,isExpiry),...(isF7(t)?{eligible:false}:{})})
     }
     if (_tmState.trade?.confirmedQty) addControl(_tmState.trade,'auto',_tmState.status,_tmState.fault)
     if (_manualTradesDate === today) for (const t of _manualTrades) {
@@ -8111,6 +8187,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
         touchedLevel:      _atmState.touchedLevel,
         touchedSide:       _atmState.touchedSide,
       },
+      selection,
       tm: liveCH.view(),
       paper: paperCH.view(),
     }
@@ -8242,6 +8319,32 @@ app.post('/api/live/lots', async (req,res) => {
   } catch { res.status(500).json({error:'Unable to save lot selection'}) }
 })
 
+app.get('/api/live/target-strategy',(req,res)=>res.json(selection))
+app.post('/api/live/target-strategy',async (req,res)=>{
+  const id=req.body?.strategy
+  if (!registry.some(r=>r.strategy===id)) return res.status(400).json({error:'Unknown strategy'})
+  if (!getAccessToken()) return res.status(401).json({error:'Connect Zerodha to verify positions'})
+  try {
+    const book=await brokerBook()
+    const date=dateIST(Date.now())
+    ensureCH(date)
+    const states=[_tmState,_tmPaperState]
+    const next=chooseStrategy(selection.active,id,date,states)
+    if (selection.error || !next || otherBusy() ||
+        book.positions.some(p=>p.quantity!==0) || book.protectedSymbols.length ||
+        book.orders.some(o=>!['COMPLETE','CANCELLED','REJECTED'].includes(o.status)))
+      return res.status(409).json({error:'Resolve positions, pending orders or state errors first'})
+    const change=next.active!==selection.active
+    if (change && !setAuto(autoChoice(date,false,_tmState))) throw Error()
+    saveSelection(next)
+    if (change) {
+      liveCH=paperCH=null
+      ensureCH(date)
+    }
+    res.json(selection)
+  } catch { res.status(503).json({error:'Could not verify broker state or save strategy'}) }
+})
+
 app.post('/api/live/scenario-paper-close', async (req,res) => {
   ensureCH(dateIST(Date.now()))
   if (!req.body?.tradeId || _tmPaperState.trade?.tradeId!==req.body.tradeId || _tmPaperState.invalid)
@@ -8253,11 +8356,16 @@ app.post('/api/live/scenario-paper-close', async (req,res) => {
 app.post('/api/live/pdhl-enable', (req,res) => {
   const {enabled} = req.body ?? {}
   if (typeof enabled !== 'boolean' || req.body.targetMode === false)
-    return res.status(400).json({error:'Only Scenario H AUTO can be changed'})
+    return res.status(400).json({error:'Only Target Mode AUTO can be changed'})
   if (enabled && !getAccessToken()) return res.status(401).json({error:'Connect Zerodha first'})
   const date = dateIST(Date.now())
   syncAuto(date)
-  if (!setAuto({...autoChoice(date,enabled,_tmState),userId:loadSession()?.user_id}))
+  if (enabled) {
+    ensureCH(date)
+    if (selection.error || _tmState.invalid || _tmState.fault)
+      return res.status(409).json({error:selection.error || _tmState.fault || 'Review Target Mode state first'})
+  }
+  if (!setAuto({...autoChoice(date,enabled,_tmState),strategy:selection.active,userId:loadSession()?.user_id}))
     return res.status(503).json({error:'AUTO disabled. Could not save choice. Check server storage.'})
   res.json({enabled,targetMode:true,autoError:false})
 })

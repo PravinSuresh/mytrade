@@ -1,3 +1,14 @@
+.target-select {
+  max-width: 100%;
+  padding: 7px;
+  background: #111824;
+  color: #e4efff;
+  border: 1px solid #456080;
+  border-radius: 6px;
+}
+.target-compare { overflow-x: auto; margin: 18px 0; }
+.target-compare summary { cursor: pointer; color: #8dbfff; }
+.ch-rules .target-compare table { min-width: 720px; }
 .ch-rules {
   width: 100%;
   max-width: 1080px;

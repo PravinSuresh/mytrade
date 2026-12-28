@@ -4,16 +4,14 @@ export const targetModeConfig = Object.freeze({
   marketOpenTime: '09:15', openingStrategyEndTime: '09:20', levelSelectionCutoff: '10:15',
   afternoonSessionStart: '12:00', expiryEntryEnd: '13:30', afternoonEntryEnd: '14:00', squareOffTime: '15:15',
   openingZonePercentage: 0.045, openingSLPercentage: 0.09,
-  regularZonePercentage: 0.12, regularSLPercentage: 0.12,
+  regularZonePercentage: 0.12, regularSLPercentage: 0.135,
   immediateReversalEnabled: true, maxImmediateReversals: 1,
   maxSLBeforeNoon: 2, maxSLAfterNoon: 2,
   expiryStep:100, expiryLockStep:50, expiryThirdLock:200,
   intermediate:[[50,5],[75,20],[100,50],[150,75],[200,100],[300,200]],
   weekdays:{
-    1:{day:'Monday',locks:[[40,5],[60,20],[100,60],[150,90],[200,150]],target:250,strict:true},
-    3:{day:'Wednesday',locks:[[20,5],[50,30],[65,50]],target:75,strict:true},
-    4:{day:'Thursday',locks:[[25,5],[50,30],[70,50]],target:100},
-    5:{day:'Friday',locks:[[30,5],[60,30],[90,60],[120,90]],target:150},
+    3:{day:'Wednesday',locks:[[50,30],[75,50]],target:100},
+    5:{day:'Friday',locks:[[50,5],[75,20],[100,50],[150,100]],target:200},
   },
   startingCapital:30000, milestone:50000, maxLots:27,
   maxTickAgeMs: 5000, orderTimeoutMs: 10000, maxExitAttempts: 3,
@@ -261,11 +259,11 @@ export function protectPremium(t, price, log) {
     t.premiumFloor = clean(t.entryPremium + pct(t.entryPremium,lock))
     log('premium lock',{lock,floor:t.premiumFloor})
   }
-  if (rule && (rule.strict ? t.profitPct > rule.target : t.profitPct >= rule.target)) return 'target'
+  if (rule && t.profitPct >= rule.target) return 'target'
   if (price <= t.premiumFloor) return 'lock_profit'
 }
 
-export function protect(t, price, log) {
+export function protect(t, price) {
   const sign = t.type === 'CE' ? 1 : -1
   if (t.held) return (price - t.entrySpot) * sign <= 0 ? 'hold_entry' : undefined
   if (t.manualPosition) return
@@ -373,18 +371,20 @@ export function observe(s, tick, log, allow) {
 }
 
 // Called only once, after every exit order is terminal and the broker confirms flat.
-export function finish(s, now, pnl, exitPrem, log) {
+export function finish(s, now, pnl, exitPrem, log, onClosed) {
   if (!s.trade || !s.exit) return
   const t = s.trade, x = s.exit
   const time = clock(x.filledAt ?? x.at)
   log("exit confirmed",{reason:x.reason,spot:x.price,pnl})
-  s.tradeHistory.push({...t,reason:x.reason,exitSpot:x.price,exitPrem,pnl,closedAt:ist(x.filledAt ?? now).slice(11,19)})
+  s.tradeHistory.push({...t,reason:x.reason,exitSpot:x.price,exitPrem,pnl,closedAt:ist(x.filledAt ?? now).slice(11,19),
+    exitFilledAt:x.filledAt??now,grossPnl:exitPrem!=null && t.bought?clean((exitPrem-t.entryPremium)*t.bought):null})
   s.cumulPnl += pnl ?? 0
   s.lastClosedSymbol = t.symbol
   s.lastClosedAt = now
   s.trade = s.exit = s.pending = null
   s.status = 'idle'
   s.armed = false
+  if (onClosed) return onClosed(s,t,x,exitPrem,now,log)
   if (x.reason === 'sl' && !t.additional) {
     s.slCount++
     if (time < c.afternoonSessionStart) s.slCountPreNoon++

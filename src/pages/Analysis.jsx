@@ -1,4 +1,6 @@
 import OptionsPnLRules from './OptionsPnLRules'
+import {registry,f7,isF7} from '../../strategies/targetRegistry.js'
+const strategyName=id=>registry.find(r=>r.strategy===id)?.name??id
 import { createPortal } from 'react-dom'
 import { useState, useRef, useEffect, useMemo } from 'react'
 import { createChart, ColorType, LineStyle } from 'lightweight-charts'
@@ -39,7 +41,7 @@ function PaperTrades({paper, readOnly}) {
     : paper.fault || paper.reason || paper.notice || (!active && paper.blocked)
   return <section className="an__live-history" aria-label="Paper trades">
     <div className="an__live-hist-title an__paper-title">
-      <strong>Paper Trades · Scenario H</strong>
+      <strong>Paper Trades · {strategyName(paper?.strategy)}</strong>
       {paper && <><span>ON · {paper.status.replaceAll('_',' ')}</span>
         {paper.spotFresh != null && <span>NIFTY feed {paper.spotFresh ? 'fresh' : 'stale'}</span>}
         <span>{active ? 'Open trade' : 'Last trade'} {formatResult(summary({paper}))}</span></>}
@@ -95,10 +97,18 @@ function ScenarioPanel({liveData,closeTmTrade,tmCloseLoading,update}) {
   const tm = paper ? liveData.paper : liveData.tm
   const t = tm.trade
   const number = v => v == null ? '—' : v.toLocaleString('en-IN',{maximumFractionDigits:4})
-  const historical = (tm.levels ?? []).filter(l => l.historical)
+  const historical = (tm.eligible ?? tm.levels ?? []).filter(l => l.historical)
+  const pending=liveData.selection?.pending
+  const lock=!tm.expiryDay && f7.locks[tm.session-1]
   return <div className="an__gg-panel">
     <div className="an__gg-row">
-      <span className="an__gg-title">Target Mode · {tm.strategy} · {paper ? "Paper" : "Live"}</span>
+      <label>Trading Strategy <select className="target-select" value={pending??tm.strategy}
+        disabled={!!(liveData.readOnly || liveData.tm.trade || liveData.paper?.trade || liveData.tm.pending || liveData.paper?.pending || liveData.controls?.length)}
+        onChange={e=>update('target-strategy',{strategy:e.target.value})}>
+        {registry.map(r=><option key={r.strategy} value={r.strategy}>{r.name}</option>)}
+      </select></label>
+      {pending && <strong>Next session · {strategyName(pending)}</strong>}
+      <span className="an__gg-title">Target Mode · {strategyName(tm.strategy)} · {paper ? "Paper" : "Live"} · Live AUTO {enabled?'on':'off'}</span>
       <strong>{tm.status.toUpperCase()}</strong>
       {tm.spotFresh != null && <span>NIFTY feed {tm.spotFresh ? 'fresh' : 'stale'} &middot; Last tick {tm.spotAgeSeconds == null ? 'unavailable' : tm.spotAgeSeconds+'s ago'}</span>}
       {tm.rangeRecovery && <span>{tm.spotFresh ? 'Verifying morning candles' : 'Recovery waiting for live NIFTY'}</span>}
@@ -115,8 +125,28 @@ function ScenarioPanel({liveData,closeTmTrade,tmCloseLoading,update}) {
         ['Expiry',tm.expiryDate ? (tm.expiryDay?'Expiry day':'Non-expiry')+' · '+tm.expiryDate : 'Waiting'],
         ['Window IST',tm.window ?? 'Closed'],['Next window IST',tm.next ?? '—'],
         ['Day high',number(tm.high)],['Day low',number(tm.low)],['Zone armed',tm.armed?'Yes':'No'],
-        ['Additional trade',tm.additionalUsed?'Used':tm.extra?'Eligible':'No'],
-        ['Available margin',fmtRs(tm.availableCapital)],['Calculated lots',number(tm.lots)],['Calculated qty',number(tm.quantity)],
+        ...(isF7(tm)?[
+          ['Session after expiry',tm.expiryDay?'Expiry':number(tm.session)],
+          ['Realised capital',fmtRs(tm.availableCapital)],
+          ['R2',tm.slCount && !t && !tm.dayDone?(tm.armed?'Armed':'Waiting for inside tick'):'Inactive'],
+          ['F7 average / threshold',tm.average==null?'Missing data':number(tm.average)+'% / '+f7.threshold+'% · '+(tm.average<f7.threshold?'Active':'Inactive')],
+          ['First signal IST',tm.firstSignal?tm.firstSignal.time+(tm.firstSignal.rejected?' rejected':' accepted'):'Waiting'],
+          ['Zone width',tm.zones?.length?'±'+tm.zones[0].width+'%':'Waiting'],
+          ['CE / PE triggers',number(tm.triggers?.upper)+' / '+number(tm.triggers?.lower)],
+          ['Daily SL',tm.slCount+' / '+f7.maxStops+' · '+tm.remaining+' available now'],
+          ['Afternoon base + carry',f7.base+' + '+tm.carry+(tm.carried==null?' projected':'')],
+          ['L11 trigger',lock?'+'+lock[0]+'%':'None'],
+          ['Affordable / final lots (last check)',number(tm.sizing?.affordable)+' / '+number(tm.sizing?.lots)],
+          ['Next milestone',tm.lots && tm.lots<f7.maxLots?fmtRs(f7.startingCapital+tm.lots*f7.milestone):'—'],
+          ...(t?[
+            ['Entry IST',t.openedAt],['Strike / lots',number(t.strike)+' / '+number(t.lots)],
+            ['SL source',t.source],['Distance to SL',number(Math.abs(tm.spot-t.slLevel))],
+            ['V2 / O1',t.v2.length+'/'+f7.candles+' · '+t.o1.length+'/'+f7.candles+' ('+t.outside+' outside)'],
+            ['Temporary SL until',t.temporary?new Date(t.expires).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata'}):'—']
+          ]:[])
+        ]:[['Additional trade',tm.additionalUsed?'Used':tm.extra?'Eligible':'No']]),
+        ['Available margin',fmtRs(isF7(tm) && !paper?liveData.funds?.total:tm.availableCapital)],
+        ['Eligible lots',number(tm.lots)],['Eligible qty',number(tm.quantity)],
         [t ? 'Open trade P&L' : 'Last trade P&L',formatResult(t && !paper ? summary(liveData) : tradePnl(t ?? tm.tradeHistory.at(-1),!!t))],
         ['Active level',tm.touchedLevel ? tm.touchedLevel.name + ' ' + number(tm.touchedLevel.level) : 'Waiting'],
         ...(tm.zones ?? []).map(z=>[z.name + ' zone',number(z.lower)+' – '+number(z.upper)]),
@@ -134,6 +164,10 @@ function ScenarioPanel({liveData,closeTmTrade,tmCloseLoading,update}) {
       </div>)}
     </div>
     {(tm.fault || tm.notice || tm.reason) && <div role="status" className="an__live-note">{tm.fault || tm.reason || tm.notice}</div>}
+    {!!t?.changes?.length && <details className="an__live-settings">
+      <summary>Stop changes ({t.changes.length})</summary>
+      {t.changes.map((event,i)=><div key={i}>{event.time.slice(11,19)} IST · {event.reason} · {number(event.previous)} → {number(event.revised)}{event.widened?' (widened)':''}</div>)}
+    </details>}
     <details className="an__live-settings">
       <summary>Historical untouched levels ({historical.length})</summary>
       {historical.map(l=><div key={l.level}>{l.date} · {l.side} · {number(l.level)}</div>)}
@@ -241,7 +275,7 @@ function OptionsPnL({mobile,controls,hidden}) {
       })
       const d = await r.json()
       if (!r.ok || d.error) throw Error(d.error || 'Request failed')
-      if (path === 'position-action') {
+      if (path === 'position-action' || path === 'target-strategy') {
         const refresh = await fetch('/api/live/pdhl-state')
         if (!refresh.ok) throw Error('Refresh failed. Check Kite.')
         setLiveData(await refresh.json())
@@ -275,7 +309,7 @@ function OptionsPnL({mobile,controls,hidden}) {
       <div className="an__live">
       {/* ─ Header ─ */}
       <div className="an__live-hdr">
-        <span className="an__live-title">LIVE TRADING · Scenario H</span>
+        <span className="an__live-title">LIVE TRADING · {strategyName(liveData?.tm?.strategy)}</span>
         {liveData && (
           <span className={`an__live-status an__live-status--${status}`}>
             {STATUS_LABEL[status] ?? status}
@@ -378,7 +412,7 @@ function OptionsPnL({mobile,controls,hidden}) {
               {formatResult(result)}
             </span>
             <span className="an__live-fsep">·</span>
-            <span className="an__live-flbl" title={liveData.readOnly ? "Executed NIFTY buy orders today" : "Closed Scenario H trades"}>Trades</span>
+            <span className="an__live-flbl" title={liveData.readOnly ? "Executed NIFTY buy orders today" : "Closed Target Mode trades"}>Trades</span>
             <span className="an__live-fval">{liveData.tradeCount ?? liveData.tm?.tradeHistory?.length ?? '—'}</span>
           </div>
           <div className="an__live-cap-row">
@@ -428,7 +462,7 @@ function OptionsPnL({mobile,controls,hidden}) {
                       <td>{bot.entryPremium > 0 ? '₹'+(bot.entryPremium*bot.confirmedQty).toFixed(2) : '—'}</td>
                       <td>{bot.entryPremium > 0 ? '₹'+bot.entryPremium.toFixed(2) : '—'}</td>
                       <td>{fmtLevel(bot.entrySpot)}</td><td>{liveData.tm.status.replaceAll('_',' ')}</td><td>{formatResult(result)}</td>
-                      <td>AUTO</td><td>—</td><td>Scenario H</td>
+                      <td>AUTO</td><td>—</td><td>{strategyName(liveData.tm?.strategy)}</td>
                     </tr>}
                     {!bot && !rows.length && <tr><td colSpan={13}>No session trades yet</td></tr>}
                     {(() => {
@@ -564,8 +598,8 @@ function ChartView() {
     for (let day = 1; day <= daysInMonth; day++) {
       const dateStr = `${calYear}-${String(m).padStart(2,'0')}-${String(day).padStart(2,'0')}`
       const dow     = (new Date(dateStr + 'T00:00:00').getDay() + 6) % 7 // Mon=0
-      if (dow === 5 || dow === 6) { cells.push({ type: 'weekend', day, dateStr }); continue }
       const info = tradingDayMap[dateStr]
+      if (dow >= 5 && !info) { cells.push({ type: 'weekend', day, dateStr }); continue }
       cells.push({ type: 'trading', day, dateStr, dayType: info?.dayType ?? 'holiday', info })
     }
     return cells
@@ -765,7 +799,7 @@ function ChartView() {
         <span className="an__label">Year</span>
         <select className="an__select" value={calYear} onChange={e => setCalYear(e.target.value)}>
           <option value="">— Year —</option>
-          {Array.from({ length: 5 }, (_, i) => curYear - i).map(y => (
+          {Array.from({ length: curYear - 2015 + 1 }, (_, i) => curYear - i).map(y => (
             <option key={y} value={y}>{y}</option>
           ))}
         </select>

@@ -1,0 +1,207 @@
+import {clock,dateIST,dailyLevels,entry,targetModeConfig as h} from './ch.js'
+import {f7 as c} from './targetRegistry.js'
+import {zone,allocation,initial,manage,bucket,round} from './f7Risk.js'
+
+export function history(date,bars,expiries,expiryDay) {
+  const days=[...new Map(bars.map(b=>[b[0].slice(0,10),b])).entries()]
+    .filter(([d])=>d<date && Date.parse(date)-Date.parse(d)<=365*86400000)
+    .sort(([a],[b])=>a.localeCompare(b))
+  const levels=dailyLevels(date,days.map(([,b])=>b))
+  const last=days.slice(-5)
+  const average=last.length===5 && last.every(([,b])=>b[1]>0 && b[1]>=b[3] && b[1]<=b[2])
+    ?round(last.reduce((sum,[,b])=>sum+(b[2]-b[3])*100/b[1],0)/5):null
+  const prior=days.findLastIndex(([d])=>expiries.has(d))
+  const session=expiryDay?0:prior<0 || Date.parse(date)-Date.parse(days[prior][0])>10*86400000?null:days.length-prior
+  return {...levels,average,session}
+}
+
+export function blocked(s,time) {
+  if (s.fault || s.dayDone) return s.fault || s.reason || 'Trading completed'
+  if (s.status!=='idle') return s.status
+  if (s.average==null) return 'Missing five completed daily ranges'
+  if (s.session==null) return 'Previous NIFTY expiry unavailable'
+  if (s.gap) return 'Incomplete feed. Verifying minute candles'
+  if (time<c.marketOpenTime) return 'Before open'
+  if (time>=c.cutoff) return 'Entry cutoff'
+  if (!allocation(s,time).remaining) return 'SL allowance exhausted'
+  if (!s.opening) return 'Waiting for official open'
+  if (s.fallback && time<c.noon) return 'Waiting for noon range'
+}
+
+const inside=(z,p)=>p>=z.lower && p<=z.upper
+const nearest=(levels,p)=>levels.sort((a,b)=>Math.abs(a.level-p)-Math.abs(b.level-p))[0]
+function select(s,ref,time,log) {
+  s.touchedLevel=ref
+  s.zones=[zone(ref,time)]
+  s.armed=true
+  log(ref.historical?'historical level selected':'reference selected',ref)
+  log('zone entered',s.zones[0])
+}
+
+export function advance(s,time,log) {
+  s.phase=time<c.reduce?'Early':'Reduced'
+  if (s.touchedLevel) s.zones=[zone(s.touchedLevel,time)]
+  if (!s.touchedLevel && time>=c.fallback && !s.fallback && s.high<s.pdh && s.low>s.pdl) s.fallback=true
+  if (time>=c.noon && s.opening && !s.gap) {
+    if (s.carried==null) {
+      s.carried=allocation(s,time).carry
+      log('SL carry',{carry:s.carried})
+    }
+    if (s.fallback && !s.zones.length) {
+      s.zones=[zone({name:'Day high',level:s.high},time),zone({name:'Day low',level:s.low},time)]
+      log('frozen zones',{zones:s.zones})
+    }
+  }
+}
+
+export function triggers(s,time) {
+  if (!s.touchedLevel) return
+  return zone(s.touchedLevel,time,time<c.openingStrategyEndTime && !s.openInside && !s.slCount?c.accelerated:undefined)
+}
+
+function candle(s,at,price) {
+  const start=bucket(at)
+  const old=s.bar
+  if (old?.at!==start) {
+    s.bar={at:start,open:price,high:price,low:price,close:price}
+    if (old?.at===start-300000 && !old.partial) return old
+  } else {
+    old.high=Math.max(old.high,price)
+    old.low=Math.min(old.low,price)
+    old.close=price
+  }
+}
+
+export function observe(s,tick,log,allow) {
+  const {at,price,open}=tick,time=clock(at)
+  if (dateIST(at)!==s.date || time<c.marketOpenTime || at<s.lastTick || at===s.lastTick && price===s.spot) return
+  const missing=tick.live && (s.lastTick?at-s.lastTick>h.maxTickAgeMs:time>c.marketOpenTime)
+  if (!s.opening && open>0 && s.levels.length) {
+    s.open=s.high=s.low=s.spot=open
+    s.opening=open>s.pdh?'Gap up':open<s.pdl?'Gap down':'Normal'
+    s.eligible=s.levels.filter(l=>!l.historical || s.opening!=='Normal')
+    const ref=nearest(s.eligible.filter(l=>inside(zone(l,c.marketOpenTime),open)),open)
+    if (ref) {
+      s.openInside=true
+      select(s,ref,time,log)
+    }
+  }
+  const prev=s.spot??price
+  if ((missing || tick.backup) && s.opening) {
+    s.recoverAfter=Math.floor(at/60000)*60000+60000
+    s.gap=true
+    s.armed=false
+  }
+  s.lastTick=at
+  s.spot=price
+  const bar=candle(s,at,price)
+  const t=s.trade
+  if (t && !s.exit) {
+    const reason=manage(t,s.gap?null:bar,price,at,log)
+    if (reason) return {reason,price,at}
+  }
+  if (!s.opening) return
+  if (s.gap) {
+    s.high=Math.max(s.high,price,tick.high||price)
+    s.low=Math.min(s.low,price,tick.low||price)
+    return
+  }
+  advance(s,time,log)
+  s.high=Math.max(s.high,price,tick.high||price)
+  s.low=Math.min(s.low,price,tick.low||price)
+  if (t || s.dayDone || s.fault || time>=c.cutoff) return
+  const hadLevel=!!s.touchedLevel
+  if (!hadLevel) {
+    const hit=s.fallback?s.zones.filter(z=>inside(z,price)):
+      s.eligible.filter(l=>Math.min(prev,price)<=l.level && Math.max(prev,price)>=l.level)
+    const ref=nearest(hit,s.fallback?price:prev)
+    if (!ref) return
+    select(s,ref,time,log)
+  }
+  const z=s.zones[0], trigger=triggers(s,time)
+  if (!s.armed) {
+    if (inside(z,price) && allocation(s,time).remaining) {
+      s.armed=true
+      log('re-entry armed',z)
+    }
+    return
+  }
+  let type
+  if (!s.slCount && time>=c.reduce) {
+    if (!hadLevel || !bar || clock(bar.at)<c.reduce) return
+    if (bar.close>z.upper && bar.close>bar.open) type='CE'
+    if (bar.close<z.lower && bar.close<bar.open) type='PE'
+  } else {
+    if (prev<=trigger.upper && price>trigger.upper) type='CE'
+    if (prev>=trigger.lower && price<trigger.lower) type='PE'
+  }
+  if (!type || !allow || blocked(s,time)) return
+  const sl=initial(s,type,price,trigger.width===c.accelerated)
+  if (!sl) return
+  s.armed=false
+  log(s.slCount?'R2 breakout':'zone breakout',{type,price})
+  if (!s.firstSignal) {
+    const rejected=s.average<c.threshold && ((time>=c.openingStrategyEndTime && time<c.reduce) || time>=c.noon)
+    s.firstSignal={time,at,rejected}
+    log(rejected?'F7 rejected':'F7 accepted',{average:s.average,time})
+    if (rejected) {
+      Object.assign(s,{dayDone:true,status:'done',reason:'F7 low range in restricted window'})
+      return
+    }
+  }
+  log(sl.temporary?'Temporary candle SL':'Initial SL',sl)
+  return {...entry(s,type,price,at),...sl,session:s.session,strategy:c.strategy,version:c.version,
+    activatedAt:at,expires:sl.temporary?at+c.duration:null,changes:[],v2:[],o1:[],outside:0}
+}
+
+// Rebuild chronological facts only. Never infer R2 order from a candle's wick.
+export function recover(s,bars,until,log) {
+  const start=Date.parse(s.date+'T'+c.marketOpenTime+':00+05:30')
+  const end=Date.parse(s.date+'T'+until+':00+05:30')
+  if (!s.gap || !bars.length || bars.length!==(end-start)/60000 || bars[0][1]!==s.open) return false
+  if (end<s.recoverAfter) return false
+  // Validate the entire response before changing a stop or selecting a level.
+  if (!bars.every((row,i)=>{
+    if (!Array.isArray(row)) return false
+    const [stamp,o,h,l,close]=row
+    return Date.parse(stamp)===start+i*60000 && [o,h,l,close].every(Number.isFinite) &&
+      l>0 && h>=Math.max(o,close) && l<=Math.min(o,close)
+  })) return false
+  let high=s.open,low=s.open,bar
+  const t=s.trade
+  for (const [i,[,o,h,l,close]] of bars.entries()) {
+    const at=start+i*60000,time=clock(at)
+    if (!s.touchedLevel && !s.fallback && time>=c.fallback && high<s.pdh && low>s.pdl) s.fallback=true
+    if (s.fallback && time>=c.noon && !s.zones.length) {
+      s.zones=[zone({name:'Day high',level:high},time),zone({name:'Day low',level:low},time)]
+    }
+    if (!s.touchedLevel && (!s.fallback || time>=c.noon)) {
+      const hits=s.fallback?s.zones.filter(z=>l<=z.upper && h>=z.lower):s.eligible.filter(r=>l<=r.level && h>=r.level)
+      if (hits.length>1) return false
+      if (hits.length) select(s,hits[0],until,log)
+    }
+    high=Math.max(high,h)
+    low=Math.min(low,l)
+    if (i%5===0) bar={at,open:o,high:h,low:l}
+    Object.assign(bar,{high:Math.max(bar.high,h),low:Math.min(bar.low,l),close})
+    if (t && i%5===4 && bar.at>=(t.filledAt??t.at) && bar.at>(t.lastBar??0)) {
+      if (t.type==='CE'?bar.high>t.entrySpot:bar.low<t.entrySpot) t.favourable=true
+      manage(t,bar,s.spot,at+60000,log)
+    }
+  }
+  if (until===c.noon && s.fallback && !s.zones.length)
+    s.zones=[zone({name:'Day high',level:high},until),zone({name:'Day low',level:low},until)]
+  s.high=Math.max(high,s.high)
+  s.low=Math.min(low,s.low)
+  s.gap=false
+  advance(s,until,log)
+  s.armed=!!s.touchedLevel && !t && !s.slCount
+  if (s.bar?.at===bar.at) {
+    s.bar.open=bar.open
+    s.bar.high=Math.max(s.bar.high,bar.high)
+    s.bar.low=Math.min(s.bar.low,bar.low)
+  }
+  delete s.recoverAfter
+  log('F7 history restored',{until})
+  return true
+}

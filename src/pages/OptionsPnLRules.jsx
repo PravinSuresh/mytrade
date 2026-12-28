@@ -1,5 +1,8 @@
 import { targetModeConfig as ch } from '../../strategies/ch.js'
 import './OptionsPnLRules.css'
+import {useState,useEffect} from 'react'
+import {registry,f7,isF7} from '../../strategies/targetRegistry.js'
+import {comparison,tables} from '../../strategies/targetRules.js'
 
 function Comparison({ title, columns, rows }) {
   return <table>
@@ -20,13 +23,36 @@ function expiryLock(peak) {
 }
 
 export default function OptionsPnLRules() {
+  const [active,setActive]=useState(null)
+  const [preview,setPreview]=useState(null)
+  useEffect(()=>{
+    const abort=new AbortController()
+    fetch('/api/live/target-strategy',{signal:abort.signal}).then(r=>r.json())
+      .then(data=>setActive(registry.find(r=>r.strategy===data.active))).catch(()=>{})
+    return ()=>abort.abort()
+  },[])
+  const selected=preview??active??f7
   return <article className="ch-rules">
     <header>
-      <span>{ch.strategy} &middot; Live AUTO and paper trading</span>
+      <span>Active strategy · {active?.name??'Unavailable'}</span>
       <h1>P&amp;L rules</h1>
       <p>All times are IST. Entry windows exclude the end time. The engine requests square-off at <strong>{ch.squareOffTime}</strong>.</p>
     </header>
-    <div className="ch-rules__grid">
+    <label>Strategy preview <select className="target-select" value={selected.strategy}
+      onChange={e=>setPreview(registry.find(r=>r.strategy===e.target.value))}>
+      {registry.map(r=><option key={r.strategy} value={r.strategy}>{r.name}</option>)}
+    </select></label>
+    <p>{selected.description}</p>
+    <details open className="target-compare"><summary>Compare strategies</summary>
+      <Comparison title="Key differences" columns={['Parameter',...registry.map(r=>r.name)]} rows={comparison}/>
+    </details>
+    {isF7(selected)?<>
+      <p>Use the nearest expiry NIFTY ATM option. Monitor PDH and PDL, adding untouched levels on gap opens. Select the nearest zone containing the open, otherwise wait for a level touch. Before {f7.openingStrategyEndTime}, an outside open followed by a touch uses ±{f7.accelerated}% triggers. If still strictly inside yesterday’s range without a selection at {f7.fallback}, freeze the pre-noon extremes at noon and wait for either zone.</p>
+      <p>From {f7.reduce}, wait for a completed green close above the zone for CE or red close below for PE. R2 uses an immediate full breakout after a new inside tick. For a quick stop, use the latest completed boundary-intersecting candle before the stop candle if its extreme is adverse. The temporary stop expires after {f7.duration/60000} minutes.</p>
+      <p>V2 starts after favourable movement. O1 checks the first {f7.candles} full candles independently. Permanent changes only tighten protection. Exit on a spot stop, premium floor, manual sale or square-off. Positive gross realised profit ends trading. Lots are capped by funds, charges, price buffer and quantity limits.</p>
+      <div className="ch-rules__grid">{tables.map(([title,columns,rows])=>
+        <section key={title}><Comparison {...{title,columns,rows}}/></section>)}</div>
+    </>:<div className="ch-rules__grid">
       <section>
         <Comparison title="Trading windows" columns={['Day','Morning','Afternoon']} rows={[
           ['Non-expiry',<>{ch.marketOpenTime} to {ch.openingStrategyEndTime}<br/>{ch.openingStrategyEndTime} to {ch.levelSelectionCutoff}</>,ch.afternoonSessionStart+' to '+ch.afternoonEntryEnd],
@@ -51,9 +77,10 @@ export default function OptionsPnLRules() {
         <p>Booking a profit ends expiry trading. On other days, one extra breakout before {ch.openingStrategyEndTime} can use a remaining morning allowance. It counts once on purchase, even if it wins. Trading ends when it closes.</p>
       </section>
       <section>
-        <Comparison title="Non-expiry premium gains" columns={['Day','Peak → floor','Book profit']}
-          rows={Object.values(ch.weekdays).map(r=>[r.day,r.locks.map(([p,f])=>p+'% → '+f+'%').join(', '),(r.strict?'Above ':'At or above ')+r.target+'%'])}/>
-        <Comparison title="Other premium locks" columns={['Peak gain','Non-expiry Tuesday floor','Expiry floor']}
+        <Comparison title="Non-expiry premium gains · Hybrid 2" columns={['Day','Peak → floor','Book profit']}
+          rows={Object.values(ch.weekdays).map(r=>[r.day,r.locks.map(([p,f])=>p+'% → '+f+'%').join(', '),'At or above '+r.target+'%'])}/>
+        <p>Monday, Thursday and non-expiry Tuesday retain the +100% floor at +250% with no fixed booking target.</p>
+        <Comparison title="Other premium locks" columns={['Peak gain','Non-expiry Mon, Tue, Thu floor','Expiry floor']}
           rows={ch.intermediate.map(([peak,lock])=>['+'+peak+'%','+'+lock+'%',expiryLock(peak)])}/>
         <p>Gains are relative to the entry premium. The highest milestone reached sets the floor. An exit triggers when the premium falls to or below it. The fill price can differ.</p>
         <p>Above +{ch.expiryStep*3}%, the expiry floor rises by {ch.expiryLockStep} percentage points per full {ch.expiryStep}-point gain. Expiry rules take priority on any weekday.</p>
@@ -65,6 +92,6 @@ export default function OptionsPnLRules() {
         <p>Paper trading starts with &#8377;{ch.startingCapital.toLocaleString('en-IN')} and carries realised results forward. Live sizing uses Kite’s net available margin.</p>
         <p>Start with one lot and add one per &#8377;{ch.milestone.toLocaleString('en-IN')}, up to {ch.maxLots} lots. Live orders are reduced to fit the protected price and quantity limit. Broker approval still applies.</p>
       </section>
-    </div>
+    </div>}
   </article>
 }

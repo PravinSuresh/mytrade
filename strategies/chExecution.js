@@ -1,5 +1,9 @@
 import {entryCutoff, rangeFault, recoverRange, targetModeConfig as c, clock, dateIST, advance, blocked, observe, finish, protect, windowInfo, calculateLots, protectPremium} from './ch.js'
 
+import {isF7,f7} from './targetRegistry.js'
+import * as rules from './f7.js'
+import {premium as lock,allocation,eligibleLots,closed} from './f7Risk.js'
+
 const terminal = o => ['COMPLETE','REJECTED','CANCELLED'].includes(o.status)
 const conflict = 'Broker position or orders require review'
 const orderConflict = 'Broker orders or GTT on position. Manual review required'
@@ -42,6 +46,10 @@ export function entryEnabled(paper, live, weeklyReady) {
 
 export function controller(s, io) {
   const {now,log,save} = io
+  const modern=isF7(s)
+  const cutoff=()=>modern?f7.cutoff:entryCutoff(s)
+  const watchPremium=modern?lock:protectPremium
+  const windowAt=time=>modern?{window:time>=f7.marketOpenTime && time<f7.cutoff?f7.marketOpenTime+' – '+f7.cutoff:null}:windowInfo(s,time)
   let busy = null, nextCheck = 0
   let holdCommand = null
   function persist() {
@@ -53,8 +61,9 @@ export function controller(s, io) {
   }
   function allowed(t) {
     const time = clock(now())
-    return windowInfo(s,time).window && (!t.additional || windowInfo(s,time).extra) && io.enabled() && fresh() && !s.fault && !s.dayDone && dateIST(now()) === s.date &&
-      time < entryCutoff(s) && time >= c.marketOpenTime &&
+    return windowAt(time).window && (!modern || !s.gap && allocation(s,time).remaining && (clock(t.at)<f7.reduce)===(time<f7.reduce)) &&
+      (!t.additional || windowAt(time).extra) && io.enabled() && fresh() && !s.fault && !s.dayDone && dateIST(now()) === s.date &&
+      time < cutoff() && time >= c.marketOpenTime &&
       t.opening === (time < c.openingStrategyEndTime) &&
       (clock(t.at) < c.afternoonSessionStart) === (time < c.afternoonSessionStart) &&
       now() - t.at <= c.maxTickAgeMs && !io.occupied()
@@ -72,12 +81,15 @@ export function controller(s, io) {
     s.status = s.dayDone ? 'done' : 'idle'
     s.notice = reason
     log('entry cancelled',{reason})
+    if (modern) s.lastExecutionFailure={reason,at:now(),tradeId:cancelled?.tradeId}
     persist()
     io.release?.(cancelled)
   }
   function start(t) {
     if (!allowed(t) || s.trade || s.status !== 'idle') return
     s.status = 'placing'
+    t.strategy=s.strategy
+    t.version=1
     s.trade = t
     s.notice = null
     if (t.reversal) { s.reversals++; log('immediate reversal',{type:t.type}) }
@@ -102,6 +114,12 @@ export function controller(s, io) {
       }
       requestExit('eod')
     } else if (s.opening && !s.dayDone) {
+      if (modern) {
+        const time=clock(now())
+        if (time>=f7.noon && s.carried==null && !fresh()) s.gap=true
+        if (!s.gap) rules.advance(s,time,log)
+        return
+      }
       if (io.requireCoverage && !s.touchedLevel && !s.fallback && !s.fault &&
           clock(now()) >= c.levelSelectionCutoff && !fresh()) {
         s.fault = 'Missing spot feed at range cutoff'
@@ -118,7 +136,7 @@ export function controller(s, io) {
     if (s.lastTick === t.at && t.price === s.spot) return
     if (clock(now()) >= c.squareOffTime) return heartbeat()
     s.backupSpot=!!t.backup
-    const action = observe(s,t,log,!t.backup && io.enabled() && !io.occupied())
+    const action = (modern?rules.observe:observe)(s,t,log,!t.backup && io.enabled() && !io.occupied())
     if (action?.reason) requestExit(action.reason,action.at,action.price)
     else if (action) start(action)
     persist()
@@ -192,7 +210,7 @@ export function controller(s, io) {
           o.quantity !== p.qty || !Number.isInteger(o.filled_quantity) || o.filled_quantity < 0 || o.filled_quantity > p.qty)
         return fail(conflict)
       if (!terminal(o)) {
-        const urgent = p.side === 'BUY' && (s.exit || !windowInfo(s,clock(now())).window || t.opening && clock(now())>=c.openingStrategyEndTime || !io.enabled())
+        const urgent = p.side === 'BUY' && (s.exit || !windowAt(clock(now())).window || t.opening && clock(now())>=c.openingStrategyEndTime || !io.enabled())
         if (!p.cancel && (urgent || now()-p.at >= c.orderTimeoutMs)) {
           p.cancel = true
           persist()
@@ -211,6 +229,13 @@ export function controller(s, io) {
       if (p.side === 'BUY') {
         if (!net) return drop('Entry rejected or cancelled')
         t.orderId=o.order_id
+        if (modern) {
+          const stamp=Date.parse(String(o.exchange_update_timestamp||o.exchange_timestamp).replace(' ','T')+'+05:30')
+          t.filledAt=Number.isFinite(stamp)?stamp:io.paper?p.at:now()
+          if (t.temporary) t.expires=t.filledAt+f7.duration
+          t.activatedAt=t.filledAt
+          log('entry fill',{price:o.average_price,qty:n,at:t.filledAt})
+        }
         t.entryPremium = ((t.entryPremium || 0)*t.confirmedQty + n*(o.average_price || 0))/net
         if (t.additional && !s.additionalUsed) {
           s.additionalUsed=true
@@ -229,6 +254,7 @@ export function controller(s, io) {
           const timestamp=o.exchange_update_timestamp || o.exchange_timestamp
           const filledAt=Date.parse(String(timestamp).replace(' ','T')+'+05:30')
           s.exit.filledAt=Number.isFinite(filledAt) ? filledAt : io.paper ? p.at : now()
+          log('exit fill',{price:o.average_price,qty:n,at:s.exit.filledAt,reason:s.exit.reason})
         }
         t.soldValue = (t.soldValue || 0) + n*(o.average_price || 0)
         if (n === p.qty) t.attempts = 0
@@ -245,7 +271,7 @@ export function controller(s, io) {
       if (!net && t.confirmedQty && !outstanding.some(o=>o.tradingsymbol===t.symbol)) {
         // External closure cannot safely be attributed to a strategy stop.
         s.exit = {reason:'external close',at:now(),price:s.spot}
-        finish(s,now(),null,null,log)
+        finish(s,now(),null,null,log,modern?closed:null)
         persist()
         io.release?.(t)
         return
@@ -258,7 +284,7 @@ export function controller(s, io) {
       t.charges = io.charges?.(t.entryPremium,exitPrem,t.bought) ?? 0
       const pnl = Number((t.soldValue - t.entryPremium*t.bought - t.charges).toFixed(2))
       if (Number.isFinite(s.availableCapital)) s.availableCapital = Number((s.availableCapital+pnl).toFixed(2))
-      const reversal = finish(s,now(),pnl,exitPrem,log)
+      const reversal = finish(s,now(),pnl,exitPrem,log,modern?closed:null)
       persist()
       io.release?.(t)
       io.closed(t,exitPrem)
@@ -319,7 +345,7 @@ export function controller(s, io) {
     if (!t.held && !t.manualPosition && !s.exit && net > 0 && net === t.qty) {
       const price = io.premium?.(t) ?? matching[0]?.last_price
       const peak = t.peakPremium
-      const reason = protectPremium(t,price,log)
+      const reason = watchPremium(t,price,log)
       if (reason) requestExit(reason)
       else if (peak !== t.peakPremium) persist()
     }
@@ -377,17 +403,22 @@ export function controller(s, io) {
   function checkRange() {
     const time = clock(now())
     return io.morningBars && s.opening && s.status === 'idle' && !s.dayDone &&
-      dateIST(now()) === s.date && time > c.marketOpenTime && time < entryCutoff(s) &&
-      rangeFault(s)
+      dateIST(now()) === s.date && time > c.marketOpenTime && time < cutoff() && rangeFault(s)
   }
-  const rangeEnd = () => clock(now()) < c.levelSelectionCutoff ? clock(now()) : c.levelSelectionCutoff
+  const needsHistory=()=>modern ? io.morningBars && s.gap && now()>=(s.recoverAfter??0) &&
+    clock(now())>c.marketOpenTime && s.date===dateIST(now()) : checkRange()
+  const rangeEnd = () => modern || clock(now()) < c.levelSelectionCutoff ? clock(now()) : c.levelSelectionCutoff
   async function restoreRange() {
     retryRangeAt = Infinity
     try {
       const until = rangeEnd()
       const bars = await io.morningBars(s.date,until)
-      if (checkRange() && fresh() && rangeEnd() === until && recoverRange(s,bars,until,log)) {
+      if (needsHistory() && fresh() && rangeEnd() === until && (modern?rules.recover:recoverRange)(s,bars,until,log)) {
         persist()
+        if (modern && s.trade && !s.exit && protect(s.trade,s.spot,log)==='sl') {
+          requestExit(s.trade.changes.length?'dynamic_sl':'sl')
+          await pump(true)
+        }
         if (!s.fault) log('morning range recovered',{zones:s.zones})
       } else log('morning range unverified')
     } catch { log('morning range recovery failed') }
@@ -396,7 +427,7 @@ export function controller(s, io) {
   function heartbeat() {
     const was = s.exit
     timer()
-    if (now() >= retryRangeAt && checkRange() && fresh()) void restoreRange()
+    if (now() >= retryRangeAt && needsHistory() && fresh()) void restoreRange()
     return pump(!was && !!s.exit)
   }
   function manual() {
@@ -411,13 +442,17 @@ export function controller(s, io) {
   }
   function view() {
     const time = clock(now())
-    const reason = blocked(s,time) || io.unavailable?.() || (!io.enabled() && 'AUTO off') || (!fresh() && 'Waiting for fresh spot') ||
+    const reason = (modern?rules.blocked:blocked)(s,time) || io.unavailable?.() || (!io.enabled() && 'AUTO off') || (!fresh() && 'Waiting for fresh spot') ||
       (io.occupied() && 'Another position or order') || (!s.armed && 'Waiting for level or zone entry')
-    const lots = Number.isFinite(s.availableCapital) ? calculateLots(s.availableCapital) : null
+    const lots = Number.isFinite(s.availableCapital) ? (modern?eligibleLots:calculateLots)(s.availableCapital) : null
+    if (modern) return {...s,...allocation(s,time),...windowAt(time),lots,quantity:lots && s.lotSize?lots*s.lotSize:null,
+      triggers:rules.triggers(s,time),blocked:reason||null,spotFresh:!!fresh(),rangeRecovery:!!s.gap,
+      spotAgeSeconds:s.lastTick?Math.max(0,Math.floor((now()-s.lastTick)/1000)):null}
     return {...s,spotAgeSeconds:s.lastTick ? Math.max(0,Math.floor((now()-s.lastTick)/1000)) : null,spotFresh:!!fresh(),rangeRecovery:!!checkRange(),...windowInfo(s,time),lots,quantity:lots && s.lotSize ? lots*s.lotSize : null,blocked:reason || null, morningLeft:Math.max(0,c.maxSLBeforeNoon-s.slCountPreNoon),
       afternoonLeft:Math.max(0,c.maxSLAfterNoon-s.slCountPostNoon)}
   }
   async function setHold(t,value,expiry) {
+    if (modern) return false
     if (busy) await busy
     if (busy || !t || s.trade !== t || s.status !== 'active' || s.pending || s.exit ||
         !!t.held === value || t.holdCancel || !(t.entrySpot > 0)) return false
@@ -430,7 +465,7 @@ export function controller(s, io) {
     const t=s.trade
     if (!t?.confirmedQty || s.exit || t.held || t.manualPosition) return
     const peak=t.peakPremium
-    const reason=protectPremium(t,price,log)
+    const reason=watchPremium(t,price,log)
     if (reason) { requestExit(reason); return pump(true) }
     if (peak!==t.peakPremium) persist()
   }

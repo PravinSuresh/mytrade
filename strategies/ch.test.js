@@ -66,8 +66,8 @@ test('5 09:20 changes zone only',()=>{
 test('6 regular CE and PE SL',()=>{
   const s=day()
   spot(s,'09:20',25000)
-  assert.equal(entry(s,'CE',25030,at('09:20')).slLevel,24999.964)
-  assert.equal(entry(s,'PE',24970,at('09:20')).slLevel,24999.964)
+  assert.equal(entry(s,'CE',25030,at('09:20')).slLevel,24996.2095)
+  assert.equal(entry(s,'PE',24970,at('09:20')).slLevel,25003.7095)
   assert.equal(spot(s,'09:21',25031).type,'CE')
 })
 for(const [name,open,price,want] of [
@@ -146,11 +146,9 @@ test('live purchases use margin and reduce lots within available funds',()=>{
   assert.throws(()=>planLivePurchase({net:51999.99},800,65,1755))
   assert.throws(()=>planLivePurchase({available:{cash:50000}},148,65,1755))
 })
-for (const [day,levels,target,strict] of [
-  [21,[[40,5],[60,20],[100,60],[150,90],[200,150]],250,true],
-  [23,[[20,5],[50,30],[65,50]],75,true],
-  [24,[[25,5],[50,30],[70,50]],100,false],
-  [25,[[30,5],[60,30],[90,60],[120,90]],150,false],
+for (const [day,levels,target] of [
+  [23,[[50,30],[75,50]],100],
+  [25,[[50,5],[75,20],[100,50],[150,100]],200],
 ]) test('non-expiry locks and booking on December '+day,()=>{
   const t={entryPremium:100,expiry:false,at:Date.parse('2026-12-'+day+'T10:00:00+05:30')}
   for (const [gain,floor] of levels) {
@@ -161,12 +159,12 @@ for (const [day,levels,target,strict] of [
     assert.equal(protectPremium({...t},100+floor,noop),'lock_profit')
   }
   assert.equal(protectPremium(t,100+target-0.05,noop),undefined)
-  assert.equal(protectPremium(t,100+target,noop),strict?undefined:'target')
+  assert.equal(protectPremium(t,100+target,noop),'target')
   assert.equal(protectPremium(t,100+target+0.05,noop),'target')
 })
-test('Tuesday milestones never move spot SL or reduce the floor',()=>{
-  const t={at:Date.parse('2026-12-22T10:00:00+05:30'),entryPremium:100,type:'CE',entrySpot:25000,slLevel:24970,expiry:false}
-  for(const [price,floor] of [[149,undefined],[150,105],[175,120],[200,150],[250,175],[300,200],[400,300],[900,300]]) {
+for (const day of [21,22,24]) test('non-expiry trailing floors on December '+day,()=>{
+  const t={at:Date.parse('2026-12-'+day+'T10:00:00+05:30'),entryPremium:100,type:'CE',entrySpot:25000,slLevel:24970,expiry:false}
+  for(const [price,floor] of [[149,undefined],[150,105],[175,120],[200,150],[250,175],[300,200],[350,200],[400,300],[900,300]]) {
     assert.equal(protectPremium(t,price,noop),undefined)
     assert.equal(t.premiumFloor,floor)
   }
@@ -180,7 +178,7 @@ test('expiry spot SL uses signal time and remains independent of premium locks',
     Object.assign(t,{expiry:true,entryPremium:20})
     protect(t,25000+sign*120,noop)
     protectPremium(t,120,noop)
-    assert.equal(t.slLevel,25000-sign*(opening?22.5:30))
+    assert.equal(t.slLevel,25000-sign*(opening?22.5:33.75))
     assert.equal(protect(t,t.slLevel,noop),'sl')
   }
 })
@@ -664,8 +662,8 @@ test('spot SL and profit lock survive restart',async()=>{
   const m=await active()
   await m.e.premium(200)
   m.restart()
-  assert.equal(m.s.trade.lockedPct,60)
-  await m.e.premium(160)
+  assert.equal(m.s.trade.lockedPct,50)
+  await m.e.premium(150)
   m.fill(65,'COMPLETE',110)
   await m.beat('09:19:02')
   assert.equal(m.s.slCount,0)
@@ -971,7 +969,7 @@ for (const paper of [true,false]) {
       assert.equal(m.s.zones[0].upper,25030)
       await m.tick('09:20:01',25035)
       assert.equal(m.orders.length,used===1 ? 1 : 0)
-      if (used===1) assert.equal(m.s.trade.initialSL,25004.958)
+      if (used===1) assert.equal(m.s.trade.initialSL,25001.20275)
       else assert.equal(m.e.view().blocked,'SL allowance exhausted')
     }
   })

@@ -1,0 +1,132 @@
+import {f7 as c} from './targetRegistry.js'
+import {clock,ist} from './ch.js'
+
+export const round = n=>Number(n.toFixed(8))
+export const bucket = at=>Math.floor(at/300000)*300000
+export const opposite = (z,type)=>type==='CE'?z.lower:z.upper
+export function zone(ref,time,width=time<c.reduce?c.early:c.late) {
+  const d=ref.level*width/100
+  return {...ref,width,lower:round(ref.level-d),upper:round(ref.level+d)}
+}
+export function allocation(s,time) {
+  const morningLeft=Math.max(0,c.morning-s.slCountPreNoon)
+  const carry=Math.min(1,morningLeft)
+  const afternoonLeft=Math.max(0,c.base+carry-s.slCountPostNoon)
+  return {morningLeft,carry,afternoonLeft,remaining:Math.min(c.maxStops-s.slCount,time<c.noon?morningLeft:afternoonLeft)}
+}
+export const eligibleLots = capital=>Math.min(c.maxLots,1+Math.floor(Math.max(0,capital-c.startingCapital)/c.milestone))
+export function size(capital,margin,price,lot,freeze,charges) {
+  if (![capital,margin,price,lot,freeze].every(Number.isFinite) || price<=0 || !Number.isSafeInteger(lot) || lot<=0)
+    throw Error('Missing capital or contract data')
+  let affordable=Math.min(c.maxLots,Math.floor(freeze/lot))
+  const funds=Math.min(capital,margin)
+  while (affordable>0) {
+    const qty=lot*affordable
+    if (price*qty+charges(price,price,qty)<=funds) break
+    affordable--
+  }
+  const eligible=eligibleLots(capital), lots=Math.min(eligible,affordable)
+  return {eligible,affordable,lots,qty:lots*lot,margin,capital,next:eligible<c.maxLots?c.startingCapital+eligible*c.milestone:null}
+}
+
+export function premium(t,price,log) {
+  if (!(t.entryPremium>0 && price>0 && Number.isFinite(price))) return
+  t.currentPremium=price
+  t.peakPremium=Math.max(t.peakPremium??t.entryPremium,price)
+  t.profitPct=round((price/t.entryPremium-1)*100)
+  t.highestPct=round((t.peakPremium/t.entryPremium-1)*100)
+  const lock=!t.expiry && c.locks[t.session-1]
+  if (!lock) return
+  if (!t.premiumFloor && t.highestPct>=lock[0]) {
+    t.lockedPct=lock[1]
+    t.premiumFloor=round(t.entryPremium*(1+lock[1]/100))
+    log('L11 activated',{floor:t.premiumFloor,price})
+  }
+  if (price<=t.premiumFloor) return 'lock_profit'
+}
+
+export function initial(s,type,spot,accelerated) {
+  const z=s.zones[0], ce=type==='CE'
+  const adverse=v=>ce?v<spot:v>spot
+  let sl=opposite(z,type), source='Opposite boundary'
+  if (accelerated) {
+    const delta=(ce?s.low:s.high)-z.level
+    const cap=round(Math.abs(delta)*100/z.level)>c.extreme
+    sl=round(z.level+delta*(cap?c.fraction:1))
+    source=cap?'Reduced opening extreme':'Opening extreme'
+  }
+  const temp=ce?s.special?.low:s.special?.high
+  if (temp>0 && adverse(temp)) return {initialSL:temp,slLevel:temp,source:'Temporary candle',temporary:temp}
+  if (adverse(sl)) return {initialSL:sl,slLevel:sl,source}
+}
+
+export function manage(t,bar,spot,at,log) {
+  const ce=t.type==='CE', sign=ce?1:-1
+  const ref=t.reference, reduced=opposite(zone(ref,c.reduce),t.type)
+  function revise(value,reason,expiry=false) {
+    if (!expiry && sign*(value-(t.permanent??t.slLevel))>0) t.permanent=value
+    if (!expiry && sign*(value-t.slLevel)<=0) return
+    const event={previous:t.slLevel,revised:value,level:ref.level,spot,time:ist(at),reason,bar,widened:sign*(value-t.slLevel)<0}
+    t.changes.push(event)
+    t.slLevel=value
+    t.source=reason
+    t.activatedAt=at
+    log('SL modification',event)
+  }
+  if (bar && bar.at>=(t.filledAt??t.at) && bar.at>(t.lastBar??0)) {
+    const z=zone(ref,clock(bar.at))
+    t.lastBar=bar.at
+    if ([z.upper,z.lower].some(v=>bar.low<=v && bar.high>=v)) t.intersection=bar
+    const outside=ce?bar.close>z.upper:bar.close<z.lower
+    if (t.o1.length<c.candles && !t.o1Incomplete) {
+      t.o1.push(bar)
+      if (outside) t.outside++
+      if (t.o1.length===c.candles) {
+        log('O1 evaluation',{outside:t.outside})
+        if (t.outside===c.candles) revise(ref.level,'O1 reference')
+        else if (t.o1.some(b=>{
+          const bounds=zone(ref,clock(b.at))
+          return b.close>=bounds.lower && b.close<=bounds.upper
+        })) revise(reduced,'O1 inside')
+      }
+    }
+    if (t.favourable && Math.max(bar.open,bar.close)>=z.lower && Math.min(bar.open,bar.close)<=z.upper) {
+      if (t.v2.at(-1)?.at!==bar.at-300000) t.v2=[]
+      t.v2.push(bar)
+      if (t.v2.length>c.candles) t.v2.shift()
+      if (t.v2.length===c.candles) {
+        if (!t.v2Activated) log('V2 activation',{bar,reduced})
+        t.v2Activated=true
+        revise(reduced,'V2 overlap')
+      }
+    } else t.v2=[]
+  }
+  if (t.temporary && at>=t.expires) {
+    delete t.temporary
+    const normal=opposite(zone(ref,clock(at)),t.type)
+    revise(t.permanent!=null && sign*(t.permanent-normal)>0?t.permanent:normal,'Temporary SL expired',true)
+  }
+  if (sign*(spot-t.entrySpot)>0) t.favourable=true
+  if (sign*(spot-t.slLevel)<=0) return t.changes.length?'dynamic_sl':'sl'
+}
+
+export function closed(s,t,x,exitPrem,now,log) {
+  const fill=x.filledAt??now, time=clock(fill)
+  const stop=['sl','dynamic_sl'].includes(x.reason)
+  s.special=null
+  if (stop) {
+    s.slCount++
+    if (time<c.noon) s.slCountPreNoon++
+    else s.slCountPostNoon++
+    if (x.at-(t.filledAt??t.at)<=c.duration && t.intersection?.at<bucket(x.at)) s.special=t.intersection
+    log('SL execution',{time,count:s.slCount,special:s.special})
+  }
+  s.profitBooked=exitPrem!=null && exitPrem>t.entryPremium
+  log('capital adjustment',{capital:s.availableCapital})
+  if (s.profitBooked || !stop || !allocation(s,c.noon).afternoonLeft || s.slCount>=c.maxStops || clock(now)>=c.cutoff) {
+    s.dayDone=true
+    s.status='done'
+    s.reason=s.profitBooked?'Profit booked':!stop?x.reason:clock(now)>=c.cutoff?'Entry cutoff':'SL allowance exhausted'
+    log('trading stopped',{reason:s.reason})
+  }
+}

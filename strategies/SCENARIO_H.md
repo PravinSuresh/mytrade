@@ -17,7 +17,7 @@ Use the nearest listed NIFTY option expiry, including holiday shifts. The instru
 
 Use the previous completed session high and low. Gap opens also admit daily highs and lows from one calendar year untouched by later completed trading ranges. The first touch before 10:15 fixes the level. Otherwise freeze both pre-10:15 extremes. On expiry days, use these zones immediately and rebuild after an initial stop. On non-expiry days both morning windows share two stops. Monitor PDH/PDL through the pause and until 14:00. From noon require a new zone entry and breakout. A frozen zone entered before a late PDH/PDL touch retains priority for that setup. After a stop use the first late PDH/PDL touch if available, otherwise retain the frozen extremes. Ambiguous missing morning data blocks entries. Restricted breakouts expire.
 
-Before 09:20 the zone extends 0.045% each way and the fixed spot stop is 0.09% from entry. Both distances are 0.12% thereafter. Zone expansion leaves an existing stop unchanged. Entry spot and time come from the signal. The broker average determines entry premium.
+Before 09:20 the zone extends 0.045% each way and the fixed spot stop is 0.09% from entry. From 09:20 the zone extends 0.12% each way and the fixed stop is 0.135% from entry. Zone expansion leaves an existing stop unchanged. Entry spot and time come from the signal. The broker average determines entry premium.
 
 ## Exits and sizing
 
@@ -34,10 +34,9 @@ Non-expiry peak → floor and booking thresholds in percent of entry premium gai
 
 | Day | Peak → floor | Book |
 |---|---|---|
-| Monday | 40→5, 60→20, 100→60, 150→90, 200→150 | >250 |
-| Wednesday | 20→5, 50→30, 65→50 | >75 |
-| Thursday | 25→5, 50→30, 70→50 | ≥100 |
-| Friday | 30→5, 60→30, 90→60, 120→90 | ≥150 |
+| Wednesday | 50→30, 75→50 | ≥100 |
+| Thursday and Monday | 50→5, 75→20, 100→50, 150→75, 200→100, 250→100, 300→200 | No fixed target |
+| Friday | 50→5, 75→20, 100→50, 150→100 | ≥200 |
 
 Paper starts at ₹30,000 and carries realised capital forward, checking estimated round-trip charges. Live sizing uses fresh Kite equity.net at entry. Lots equal one plus whole ₹50,000 steps, capped at 27. Reduce live lots to fit the protected premium and freeze quantity. Skip if one lot cannot fit. Broker restrictions may still reject orders.
 

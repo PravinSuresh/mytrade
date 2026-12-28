@@ -15,6 +15,8 @@ dist-ssr
 zerodha_session.json
 ch_auto_state.json
 ch_auto_state.json.tmp
+target_strategy.json
+target_strategy.json.tmp
 .env
 
 # Claude Code memory

@@ -1,4 +1,7 @@
 ﻿
+## Strategy reference
+For questions about chart P&L, Target Mode, lot sizing or manual exits, read [STRATEGY_REFERENCE.md](STRATEGY_REFERENCE.md) first. Verify relevant details against the current code and update the reference when changing those rules.
+
 ## Deployment preference
 Always use absolute Windows source paths in every SCP command, even after cd E:\tradinghelp. Give each upload its own PowerShell code block. Follow these examples for the applicable files, adapting filenames to the changes.
 

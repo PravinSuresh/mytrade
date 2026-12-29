@@ -1,3 +1,5 @@
+import {Worker} from 'node:worker_threads'
+import {OPT_LOT,bsPremium,roundToStrike,computeTradeCharges,scenarioCharges} from './strategies/optionPricing.js'
 import {chartReferences,c6Calendar} from './strategies/c6Chart.js'
 import {replayC6,replayContract} from './strategies/c6Replay.js'
 import { sessionTrades } from './strategies/sessionTrades.js'
@@ -4169,29 +4171,9 @@ app.get('/api/backtest/round-numbers', async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════
 
 // ── Black-Scholes pricer (European options, NIFTY style) ─────────────
-function normCDF(x) {
-  if (x < -8) return 0
-  if (x >  8) return 1
-  // Abramowitz & Stegun rational approximation (error < 7.5e-8)
-  const sign = x >= 0 ? 1 : -1
-  const z    = Math.abs(x)
-  const k    = 1 / (1 + 0.2316419 * z)
-  const poly = k * (0.319381530 + k * (-0.356563782 + k * (1.781477937 + k * (-1.821255978 + k * 1.330274429))))
-  const pdf  = Math.exp(-0.5 * z * z) / Math.sqrt(2 * Math.PI)
-  const cdf  = 1 - pdf * poly
-  return sign === 1 ? cdf : 1 - cdf
-}
 
-function bsPremium(type, S, K, T, r = 0.065, sigma = 0.15) {
-  if (T <= 0) return type === 'CE' ? Math.max(0, S - K) : Math.max(0, K - S)
-  const d1  = (Math.log(S / K) + (r + 0.5 * sigma * sigma) * T) / (sigma * Math.sqrt(T))
-  const d2  = d1 - sigma * Math.sqrt(T)
-  if (type === 'CE') return Math.max(0, S * normCDF(d1)  - K * Math.exp(-r * T) * normCDF(d2))
-  return Math.max(0,                  K * Math.exp(-r * T) * normCDF(-d2) - S * normCDF(-d1))
-}
 
 // ── Helpers ───────────────────────────────────────────────────────────
-function roundToStrike(price) { return Math.round(price / 50) * 50 }
 
 // Next weekly expiry from a YYYY-MM-DD string (same day if already expiry day).
 // Sep-2025+: Tuesday. Pre-Sep-2025: Thursday.
@@ -4448,20 +4430,7 @@ app.get('/api/prevhl/backtest', async (req, res) => {
   }
 })
 
-const OPT_LOT   = 65      // current NIFTY lot size
 
-function computeTradeCharges(ep, xp, lots, filledOrders=2) {
-  const buy  = ep * lots * OPT_LOT
-  const sell = xp * lots * OPT_LOT
-  const turn = buy + sell
-  const br   = 20 * filledOrders
-  const stt  = 0.0015  * sell            // STT 0.15% on sell
-  const nse  = 0.0003503 * turn          // NSE 0.03503%
-  const sebi = turn / 10_000_000         // SEBI ₹10/crore
-  const stmp = 0.00003 * buy             // Stamp 0.003% on buy
-  const gst  = 0.18 * (br + nse + sebi) // GST 18%
-  return Math.round(br + stt + nse + sebi + stmp + gst)
-}
 const OPT_CAP   = 50000   // Rs capital per trade
 const OPT_TTRIG = 160     // pts move to activate trail SL
 const OPT_TSL   = 150     // locked-in pts once trail activates
@@ -4498,6 +4467,27 @@ function capMultiplier(slCount) {
   return 0.5
 }
 
+function chartContract(date,daily,expiries,state) {
+  const contract=replayContract(date,daily,expiries,optExpiry)
+  const listed=_nfoCache.data?.find(i=>i.name==='NIFTY' && i.expiry===contract.expiry && i.contractLot>0)
+  const lot=listed?.contractLot || (state?.date===date && state.expiryDate===contract.expiry && state.lotSize)
+  return {date,contract,lotSize:lot||OPT_LOT,estimatedLot:!lot}
+}
+
+function replayMonth(monthly,res) {
+  return new Promise((resolve,reject)=>{
+    const worker=new Worker(new URL('./strategies/c6Monthly.js',import.meta.url),{workerData:{monthly}})
+    const cancel=()=>worker.terminate()
+    res.once('close',cancel)
+    worker.once('message',resolve)
+    worker.once('error',reject)
+    worker.once('exit',()=>{
+      res.off('close',cancel)
+      reject(Error('Replay ended before returning totals'))
+    })
+  })
+}
+
 app.get('/api/analysis/chart', async (req, res) => {
   if (!getAccessToken()) return res.json({ connected: false })
   const { date } = req.query
@@ -4524,12 +4514,9 @@ app.get('/api/analysis/chart', async (req, res) => {
     let replay
     try {
       const expiries=new Set(Object.values(_nfoArchive).map(i=>i.expiry))
-      const contract=replayContract(actual,daily,expiries,optExpiry)
-      const listed=_nfoCache.data?.find(i=>i.name==='NIFTY' && i.expiry===contract.expiry && i.contractLot>0)
-      const lot=listed?.contractLot || (state?.date===actual && state.expiryDate===contract.expiry && state.lotSize)
       const minutes=await morningBars(actual,'15:30').catch(()=>[])
-      replay=replayC6({date:actual,daily,info,minutes,bars:selectedDayCandles,contract,
-        lotSize:lot||OPT_LOT,estimatedLot:!lot,priceOption:bsPremium,charges:scenarioCharges,strikeFor:roundToStrike})
+      replay=replayC6({...chartContract(actual,daily,expiries,state),daily,info,minutes,bars:selectedDayCandles,
+        priceOption:bsPremium,charges:scenarioCharges,strikeFor:roundToStrike})
     } catch {
       replay={message:'Trade estimates unavailable for this session.',trades:[]}
     }
@@ -4555,11 +4542,22 @@ app.get('/api/analysis/calendar', async (req, res) => {
     const fromMs     = new Date(monthStart).getTime() - 15 * 86400000
     const fromDate   = new Date(fromMs).toISOString().slice(0, 10)
 
-    const [kr,dr]=await Promise.all(['5minute','day'].map(interval=>kiteGet(
-      `/instruments/historical/${NIFTY_INDEX_TOKEN}/${interval}?from=${fromDate}+00:00:00&to=${monthEnd}+23:59:59`
-    )))
-    const days=c6Calendar(dr.data?.candles??[],kr.data?.candles??[],monthStart,monthEnd)
-    return res.json({ connected: true, days })
+    const today=dateIST(Date.now())
+    if (monthStart>today) return res.json({connected:true,days:[],monthly:null})
+    const end=monthEnd<today?monthEnd:today
+    const fetchBars=(interval,from)=>kiteGet(
+      `/instruments/historical/${NIFTY_INDEX_TOKEN}/${interval}?from=${from}+00:00:00&to=${end}+23:59:59`)
+      .then(r=>r.data?.candles??[])
+    const [bars,daily]=await Promise.all([fetchBars('5minute',fromDate),fetchBars('day',since(monthStart))])
+    const days=c6Calendar(daily,bars,monthStart,end)
+    if (!days.length) return res.json({connected:true,days,monthly:null})
+    const minutes=await fetchBars('minute',monthStart).catch(()=>[])
+    if (res.destroyed) return
+    const expiries=new Set(Object.values(_nfoArchive).map(i=>i.expiry))
+    const state=_tmState?.trade || _pdhlLiveState.enabled?_tmState:_tmPaperState
+    const sessions=days.map(({date})=>chartContract(date,daily,expiries,state))
+    const monthly=await replayMonth({sessions,daily,bars,minutes,now:Date.now()},res).catch(()=>null)
+    if (!res.destroyed) return res.json({connected:true,days,monthly})
   } catch (err) {
     console.error('[analysis/calendar]', err.message)
     return res.status(500).json({ connected: true, error: err.message })
@@ -8118,9 +8116,6 @@ function availableMargin(eq) {
   return Number(av.live_balance ?? av.cash) + Number(av.collateral ?? 0)
 }
 
-function scenarioCharges(entry,exit,qty,filledOrders) {
-  return computeTradeCharges(entry,exit,qty/OPT_LOT,filledOrders)
-}
 
 
 

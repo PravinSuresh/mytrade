@@ -120,6 +120,7 @@ export function replayC6({date,daily,info,minutes=[],bars,contract,lotSize,estim
   }
   if (s.trade) Object.assign(model.trades.at(-1),{sl:money(s.trade.slLevel),exitReason:'Open at last observation'})
   model.through=clock(Math.min(until,square))
+  model.incomplete=!s.dayDone && (until+interval<=end || !!s.trade && now>=square)
   if (s.reason) model.message=s.reason
   else if (until<=square && until+interval<=end) model.message='Replay stopped at a gap in candle data.'
   else if (s.trade) model.message??='Open trade excluded from realised totals.'

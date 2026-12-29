@@ -2,7 +2,7 @@ import {minimumMargin} from '../../strategies/lotSizing.js'
 import OptionsPnLRules from './OptionsPnLRules'
 import {registry,f7,isF7,isC6,c6} from '../../strategies/targetRegistry.js'
 import C6Levels from './C6Levels'
-import C6Trades from './C6Trades'
+import C6Trades,{MonthlyEstimate} from './C6Trades'
 import {ist,clock} from '../../strategies/ch.js'
 const strategyName=id=>registry.find(r=>r.strategy===id)?.name??id
 import { createPortal } from 'react-dom'
@@ -573,23 +573,26 @@ export function ChartView() {
   const curYear  = nowIST.getFullYear()
   const [calYear,    setCalYear]    = useState('')
   const [calMonth,   setCalMonth]   = useState('')
-  const [calData,    setCalData]    = useState(null)
-  const [calLoading, setCalLoading] = useState(false)
-  const [calError,   setCalError]   = useState(null)
+  const [calendar,setCalendar]=useState(null)
+  const period=calYear && calMonth ? calYear+'-'+calMonth.padStart(2,'0') : ''
+  const currentCalendar=calendar?.period===period?calendar:null
+  const calData=currentCalendar?.days
+  const calLoading=!!period && !currentCalendar
+  const calError=currentCalendar?.error
 
   useEffect(() => {
-    if (!calYear || !calMonth) { setCalData(null); return }
-    setCalLoading(true); setCalError(null)
-    fetch(`/api/analysis/calendar?year=${calYear}&month=${calMonth}`)
+    if (!period) return
+    const abort=new AbortController()
+    fetch(`/api/analysis/calendar?year=${calYear}&month=${calMonth}`,{signal:abort.signal})
       .then(r => r.json())
       .then(d => {
         if (!d.connected) throw new Error('Zerodha not connected. Please log in first.')
         if (d.error)      throw new Error(d.error)
-        setCalData(d.days)
+        if (!abort.signal.aborted) setCalendar({...d,period})
       })
-      .catch(e => setCalError(e.message))
-      .finally(() => setCalLoading(false))
-  }, [calYear, calMonth])
+      .catch(e => {if (!abort.signal.aborted) setCalendar({period,error:e.message})})
+    return ()=>abort.abort()
+  }, [calYear,calMonth,period])
 
   const calGrid = (() => {
     if (!calData || !calYear || !calMonth) return null
@@ -805,6 +808,8 @@ export function ChartView() {
         <div className="an__empty">Select a trading date and click RUN to view the chart.</div>
       )}
 
+      {period && !calLoading && !calError && <MonthlyEstimate month={MONTH_NAMES[Number(calMonth)-1]+' '+calYear}
+        current={period===nowIST.toISOString().slice(0,7)} summary={currentCalendar?.monthly}/>}
       {focus && <div className="an__chart-legend">
         <div className="an__leg-row">
           <strong>C6-R3 · {data.date} · {overlay.opening}</strong>

@@ -1,6 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {replayContract,replayC6} from './c6Replay.js'
+import {Worker} from 'node:worker_threads'
+import {once} from 'node:events'
+import {monthlyReplay} from './c6Monthly.js'
+import {bsPremium,roundToStrike,scenarioCharges} from './optionPricing.js'
+import {identifyC6R3Levels} from './c6.js'
 
 const date='2026-12-23'
 const start=Date.parse(date+'T09:15:00+05:30')
@@ -64,5 +69,36 @@ test('a wide wick crosses the stop within a tenth of a point',()=>{
   const t=r.trades[0]
   assert.match(t.exitReason,/Spot SL/)
   assert.ok(Math.abs(t.exitSpot-t.sl)<=0.101)
+})
+
+test('monthly worker sums five-lot daily replays, flags missing data and ignores future sessions',async()=>{
+  const dates=[date,'2026-12-24','2026-12-25','2026-12-28']
+  const sessions=dates.map(date=>({date,contract,lotSize:65}))
+  const history=[...daily,...dates.map(d=>[d,25000,25300,24700,25000])]
+  const data=(d,values)=>values.map(([stamp,...rest])=>[stamp.replace(date,d),...rest])
+  const previous=data('2026-12-22',Array.from({length:7},(_,i)=>bar(5*i,25000,i===6?25100:25000,24990)))
+  const first=[bar(0,25000,25045,25000,25045),bar(1,25045,25045,24950,24950)]
+  const second=[bar(0,25000,25000,24950,24950),bar(1,24950,25050,24950,25050)]
+  const bars=[...previous,...previous.map(([stamp,...rest])=>[stamp.replace('2026-12-22',date),...rest]),...data(dates[1],[bar(0)])]
+  // Cover the seven five-minute bars so both sessions use the minute feed.
+  const minutes=[...first,...Array.from({length:33},(_,i)=>bar(i+2,24950)),
+    ...data(dates[1],[...second,...Array.from({length:3},(_,i)=>bar(i+2,25050))])]
+  const now=Date.parse('2026-12-25T16:00:00+05:30')
+  const monthly={sessions,daily:history,bars,minutes,now}
+  const worker=new Worker(new URL('./c6Monthly.js',import.meta.url),{workerData:{monthly}})
+  const [result]=await once(worker,'message')
+  assert.equal(result.days,2)
+  assert.deepEqual(result.skipped,[dates[2]])
+  assert.equal(result.partial.length,2)
+  assert.equal(result.trades,2)
+  const totals=sessions.slice(0,2).map((session,i)=>{
+    const pdhDate=i?date:'2026-12-22'
+    return replayC6({...session,daily:history,info:identifyC6R3Levels(bars,{pdh:25300,pdl:24700,pdhDate},session.date),
+      bars:bars.filter(b=>b[0].startsWith(session.date)),minutes:minutes.filter(b=>b[0].startsWith(session.date)),now,
+      priceOption:bsPremium,charges:scenarioCharges,strikeFor:roundToStrike})
+  })
+  for(const key of ['gross','charges','net'])
+    assert.equal(result[key],Number((totals[0][key]+totals[1][key]).toFixed(2)))
+  assert.equal(monthlyReplay({...monthly,bars:[]}).net,null)
 })
 

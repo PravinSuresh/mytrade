@@ -2,6 +2,29 @@ const number=v=>v==null?'—':v.toLocaleString('en-IN',{minimumFractionDigits:2,
 const rupees=v=>v==null?'—':(v<0?'−':'')+'₹'+number(Math.abs(v))
 const colour=v=>v>0?'gain':v<0?'loss':''
 
+export function MonthlyEstimate({month,summary:s,current}) {
+  return <section className="c6-trades" aria-live="polite">
+    <header>
+      <h3>{month} · {current?'Month-to-date':'Monthly'} estimated net P&amp;L</h3>
+      {s?.days>0 && <strong style={{fontSize:20}} className={colour(s.net)}>{rupees(s.net)}</strong>}
+    </header>
+    {s?.days>0 ? <>
+      <p>C6-R3 · 5 lots · {s.days} sessions · {s.trades} closed trades · {s.wins} wins · {s.losses} losses
+        {' · Gross '}{rupees(s.gross)} · Charges {rupees(s.charges)}</p>
+      <small>Black–Scholes replay · Closed trades only
+        {s.open>0 && ' · '+s.open+' open excluded'}
+        {s.fallback>0 && ' · '+s.fallback+' sessions using 5-minute bars'}
+        {s.estimatedContracts>0 && ' · Estimated lot size or expiry for '+s.estimatedContracts+' sessions'}
+      </small>
+      {!!(s.skipped.length || s.partial.length) && <details>
+        <summary>Incomplete coverage · {s.skipped.length} skipped · {s.partial.length} partial</summary>
+        {s.skipped.length>0 && <p>Excluded dates {s.skipped.join(', ')}</p>}
+        {s.partial.length>0 && <p>Limited history on {s.partial.join(', ')}</p>}
+      </details>}
+    </> : <p>No monthly estimate available for this period.</p>}
+  </section>
+}
+
 export default function C6Trades({replay:r}) {
   const completed=r.trades.filter(t=>t.exit)
   return <section className="c6-trades">

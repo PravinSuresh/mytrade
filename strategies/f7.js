@@ -1,6 +1,7 @@
 import {clock,dateIST,dailyLevels,entry,targetModeConfig as h} from './ch.js'
 import {f7 as c,isC6} from './targetRegistry.js'
 import {zone,allocation,initial,manage,bucket,round} from './f7Risk.js'
+import {trackG3,freezeHour,evaluateG3,restoreHour,gapDay} from './g3.js'
 
 export function history(date,bars,expiries,expiryDay) {
   const days=[...new Map(bars.map(b=>[b[0].slice(0,10),b])).entries()]
@@ -37,6 +38,7 @@ function choose(s,hits,price) {
 }
 function select(s,ref,time,log,at) {
   if (isC6(s)) ref={...ref,strategy:s.strategy,activatedAt:at,type:ref.type??ref.name}
+  if (s.g3?.active) log('G3 first zone entered',{at,type:ref.type,level:ref.level,selection:'Nearest eligible zone, high first on tie'})
   s.touchedLevel=ref
   s.zones=[zone(ref,time)]
   s.armed=true
@@ -49,7 +51,9 @@ function frozenZones(s,high,low,time) {
   return [zone({...config,name:'Day high',level:high},time),zone({...config,name:'Day low',level:low},time)]
 }
 
-export function advance(s,time,log) {
+export function advance(s,time,log,occupied=false) {
+  freezeHour(s,time,log)
+  if (!s.gap) evaluateG3(s,time,log,occupied)
   s.phase=time<c.reduce?'Early':'Reduced'
   if (s.touchedLevel) s.zones=[zone(s.touchedLevel,time)]
   if (!s.touchedLevel && time>=c.fallback && !s.fallback && s.high<s.pdh && s.low>s.pdl) s.fallback=true
@@ -67,7 +71,7 @@ export function advance(s,time,log) {
 
 export function triggers(s,time) {
   if (!s.touchedLevel) return
-  return zone(s.touchedLevel,time,time<c.openingStrategyEndTime && !s.openInside && !s.slCount?c.accelerated:undefined)
+  return zone(s.touchedLevel,time,time<c.openingStrategyEndTime && !s.openInside && !s.slCount && !s.manualReentry?c.accelerated:undefined)
 }
 
 function candle(s,at,price) {
@@ -83,7 +87,7 @@ function candle(s,at,price) {
   }
 }
 
-export function observe(s,tick,log,allow) {
+export function observe(s,tick,log,allow,occupied=false) {
   const {at,price,open}=tick,time=clock(at)
   if (dateIST(at)!==s.date || time<c.marketOpenTime || at<s.lastTick || at===s.lastTick && price===s.spot) return
   const missing=tick.live && (s.lastTick?at-s.lastTick>h.maxTickAgeMs:time>c.marketOpenTime)
@@ -109,6 +113,17 @@ export function observe(s,tick,log,allow) {
   }
   s.lastTick=at
   s.spot=price
+  if (gapDay(s) && time<c.reduce) {
+    if (tick.live && time===c.marketOpenTime && !s.g3) trackG3(s,at,s.open,time)
+    trackG3(s,at,price,time)
+    // Spot OHLC can include wicks between stream updates. Only use these
+    // session extremes while the entire session is still in the first hour.
+    if (tick.live && tick.high>=price && tick.low>0 && tick.low<=price) {
+      trackG3(s,at,tick.high,time)
+      trackG3(s,at,tick.low,time)
+    }
+  }
+  if (gapDay(s) && time>=c.reduce && !s.gap) freezeHour(s,time,log)
   const bar=candle(s,at,price)
   const t=s.trade
   if (t && !s.exit) {
@@ -121,15 +136,16 @@ export function observe(s,tick,log,allow) {
     s.low=Math.min(s.low,price,tick.low||price)
     return
   }
-  advance(s,time,log)
+  advance(s,time,log,occupied)
   s.high=Math.max(s.high,price,tick.high||price)
   s.low=Math.min(s.low,price,tick.low||price)
   if (t || s.dayDone || s.fault || time>=c.cutoff) return
   const hadLevel=!!s.touchedLevel
   if (!hadLevel) {
-    const hit=s.fallback?s.zones.filter(z=>inside(z,price)):
+    const zoneEntry=s.fallback || s.g3?.active
+    const hit=zoneEntry?s.zones.filter(z=>inside(z,price)):
       s.eligible.filter(l=>Math.min(prev,price)<=l.level && Math.max(prev,price)>=l.level)
-    const ref=choose(s,hit,s.fallback?price:prev)
+    const ref=choose(s,hit,zoneEntry?price:prev)
     if (!ref) return
     select(s,ref,time,log,at)
   }
@@ -142,8 +158,9 @@ export function observe(s,tick,log,allow) {
     return
   }
   let type
-  if (!s.slCount && time>=c.reduce) {
-    if (!hadLevel || !bar || clock(bar.at)<c.reduce) return
+  const reentry=s.slCount || s.manualReentry
+  if (!reentry && time>=c.reduce) {
+    if (!hadLevel || !bar || clock(bar.at)<(s.g3?.active?c.noon:c.reduce)) return
     if (bar.close>z.upper && bar.close>bar.open) type='CE'
     if (bar.close<z.lower && bar.close<bar.open) type='PE'
   } else {
@@ -154,7 +171,7 @@ export function observe(s,tick,log,allow) {
   const sl=initial(s,type,price,trigger.width===c.accelerated)
   if (!sl) return
   s.armed=false
-  log(s.slCount?'R2 breakout':'zone breakout',{type,price})
+  log(reentry?'R2 breakout':'zone breakout',{type,price})
   if (!s.firstSignal) {
     const rejected=s.average<c.threshold && ((time>=c.openingStrategyEndTime && time<c.reduce) || time>=c.noon)
     s.firstSignal={time,at,rejected}
@@ -165,13 +182,16 @@ export function observe(s,tick,log,allow) {
     }
   }
   log(sl.temporary?'Temporary candle SL':'Initial SL',sl)
+  const confirmedAt=s.g3?.active?(reentry?at:bar.at+300000):null
+  if (confirmedAt) log('G3 breakout confirmed',{type,confirmedAt,reference:s.touchedLevel.type,price})
   return {...entry(s,type,price,at),...sl,session:s.session,strategy:s.strategy,version:c.version,
+    ...(confirmedAt?{confirmedAt,openingClass:s.opening,openingIndex:s.open,g3:{...s.g3}}:{}),
     ...(isC6(s)?{initialSource:sl.source}:{}),
     activatedAt:at,expires:sl.temporary?at+c.duration:null,changes:[],v2:[],o1:[],outside:0}
 }
 
 // Rebuild chronological facts only. Never infer R2 order from a candle's wick.
-export function recover(s,bars,until,log) {
+export function recover(s,bars,until,log,occupied=false) {
   const start=Date.parse(s.date+'T'+c.marketOpenTime+':00+05:30')
   const end=Date.parse(s.date+'T'+until+':00+05:30')
   if (!s.gap || !bars.length || bars.length!==(end-start)/60000 || bars[0][1]!==s.open) return false
@@ -183,18 +203,21 @@ export function recover(s,bars,until,log) {
     return Date.parse(stamp)===start+i*60000 && [o,h,l,close].every(Number.isFinite) &&
       l>0 && h>=Math.max(o,close) && l<=Math.min(o,close)
   })) return false
+  if (until>=c.reduce) restoreHour(s,bars,log)
   let high=s.open,low=s.open,bar
   const t=s.trade
   for (const [i,[,o,h,l,close]] of bars.entries()) {
     const at=start+i*60000,time=clock(at)
+    if (time>=c.noon) evaluateG3(s,time,log,occupied)
     if (!s.touchedLevel && !s.fallback && time>=c.fallback && high<s.pdh && low>s.pdl) s.fallback=true
     if (s.fallback && time>=c.noon && !s.zones.length) {
       s.zones=frozenZones(s,high,low,time)
     }
-    if (!s.touchedLevel && (!s.fallback || time>=c.noon)) {
-      const hits=s.fallback?s.zones.filter(z=>l<=z.upper && h>=z.lower):s.eligible.filter(r=>l<=r.level && h>=r.level)
-      if (hits.length>1 && !(isC6(s) && s.opening==='Normal' && !s.fallback)) return false
-      if (hits.length) select(s,choose(s,hits,i?bars[i-1][4]:o),until,log,at)
+    const g3=s.g3?.active
+    if (!s.touchedLevel && (!s.fallback || time>=c.noon) && (!g3 || time>=c.noon && time<c.cutoff)) {
+      const hits=s.fallback || g3?s.zones.filter(z=>l<=z.upper && h>=z.lower):s.eligible.filter(r=>l<=r.level && h>=r.level)
+      if (hits.length>1 && !g3 && !(isC6(s) && s.opening==='Normal' && !s.fallback)) return false
+      if (hits.length) select(s,choose(s,hits,g3?o:i?bars[i-1][4]:o),until,log,at)
     }
     high=Math.max(high,h)
     low=Math.min(low,l)
@@ -210,8 +233,8 @@ export function recover(s,bars,until,log) {
   s.high=Math.max(high,s.high)
   s.low=Math.min(low,s.low)
   s.gap=false
-  advance(s,until,log)
-  s.armed=!!s.touchedLevel && !t && !s.slCount
+  advance(s,until,log,occupied)
+  s.armed=!!s.touchedLevel && !t && !s.slCount && !s.manualReentry
   if (s.bar?.at===bar.at) {
     s.bar.open=bar.open
     s.bar.high=Math.max(s.bar.high,bar.high)

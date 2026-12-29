@@ -119,6 +119,7 @@ export function replayC6({date,daily,info,minutes=[],bars,contract,lotSize,estim
     else model.message='15:15 opening price unavailable. Open trade excluded from totals.'
   }
   if (s.trade) Object.assign(model.trades.at(-1),{sl:money(s.trade.slLevel),exitReason:'Open at last observation'})
+  if (s.g3?.active && s.touchedLevel) model.selectedG3=s.touchedLevel.type
   model.through=clock(Math.min(until,square))
   model.incomplete=!s.dayDone && (until+interval<=end || !!s.trade && now>=square)
   if (s.reason) model.message=s.reason

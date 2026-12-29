@@ -1,13 +1,16 @@
 export const MAX_LOTS = 80
 export const STEP = 30000
-export const minimumMargin = n => n===1 ? 0 : 50000 + (n===2 ? 0.01 : (n-2)*STEP)
+export const BASE_MARGIN = 100000
+export const minimumMargin = n => n===1 ? 0 : BASE_MARGIN + (n===2 ? 1 : (n-2)*STEP)
+const rupees=n=>'₹'+n.toLocaleString('en-IN')
+export const lotRule='1 lot below '+rupees(minimumMargin(2))+', 2 from '+rupees(minimumMargin(2))+' and 3 from '+rupees(minimumMargin(3))+'. Adjust by 1 per '+rupees(STEP)+' thereafter, up to '+MAX_LOTS+' lots. Recalculate before each entry.'
 
-// The first threshold is inclusive. Three lots start at ₹80,000.
+// The second lot starts one rupee above the base. Later tiers use full steps.
 export function marginLots(available) {
   if (!Number.isFinite(available)) throw Error('Missing available margin')
   const paise = Math.round(available * 100)
-  if (paise <= 50000 * 100) return 1
-  return Math.min(MAX_LOTS, 2 + Math.floor((paise - 50000 * 100) / (STEP * 100)))
+  if (paise<minimumMargin(2)*100) return 1
+  return Math.min(MAX_LOTS,2+Math.floor((paise-BASE_MARGIN*100)/(STEP*100)))
 }
 
 export function validLots(n) {

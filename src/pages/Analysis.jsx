@@ -1,7 +1,8 @@
-import {minimumMargin} from '../../strategies/lotSizing.js'
+import {minimumMargin,lotRule} from '../../strategies/lotSizing.js'
 import OptionsPnLRules from './OptionsPnLRules'
 import {registry,f7,isF7,isC6,c6} from '../../strategies/targetRegistry.js'
 import C6Levels from './C6Levels'
+import G3Range from './G3Range'
 import C6Trades,{MonthlyEstimate} from './C6Trades'
 import {ist,clock} from '../../strategies/ch.js'
 const strategyName=id=>registry.find(r=>r.strategy===id)?.name??id
@@ -146,7 +147,7 @@ export function ScenarioPanel({liveData,closeTmTrade,tmCloseLoading,update}) {
           ['Afternoon base + carry',f7.base+' + '+tm.carry+(tm.carried==null?' projected':'')],
           ['L11 trigger',lock?'+'+lock[0]+'%':'None'],
           ['Affordable / final lots (last check)',number(tm.sizing?.affordable)+' / '+number(tm.sizing?.lots)],
-          ['Next milestone',tm.lots && tm.lots<f7.maxLots?(tm.lots===1?'> ₹50,000':fmtRs(minimumMargin(tm.lots+1))):'—'],
+          ['Next milestone',tm.lots && tm.lots<f7.maxLots?fmtFunds(minimumMargin(tm.lots+1)):'—'],
           ...(t?[
             ['Entry IST',t.openedAt],['Strike / lots',number(t.strike)+' / '+number(t.lots)],
             ['SL source',t.source],['Distance to SL',number(Math.abs(tm.spot-t.slLevel))],
@@ -173,6 +174,7 @@ export function ScenarioPanel({liveData,closeTmTrade,tmCloseLoading,update}) {
       </div>)}
     </div>
     {isC6(tm) && <C6Levels tm={tm}/>}
+    {isC6(tm) && <G3Range tm={tm}/>}
     {(tm.fault || tm.notice || tm.reason) && <div role="status" className="an__live-note">{tm.fault || tm.reason || tm.notice}</div>}
     {!!t?.changes?.length && <details className="an__live-settings">
       <summary>Stop changes ({t.changes.length})</summary>
@@ -430,7 +432,7 @@ function OptionsPnL({mobile,controls,hidden}) {
           <div className="an__live-cap-row">
             <span className="an__live-cap-lbl">Paper ATM lots</span>
             <strong>{liveData.paper?.trade?.lots ?? liveData.paper?.lots ?? '—'}</strong>
-            <span className="an__live-cap-info">1 lot through ₹50,000 · 2 above · +1 every ₹30,000 from ₹80,000 · 80 max</span>
+            <span className="an__live-cap-info">{lotRule}</span>
           </div>
           {liveData.ordersAvailable === false && <p>Session Trades unavailable. Waiting for Kite orders.</p>}
           {(() => {
@@ -560,6 +562,7 @@ const MONTH_NAMES = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct'
 // ── Sub-tab 4: Chart View ─────────────────────────────────────────────
 export function ChartView() {
   const [showC6,setShowC6]=useState(true)
+  const [showG3,setShowG3]=useState(false)
   const [focusPrice,setFocusPrice]=useState(null)
   const containerRef = useRef(null)
   const chartRef     = useRef(null)
@@ -630,6 +633,7 @@ export function ChartView() {
       if (chartRes.error)      throw new Error(chartRes.error)
       if (!chartRes.c6Overlay) throw Error('Missing C6-R3 chart data')
       setFocusPrice(null)
+      setShowG3(!!chartRes.c6Overlay.selectedG3 || !!chartRes.replay?.selectedG3)
       setData(chartRes)
     } catch (e) {
       setError(e.message)
@@ -713,12 +717,27 @@ export function ChartView() {
     }
     const times=data.selectedDayCandles.map(b=>({time:toChartTime(b[0]),hm:clock(Date.parse(b[0]))}))
       .filter(b=>b.hm>=focus.from)
-    for (const [key,color,title] of [['upper','#38bdf8','Upper'],['level','#fbbf24',focus.name],['lower','#c084fc','Lower']]) {
+    if (showG3 && overlay.g3?.length) {
+      const active=overlay.selectedG3??data.replay?.selectedG3
+      for (const z of overlay.g3) {
+        const selected=active===z.type
+        const color=selected?'#fbbf24':z.name==='G3 High'?'#38bdf8':'#c084fc'
+        for (const key of ['upper','level','lower']) {
+          const centre=key==='level'
+          const points=times.filter(b=>b.hm>=(centre?c6.reduce:c6.noon))
+          if (!points.length) continue
+          const line=chart.addLineSeries({color,lineWidth:centre?(selected?3:2):1,
+            lineStyle:centre?LineStyle.Solid:LineStyle.Dashed,priceLineVisible:false,
+            title:centre?z.name+(selected?' · selected':''):'',crosshairMarkerVisible:false})
+          line.setData(points.map(({time})=>({time,value:z[key]})))
+        }
+      }
+    } else for (const [key,color,title] of [['upper','#38bdf8','Upper'],['level','#fbbf24',focus.name],['lower','#c084fc','Lower']]) {
       const line=chart.addLineSeries({color,title,lineWidth:2,lineType:LineType.WithSteps,
         priceLineVisible:false,crosshairMarkerVisible:false})
       line.setData(times.map(({time,hm})=>({time,value:(hm<c6.reduce?focus.early:focus.late)[key]})))
     }
-    if (overlay.stop && overlay.selected===focus.level)
+    if (overlay.stop && (showG3?overlay.selectedG3:overlay.selected===focus.level))
       selSeries.createPriceLine({price:overlay.stop,title:'SL at load',lineWidth:2,color:'#ff5757',lineStyle:LineStyle.Dashed})
 
     chart.timeScale().fitContent()
@@ -732,7 +751,7 @@ export function ChartView() {
       window.removeEventListener('resize', onResize)
       if (chartRef.current) { chartRef.current.remove(); chartRef.current = null }
     }
-  }, [data, overlay, focus, showC6])
+  }, [data, overlay, focus, showC6, showG3])
 
   return (
     <div className="an__chartview">
@@ -812,15 +831,19 @@ export function ChartView() {
         current={period===nowIST.toISOString().slice(0,7)} summary={currentCalendar?.monthly}/>}
       {focus && <div className="an__chart-legend">
         <div className="an__leg-row">
-          <strong>C6-R3 · {data.date} · {overlay.opening}</strong>
+          <strong>C6-R3 + G3 · {data.date} · {overlay.opening}</strong>
           <span>Previous session {data.prevDate}</span>
-          <label>Inspect zone <select className="target-select" value={focus.level}
+          <label>Inspect zone <select className="target-select" disabled={showG3} value={focus.level}
             onChange={e=>setFocusPrice(Number(e.target.value))}>
             {overlay.refs.map(r=><option key={r.level} value={r.level}>{r.name} {fmtLevel(r.level)} {r.date??''}{r.level===overlay.selected?' · selected':''}</option>)}
           </select></label>
-          <label><input type="checkbox" checked={showC6} onChange={e=>setShowC6(e.target.checked)}/> Other C6-R3 prices</label>
+          {overlay.opening==='Normal' && <label><input type="checkbox" checked={showC6} onChange={e=>setShowC6(e.target.checked)}/> Other C6-R3 prices</label>}
+          {!!overlay.g3?.length && <label><input type="checkbox" checked={showG3} onChange={e=>setShowG3(e.target.checked)}/> G3 frozen range and noon zones</label>}
         </div>
-        <div className="an__leg-row">
+        {showG3 ? <div className="an__leg-row">
+          {overlay.g3.map(z=><span key={z.type}>{z.name} {fmtLevel(z.level)} · {fmtLevel(z.lower)} – {fmtLevel(z.upper)}
+            {z.type===overlay.selectedG3?' · selected at load':z.type===data.replay?.selectedG3?' · simulated selection':' · preview'}</span>)}
+        </div> : <div className="an__leg-row">
           <span style={{color:'#fbbf24'}}>{focus.level===overlay.selected?'Selected at load':'Preview'} · {focus.name} {fmtLevel(focus.level)}</span>
           {[focus.early,focus.late].map((z,i)=>i===0 && focus.from===c6.noon?null:
             <span key={z.width}>{i?'From '+(focus.from===c6.noon?c6.noon:c6.reduce):'Before '+c6.reduce} IST · ±{z.width}% ·
@@ -828,7 +851,7 @@ export function ChartView() {
             </span>)}
           {overlay.opening!=='Normal'?'Gap day · C6-R3 inactive':!overlay.available?'C6-R3 history unavailable':
             overlay.refs.filter(r=>r.type?.startsWith('C6_R3')).length+' intermediate prices'}
-        </div>
+        </div>}
       </div>}
 
       <div ref={containerRef} className="an__chart" />

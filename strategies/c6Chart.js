@@ -3,6 +3,7 @@ import {zone} from './f7Risk.js'
 import {c6} from './targetRegistry.js'
 import {identifyC6R3Levels} from './c6.js'
 import {observe} from './f7.js'
+import {historicalHour,g3Zones} from './g3.js'
 
 export function c6Calendar(daily,rows,start,end) {
   const sessions=[...new Map(daily.map(b=>[b[0].slice(0,10),b]))].sort(([a],[b])=>a.localeCompare(b))
@@ -38,6 +39,10 @@ export function chartReferences(date,daily,previous,bars,state) {
   const normal=preview.opening==='Normal'
   const refs=preview.eligible.slice()
   const selected=saved?.touchedLevel
+  const range=!normal && (saved?.g3?.frozenAt?saved.g3:
+    bars.some(b=>clock(Date.parse(b[0]))>=c6.reduce) && historicalHour(date,bars))
+  const g3=range?g3Zones(range):[]
+  const selectedG3=g3.find(z=>z.type===selected?.type)
   let fallback=saved?.fallback?saved.zones:[]
   if (!saved?.opening && normal && !preview.touchedLevel) {
     // Only infer the noon range from complete morning coverage with no earlier touch.
@@ -51,9 +56,9 @@ export function chartReferences(date,daily,previous,bars,state) {
     }
   }
   for (const r of fallback??[]) if (!refs.some(x=>x.level===r.level)) refs.push(r)
-  const preferred=selected??preview.touchedLevel??fallback?.[0]??
+  const preferred=(selectedG3?null:selected)??preview.touchedLevel??fallback?.[0]??
     refs.slice().sort((a,b)=>Math.abs(a.level-open)-Math.abs(b.level-open))[0]
-  return {info,opening:preview.opening,open,session:pdhDate,available:info.available,
+  return {info,g3,selectedG3:selectedG3?.type,opening:preview.opening,open,session:pdhDate,available:info.available,
     selected:selected?.level,focus:preferred.level,stop:saved?.trade?.slLevel,
     refs:refs.sort((a,b)=>a.level-b.level).map(r=>{
       const ref={name:r.name,level:r.level,strategy:c6.strategy}

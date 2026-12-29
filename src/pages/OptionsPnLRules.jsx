@@ -3,6 +3,7 @@ import './OptionsPnLRules.css'
 import {useState,useEffect} from 'react'
 import {registry,f7,isF7,isC6,defaultStrategy} from '../../strategies/targetRegistry.js'
 import {c6Rules} from '../../strategies/c6Rules.js'
+import {lotRule} from '../../strategies/lotSizing.js'
 import {comparison,tables} from '../../strategies/targetRules.js'
 
 function Comparison({ title, columns, rows }) {
@@ -47,7 +48,7 @@ export function StrategyRules({active}) {
       onChange={e=>setPreview(registry.find(r=>r.strategy===e.target.value))}>
       {registry.map(r=><option key={r.strategy} value={r.strategy}>{r.name}</option>)}
     </select></label>
-    {isC6(selected) && <h2>F7 L11 O1 + C6-R3 – Common Price Rejection</h2>}
+    {isC6(selected) && <h2>F7 L11 O1 + C6-R3 + G3 – Common Price Rejection</h2>}
     <p>{selected.description}</p>
     <details open className="target-compare"><summary>Compare strategies</summary>
       <Comparison title="Key differences" columns={['Parameter',...registry.map(r=>r.name)]} rows={comparison}/>
@@ -100,7 +101,7 @@ export function StrategyRules({active}) {
         <p>Enable AUTO each trading day for live entries. Turning AUTO off blocks new entries and keeps monitoring open positions.</p>
         <p><strong>HOLD</strong> replaces the usual stop and premium locks with an exit on a return to the entry index. Square-off still applies. <strong>SELL</strong> requests an exit.</p>
         <p>Paper trading starts with &#8377;{ch.startingCapital.toLocaleString('en-IN')} and carries realised results forward. Live sizing uses Kite’s net available margin.</p>
-        <p>Trade one lot through ₹50,000, two above it and three at ₹80,000. Add one more per &#8377;{ch.milestone.toLocaleString('en-IN')}, up to {ch.maxLots} lots. Live orders are reduced to fit the protected price and split at the order quantity limit. Broker approval still applies.</p>
+        <p>{lotRule} Live orders are reduced to fit the protected price and split at the order quantity limit. Broker approval still applies.</p>
       </section>
     </div>}
   </article>

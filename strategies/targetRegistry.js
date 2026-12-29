@@ -13,7 +13,8 @@ export const f7 = {
 }
 export const c6 = {
   ...f7, strategy:'F7_L11_O1_C6_R3', baseStrategy:f7.strategy,
-  name:'F7 L11 O1 + C6-R3 – Common Price Rejection (0.15% / 0.13%)',
+  name:'F7 L11 O1 + C6-R3 + G3 – Common Price Rejection (0.15% / 0.13%)',
+  gapDayFallback:{enabled:true,mode:'G3'},
   early:0.15, late:0.13, reactionPercent:0.15, groupSize:6, confirmationSize:6,
   description:'C6-R3 identifies intermediate support and resistance levels from six consecutive five-minute NIFTY candles sharing a common price range during the previous trading session. A level qualifies when NIFTY subsequently rejects or rebounds by at least 0.15% within 30 minutes. Qualified levels become additional reference levels for the existing breakout strategy.'
 }

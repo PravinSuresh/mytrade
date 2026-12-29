@@ -20,13 +20,21 @@ test('Target Mode renders C6 diagnostics and selected rules without broker acces
  Object.assign(tm,{marketTime:'10:16',opening:'Normal',c6:{available:true,levels:[level]},touchedLevel:level})
  const html=renderToStaticMarkup(createElement(ScenarioPanel,{liveData:{tm,paper:tm,enabled:false}}))
  for(const r of registry) assert.ok(html.includes(r.strategy))
+ assert.ok(html.includes('C6-R3 + G3'))
+ assert.ok(html.includes('Not Applicable – Non-Gap Day'))
  for(const text of ['Selected','24,967.5','25,032.5','0.16%','09:45','Intermediate Support']) assert.ok(html.includes(text),text)
  for(const r of registry){
    const rules=renderToStaticMarkup(createElement(StrategyRules,{active:r}))
-   for(const text of ['Worked example','25,127.2525','Capital management and live controls','L11 premium protection'])
+   for(const text of ['Worked example','25,127.2525','Capital management and live controls','L11 premium protection','G3 – Gap-Day First-Hour Range Fallback','25,217.18'])
      assert.equal(rules.includes(text),r.strategy===c6.strategy,text)
  }
  tm.touchedLevel=null
  tm.opening='Gap up'
  assert.match(renderToStaticMarkup(createElement(ScenarioPanel,{liveData:{tm}})),/Inactive – Gap Day/)
+ tm.marketTime='12:01'
+ tm.g3={active:true,frozenAt:1,evaluatedAt:2,high:25250,low:25070,zones:[
+   {name:'G3 High',level:25250,upper:25282.825,lower:25217.175,type:'G3_FIRST_HOUR_HIGH'}]}
+ tm.touchedLevel=tm.g3.zones[0]
+ const panel=renderToStaticMarkup(createElement(ScenarioPanel,{liveData:{tm}}))
+ for(const text of ['High Zone Selected','25,282.825','G3 – Gap-Day First-Hour Range']) assert.ok(panel.includes(text))
 })

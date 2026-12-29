@@ -9,7 +9,7 @@ export function MonthlyEstimate({month,summary:s,current}) {
       {s?.days>0 && <strong style={{fontSize:20}} className={colour(s.net)}>{rupees(s.net)}</strong>}
     </header>
     {s?.days>0 ? <>
-      <p>C6-R3 · 5 lots · {s.days} sessions · {s.trades} closed trades · {s.wins} wins · {s.losses} losses
+      <p>C6-R3 + G3 · 5 lots · {s.days} sessions · {s.trades} closed trades · {s.wins} wins · {s.losses} losses
         {' · Gross '}{rupees(s.gross)} · Charges {rupees(s.charges)}</p>
       <small>Black–Scholes replay · Closed trades only
         {s.open>0 && ' · '+s.open+' open excluded'}
@@ -29,7 +29,7 @@ export default function C6Trades({replay:r}) {
   const completed=r.trades.filter(t=>t.exit)
   return <section className="c6-trades">
     <header>
-      <h3>C6-R3 · Estimated trades</h3>
+      <h3>C6-R3 + G3 · Estimated trades</h3>
       {r.lots && <span>{r.lots} lots × {r.lotSize} = {r.qty} units {r.estimatedLot?'(assumed lot size)':''}</span>}
       {!!completed.length && <strong className={colour(r.net)}>Realised net {rupees(r.net)}</strong>}
     </header>

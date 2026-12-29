@@ -122,18 +122,28 @@ export function manage(t,bar,spot,at,log) {
 
 export function closed(s,t,x,exitPrem,now,log) {
   const fill=x.filledAt??now, time=clock(fill)
-  const stop=['sl','dynamic_sl'].includes(x.reason)
+  const manual=['manual','external close'].includes(x.reason)
+  const direction=t.type==='CE'?1:t.type==='PE'?-1:0
+  const risk=round(direction*(t.entrySpot-t.initialSL))
+  const adverse=round(direction*(t.entrySpot-x.price))
+  const retry=manual && exitPrem>0 && exitPrem<=t.entryPremium &&
+    [t.entrySpot,t.initialSL,x.price].every(v=>Number.isFinite(v)&&v>0) && risk>0
+  const stop=['sl','dynamic_sl'].includes(x.reason) || (retry && 2*adverse>=risk)
+  if (retry) {
+    s.manualReentry=true
+    log('Manual exit allowance',{risk,adverse,consumed:stop})
+  }
   s.special=null
   if (stop) {
     s.slCount++
     if (time<c.noon) s.slCountPreNoon++
     else s.slCountPostNoon++
-    if (x.at-(t.filledAt??t.at)<=c.duration && t.intersection?.at<bucket(x.at)) s.special=t.intersection
+    if (!manual && x.at-(t.filledAt??t.at)<=c.duration && t.intersection?.at<bucket(x.at)) s.special=t.intersection
     log('SL execution',{time,count:s.slCount,special:s.special})
   }
   s.profitBooked=exitPrem!=null && exitPrem>t.entryPremium
   log('capital adjustment',{capital:s.availableCapital})
-  if (s.profitBooked || !stop || !allocation(s,c.noon).afternoonLeft || s.slCount>=c.maxStops || clock(now)>=c.cutoff) {
+  if (s.profitBooked || (!stop && !retry) || !allocation(s,c.noon).afternoonLeft || s.slCount>=c.maxStops || clock(now)>=c.cutoff) {
     s.dayDone=true
     s.status='done'
     s.reason=s.profitBooked?'Profit booked':!stop?x.reason:clock(now)>=c.cutoff?'Entry cutoff':'SL allowance exhausted'

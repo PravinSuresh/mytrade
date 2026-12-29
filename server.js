@@ -6,7 +6,7 @@ import { sessionTrades } from './strategies/sessionTrades.js'
 ﻿import { validLots, sizeATM } from './strategies/lotSizing.js'
 import { targetModeConfig as ch, nearestOption, planPurchase, planLivePurchase, dailyLevels, newDay, since, clock, dateIST, ist } from './strategies/ch.js'
 import { controller, entryEnabled, autoChoice, holdMetrics } from './strategies/chExecution.js'
-import {defaultStrategy,initialSelection,isF7,isC6,registry,targetDay,chooseStrategy} from './strategies/targetRegistry.js'
+import {defaultStrategy,initialSelection,isF7,isC6,registry,targetDay,chooseStrategy,c6} from './strategies/targetRegistry.js'
 import {createC6Loader} from './strategies/c6.js'
 import {history as f7History} from './strategies/f7.js'
 import {size as f7Size} from './strategies/f7Risk.js'
@@ -5091,6 +5091,10 @@ function loadCH(date,file) {
         (!!saved.trade !== ['placing','pending_fill','active','closing'].includes(saved.status)) ||
         (saved.pending && !saved.trade))) throw Error()
     const state = targetDay(date,saved,selection.active)
+    // A pre-G3 save cannot prove that the gap-day morning was untouched.
+    if (isC6(state) && state.date===date && state.opening && state.opening!=='Normal' &&
+        !state.g3 && !state.touchedLevel && !state.trade && !state.pending && clock(Date.now())>=c6.reduce)
+      state.gap=true
     if (selection.error || state.strategy!==selection.active) state.fault=selection.error || 'Strategy mismatch. Review required'
     if (isF7(state)) {
       if (!Array.isArray(state.levels) || !Array.isArray(state.zones) ||
@@ -5208,7 +5212,9 @@ function driveCH(tick) {
     } catch { auditCH('manual state error') }
   }
   for (const [state,engine] of [[_tmState,liveCH],[_tmPaperState,paperCH]]) {
-    if (state.invalid || (!state.trade && state.dayDone) || (engine === liveCH && !state.trade && !_pdhlLiveState.targetMode)) continue
+    if (state.invalid || (engine === liveCH && !state.trade && !_pdhlLiveState.targetMode)) continue
+    if (!state.trade && state.dayDone && (tick || !isC6(state) || !state.opening ||
+        state.opening==='Normal' || state.g3?.frozenAt || state.date!==date || clock(Date.now())<c6.reduce)) continue
     try {
       if (tick && !state.levels.length && !state.trade) continue
       const result = tick ? engine.tick({...tick,live:true}) : engine.heartbeat()

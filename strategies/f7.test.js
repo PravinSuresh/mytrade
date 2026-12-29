@@ -206,7 +206,10 @@ test('L11 one floor per session persists, no expiry or additional session lock',
   }
 })
 test('sizing reduces at milestones, margin, charges and freeze',()=>{
-  assert.deepEqual([50000,50000.01,79999,80000,2390000].map(eligibleLots),[1,2,2,3,80])
+  assert.deepEqual([100000,100001,129999.99,130000,160000,2440000,159999,129999,100000].map(eligibleLots),[1,2,2,3,4,80,3,2,1])
+  assert.equal(size(200000,100000,100,65,1755,()=>1).lots,1)
+  assert.equal(size(200000,130000,100,65,1755,()=>1).lots,3)
+  assert.equal(size(200000,129999,100,65,1755,()=>1).lots,2)
   assert.equal(size(90000,6000,100,60,200,()=>1).lots,0)
   assert.equal(size(90000,12000,100,60,200,()=>1).lots,1)
   assert.equal(size(90000,90000,100,60,100,()=>1).lots,1)

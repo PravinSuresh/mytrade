@@ -1,4 +1,4 @@
-import {sizeATM,validLots,marginLots} from './lotSizing.js'
+import {sizeATM,validLots,marginLots,minimumMargin} from './lotSizing.js'
 import {planLivePurchase} from './ch.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -733,8 +733,8 @@ test('holiday shifted Monday contract and nearest available strike',()=>{
 })
 test('capital rises and falls, charges and quantity cap',()=>{
   for(let n=2;n<=81;n++){
-    assert.equal(calculateLots(50000+(n-1)*30000),Math.min(80,n+1))
-    assert.equal(calculateLots(50000+(n-1)*30000-1),Math.min(80,n))
+    assert.equal(calculateLots(minimumMargin(n)),Math.min(80,n))
+    assert.equal(calculateLots(minimumMargin(n)-1),Math.min(80,n-1))
   }
   assert.throws(()=>planPurchase(30000,500,60,1755,()=>1))
   assert.throws(()=>planPurchase(1300000,10,70,1755,()=>1))
@@ -823,9 +823,11 @@ test('weekly protection and instrument-specific lot size',()=>{
 })
 test('live margin tiers increase and decrease at each threshold with a 80 lot cap',()=>{
   assert.equal(marginLots(50000),1)
-  assert.equal(marginLots(50000.01),2)
-  for (let n=3;n<=80;n++) {
-    const boundary=50000+(n-2)*30000
+  assert.equal(marginLots(100000),1)
+  assert.equal(marginLots(100000.01),1)
+  for (let n=2;n<=80;n++) {
+    const boundary=n===2?100001:100000+(n-2)*30000
+    assert.equal(minimumMargin(n),boundary)
     assert.equal(marginLots(boundary),n)
     assert.equal(marginLots(boundary-0.01),n-1)
   }
@@ -841,7 +843,7 @@ test('auto tiers respect affordability, weekly protection, expiry and 90 percent
   assert.equal(plan(150000,100,false,true).lots,1)
 })
 test('mock broker receives increasing and decreasing live quantities after repricing',async()=>{
-  for (const [available,expected] of [[50000,65],[70000,130],[100000,195],[150000,325],[99000,195],[59000,130]]) {
+  for (const [available,expected] of [[100000,65],[100001,130],[129999.99,130],[130000,195],[160000,260],[190000,325],[189999,260],[159999,195],[129999,130],[100000,65]]) {
     const m=mock()
     m.io.price=t=>{
       Object.assign(t,sizeATM(marginLots(available),100,65,available,false))

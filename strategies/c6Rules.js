@@ -1,5 +1,6 @@
 import {c6 as c} from './targetRegistry.js'
 import {tables} from './targetRules.js'
+import {lotRule} from './lotSizing.js'
 const morning='±'+c.early+'%',late='±'+c.late+'%',reaction=c.reactionPercent+'%'
 const candles=[[25180,25130],[25175,25140],[25190,25135],[25165,25145],[25185,25125],[25170,25150]]
 export const c6Rules=[
@@ -24,6 +25,25 @@ export const c6Rules=[
     ['Previously broken levels','Eligible · one candidate per exact price']]],
   ['C · Worked example',['Candle','High','Low'],candles.map(([h,l],i)=>[i+1,h,l]),
     'The common range is 25,150 to 25,165. A low at or below 25,127.2525 confirms resistance. A high at or above 25,187.725 confirms support. Either or both can qualify.'],
+  ['G3 – Gap-Day First-Hour Range Fallback',['Opening condition','Time','Eligible reference levels'],[
+    ['Non-gap','All windows','PDH, PDL, C6-R3 and the normal noon fallback'],
+    ['Gap up','Before noon','PDH, PDL and untouched historical levels'],
+    ['Gap down','Before noon','PDH, PDL and untouched historical levels'],
+    ['Gap with existing reference',c.noon,'Keep the original selection even without a trade'],
+    ['Gap without a reference',c.noon,'Use only G3 High and G3 Low if no prior trade, pending order or risk block']],
+    'On a gap-up or gap-down day, the strategy records and freezes the first one-hour NIFTY high and low at 10:15 AM. If no PDH, PDL or eligible historical reference has been activated before noon, the strategy uses these frozen levels as additional trading references from 12 PM. Both levels use ±0.13% zones and the existing breakout, stop-loss and profit protection mechanisms.'],
+  ['G3 timeline',['Time window','Behaviour'],[
+    [c.marketOpenTime+'–'+c.reduce,'Monitor original references and record the first 12 five-minute bars including wicks'],
+    [c.reduce,'Freeze the first hour, excluding the bar starting now'],
+    [c.reduce+'–'+c.noon,'Only original references can activate'],
+    [c.noon,'Evaluate G3 once. Incomplete history or F7 below '+c.threshold+'% blocks G3.'],
+    [c.noon+'–'+c.cutoff,'Watch both zones until one is entered, then retain it'],
+    ['From '+c.cutoff,'Manage existing positions only'],[c.squareOffTime,'Mandatory square-off']]],
+  ['G3 entries and exits',['Reference','Zone','CE entry','PE entry','CE initial SL','PE initial SL','Dynamic SL','SL allowance'],
+    ['G3 High','G3 Low'].map(name=>[name,late,'Green close above upper','Red close below lower','Lower edge','Upper edge','O1 and V2','Up to two shared afternoon stops']),
+    'Enter the zone at or after noon. No centre touch is needed. A completed five-minute directional close triggers entry on the next executable price before 14:00. R2 can re-enter immediately after a fresh inside tick and full breakout. L11 applies on eligible sessions. Profit ends trading.'],
+  ['G3 worked example',['Reference','Price','Lower','Upper'],[['G3 High','25,250','25,217.18','25,282.83'],['G3 Low','25,070','25,037.41','25,102.59']],
+    'With PDH 25,000, PDL 24,800 and an open of 25,100, both frozen zones can produce either a CE or a PE after noon. Later extremes and stops never change these levels.'],
   ['D · Entry and zone rules',['Trading window','Zone width','CE entry','PE entry','Initial SL','Confirmation'],[
     ['09:15–09:20 outside',morning,'+'+c.accelerated+'%','−'+c.accelerated+'%','Adverse extreme','Touch then cross'],
     ['09:15–09:20 inside',morning,'Above upper','Below lower','Opposite edge','Immediate'],
@@ -51,9 +71,9 @@ export const c6Rules=[
     'With a ₹100 entry in session one, reaching ₹150 activates a ₹110 floor.'],
   ['I · Capital management and live controls',['Setting','Behaviour'],[
     ['Starting capital','₹'+c.startingCapital.toLocaleString('en-IN')+' · paper balance carries forward'],
-    ['Sizing','One lot through ₹50,000, two above it, three from ₹80,000. Add or remove a lot per ₹'+c.milestone.toLocaleString('en-IN')+' step.'],
+    ['Sizing',lotRule],
     ['Maximum',c.maxLots+' lots subject to contract size, available margin, realised capital, protected ask and charges'],
     ['AUTO','Live entry requires AUTO and broker checks. Paper uses simulated funds.'],
-    ['HOLD','Unavailable for F7'],['SELL','Manual exit with fill reconciliation'],
+    ['HOLD','Unavailable for F7'],['SELL','Confirmed app or Kite exit at a loss or breakeven uses one SL if NIFTY moved at least halfway from entry toward the initial stop. Otherwise keep the allowance. Require a fresh zone visit and breakout. Profit or unverified exit ends trading for the day.'],
     ['Termination','Positive gross realised profit ends trading. Square off at '+c.squareOffTime+' IST.']]]
 ]

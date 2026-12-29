@@ -42,12 +42,12 @@ export const tables=[
     ['Stopped within '+c.duration/60000+' min','Check special candle'],
     ['No allowance','Block entry'],['Gross profit','Stop for day'],[c.cutoff,'Block entry']]],
   ['Available margin',['Lots','Minimum margin'],
-    Array.from({length:c.maxLots},(_,i)=>[i+1,i===1?'> '+money(50000):money(minimumMargin(i+1))])]
+    Array.from({length:c.maxLots},(_,i)=>[i+1,money(minimumMargin(i+1))])]
 ]
 function values(r) {
   const f=isF7(r)
   return [r.description,r.marketOpenTime,f?r.cutoff:r.afternoonEntryEnd+' or '+r.expiryEntryEnd+' on expiry',r.squareOffTime,
-    (r.baseStrategy===c.strategy?'C6-R3 on normal opens. ':'')+'PDH, PDL and untouched levels. Range fallback at '+(f?r.noon:r.levelSelectionCutoff),
+    (r.baseStrategy===c.strategy?'C6-R3 on normal opens. G3 first-hour gap fallback at noon. ':'')+'PDH, PDL and untouched levels. Range fallback at '+(f?r.noon:r.levelSelectionCutoff),
     f?'Gap opens only, 365 days':'Gap opens only, one year',
     f?early:pct(r.openingZonePercentage)+' then '+pct(r.regularZonePercentage),f?late:pct(r.regularZonePercentage),
     f?early+' inside, '+pct(r.accelerated)+' after outside touch':pct(r.openingZonePercentage),

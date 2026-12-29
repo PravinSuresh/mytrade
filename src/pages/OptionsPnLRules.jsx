@@ -1,7 +1,8 @@
 import { targetModeConfig as ch } from '../../strategies/ch.js'
 import './OptionsPnLRules.css'
 import {useState,useEffect} from 'react'
-import {registry,f7,isF7} from '../../strategies/targetRegistry.js'
+import {registry,f7,isF7,isC6,defaultStrategy} from '../../strategies/targetRegistry.js'
+import {c6Rules} from '../../strategies/c6Rules.js'
 import {comparison,tables} from '../../strategies/targetRules.js'
 
 function Comparison({ title, columns, rows }) {
@@ -24,14 +25,18 @@ function expiryLock(peak) {
 
 export default function OptionsPnLRules() {
   const [active,setActive]=useState(null)
-  const [preview,setPreview]=useState(null)
   useEffect(()=>{
     const abort=new AbortController()
     fetch('/api/live/target-strategy',{signal:abort.signal}).then(r=>r.json())
       .then(data=>setActive(registry.find(r=>r.strategy===data.active))).catch(()=>{})
     return ()=>abort.abort()
   },[])
-  const selected=preview??active??f7
+  return <StrategyRules active={active}/>
+}
+
+export function StrategyRules({active}) {
+  const [preview,setPreview]=useState(null)
+  const selected=preview??active??defaultStrategy
   return <article className="ch-rules">
     <header>
       <span>Active strategy · {active?.name??'Unavailable'}</span>
@@ -42,11 +47,16 @@ export default function OptionsPnLRules() {
       onChange={e=>setPreview(registry.find(r=>r.strategy===e.target.value))}>
       {registry.map(r=><option key={r.strategy} value={r.strategy}>{r.name}</option>)}
     </select></label>
+    {isC6(selected) && <h2>F7 L11 O1 + C6-R3 – Common Price Rejection</h2>}
     <p>{selected.description}</p>
     <details open className="target-compare"><summary>Compare strategies</summary>
       <Comparison title="Key differences" columns={['Parameter',...registry.map(r=>r.name)]} rows={comparison}/>
     </details>
-    {isF7(selected)?<>
+    {isC6(selected)?c6Rules.map(([title,columns,rows,note])=>
+      <section key={title} className="target-compare">
+        <Comparison {...{title,columns,rows}}/>
+        {note && <p>{note}</p>}
+      </section>):isF7(selected)?<>
       <p>Use the nearest expiry NIFTY ATM option. Monitor PDH and PDL, adding untouched levels on gap opens. Select the nearest zone containing the open, otherwise wait for a level touch. Before {f7.openingStrategyEndTime}, an outside open followed by a touch uses ±{f7.accelerated}% triggers. If still strictly inside yesterday’s range without a selection at {f7.fallback}, freeze the pre-noon extremes at noon and wait for either zone.</p>
       <p>From {f7.reduce}, wait for a completed green close above the zone for CE or red close below for PE. R2 uses an immediate full breakout after a new inside tick. For a quick stop, use the latest completed boundary-intersecting candle before the stop candle if its extreme is adverse. The temporary stop expires after {f7.duration/60000} minutes.</p>
       <p>V2 starts after favourable movement. O1 checks the first {f7.candles} full candles independently. Permanent changes only tighten protection. Exit on a spot stop, premium floor, manual sale or square-off. Positive gross realised profit ends trading. Lots are capped by funds, charges, price buffer and quantity limits.</p>

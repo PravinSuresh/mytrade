@@ -24,7 +24,7 @@ test('PDH and PDL zones use the previous daily high and low, excluding today',()
   }
 })
 const levels=[{name:'PDH',level:25000},{name:'PDL',level:24500}]
-const day=()=>({...targetDay(date),levels,pdh:25000,pdl:24500,session:1,expiryDay:false,average:0.85})
+const day=()=>({...targetDay(date,null,f7.strategy),levels,pdh:25000,pdl:24500,session:1,expiryDay:false,average:0.85})
 const tick=(s,time,price,open=25010)=>observe(s,{at:at(time),price,open},noop,true)
 function trade(s=day()) {
   tick(s,'09:15',25010)
@@ -35,8 +35,8 @@ function stop(s,time='09:30',fill=time,price=90) {
   finish(s,at(fill),-20,price,noop,closed)
 }
 test('registry, documentation and migration preserve selections, states and balances',()=>{
-  assert.deepEqual(registry.map(r=>r.strategy),[f7.strategy,'Scenario H'])
-  assert.equal(targetDay(date).strategy,f7.strategy)
+  assert.deepEqual(registry.map(r=>r.strategy),[f7.strategy,'Scenario H','F7_L11_O1_C6_R3'])
+  assert.equal(targetDay(date).strategy,'F7_L11_O1_C6_R3')
   const saved=targetDay(date,null,'Scenario H')
   saved.availableCapital=60000
   assert.equal(targetDay(date,JSON.parse(JSON.stringify(saved)),saved.strategy).strategy,saved.strategy)
@@ -44,7 +44,7 @@ test('registry, documentation and migration preserve selections, states and bala
   saved.trade={symbol:'open'}
   assert.equal(targetDay(date,saved),saved)
   assert.equal(comparison.length,26)
-  assert.ok(comparison.every(row=>row.length===3 && !row.includes(undefined)))
+  assert.ok(comparison.every(row=>row.length===registry.length+1 && !row.includes(undefined)))
   assert.equal(tables.length,8)
   assert.equal(tables.at(-1)[2].length,80)
 })
@@ -258,7 +258,8 @@ test('reconnect restores minute facts without replay',()=>{
   assert.equal(s.touchedLevel.level,25000)
   assert.equal(s.trade,null)
 })
-for(const manual of [true,false]) test('mock controller duplicate prevention, restart and '+(manual?'manual':'mandatory')+' exit',async()=>{
+for(const mode of ['base','paper','live'])
+for(const manual of [true,false]) test(mode+' mock controller duplicate prevention, restart and '+(manual?'manual':'mandatory')+' exit',async()=>{
   let now=at('09:15'),saved,enabled=true
   const orders=[],key={tradingsymbol:'N',product:'MIS'}
   const io={now:()=>now,enabled:()=>enabled,connected:()=>true,occupied:()=>false,log:noop,
@@ -270,6 +271,13 @@ for(const manual of [true,false]) test('mock controller duplicate prevention, re
       return tag
     },closed:noop}
   const paper=day(), live=day()
+  if (mode!=='base') {
+    io.paper=mode==='paper'
+    live.strategy='F7_L11_O1_C6_R3'
+    live.pdh=25300
+    live.levels=[{name:'PDH',level:25300},levels[1]]
+    live.c6={available:true,levels:[{level:25000,name:'C6-R3 Support',type:'C6_R3_SUPPORT',sources:[]}]}
+  }
   let engine=controller(live,io)
   engine.tick({at:now,open:25010,price:25010})
   now=at('09:16')
@@ -279,6 +287,10 @@ for(const manual of [true,false]) test('mock controller duplicate prevention, re
   engine=controller(restored,io)
   await engine.heartbeat()
   assert.equal(restored.trade.confirmedQty,10)
+  if (mode!=='base') {
+    assert.equal(restored.trade.reference.type,'C6_R3_SUPPORT')
+    assert.equal(restored.trade.strategy,live.strategy)
+  }
   enabled=false
   now=at(manual?'09:20':'15:15')
   await (manual?engine.manual():engine.heartbeat())

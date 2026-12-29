@@ -47,7 +47,7 @@ export const tables=[
 function values(r) {
   const f=isF7(r)
   return [r.description,r.marketOpenTime,f?r.cutoff:r.afternoonEntryEnd+' or '+r.expiryEntryEnd+' on expiry',r.squareOffTime,
-    'PDH, PDL and untouched levels. Range fallback at '+(f?r.noon:r.levelSelectionCutoff),
+    (r.baseStrategy===c.strategy?'C6-R3 on normal opens. ':'')+'PDH, PDL and untouched levels. Range fallback at '+(f?r.noon:r.levelSelectionCutoff),
     f?'Gap opens only, 365 days':'Gap opens only, one year',
     f?early:pct(r.openingZonePercentage)+' then '+pct(r.regularZonePercentage),f?late:pct(r.regularZonePercentage),
     f?early+' inside, '+pct(r.accelerated)+' after outside touch':pct(r.openingZonePercentage),

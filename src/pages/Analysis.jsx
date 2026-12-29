@@ -1,10 +1,13 @@
 import {minimumMargin} from '../../strategies/lotSizing.js'
 import OptionsPnLRules from './OptionsPnLRules'
-import {registry,f7,isF7} from '../../strategies/targetRegistry.js'
+import {registry,f7,isF7,isC6,c6} from '../../strategies/targetRegistry.js'
+import C6Levels from './C6Levels'
+import C6Trades from './C6Trades'
+import {ist,clock} from '../../strategies/ch.js'
 const strategyName=id=>registry.find(r=>r.strategy===id)?.name??id
 import { createPortal } from 'react-dom'
-import { useState, useRef, useEffect, useMemo } from 'react'
-import { createChart, ColorType, LineStyle } from 'lightweight-charts'
+import { useState, useRef, useEffect } from 'react'
+import { createChart, ColorType, LineStyle, LineType } from 'lightweight-charts'
 import './Analysis.css'
 import {tradePnl,summary,formatResult} from '../tradePnl.js'
 
@@ -95,7 +98,7 @@ function PositionActions({data,saving,update}) {
   })
 }
 
-function ScenarioPanel({liveData,closeTmTrade,tmCloseLoading,update}) {
+export function ScenarioPanel({liveData,closeTmTrade,tmCloseLoading,update}) {
   if (!liveData?.tm) return null
   const enabled=liveData.enabled
   const paper = !enabled && !liveData.tm.trade && !liveData.trade && !liveData.controls?.length && !!liveData.paper
@@ -132,6 +135,7 @@ function ScenarioPanel({liveData,closeTmTrade,tmCloseLoading,update}) {
         ['Day high',number(tm.high)],['Day low',number(tm.low)],['Zone armed',tm.armed?'Yes':'No'],
         ...(isF7(tm)?[
           ['Session after expiry',tm.expiryDay?'Expiry':number(tm.session)],
+          ...(isC6(tm)?[['Reference activated IST',tm.touchedLevel?.activatedAt?ist(tm.touchedLevel.activatedAt).slice(11,19):'—']]:[]),
           [paper?'Paper capital':'Realised capital',fmtFunds(tm.availableCapital)],
           ['R2',tm.slCount && !t && !tm.dayDone?(tm.armed?'Armed':'Waiting for inside tick'):'Inactive'],
           ['F7 average / threshold',tm.average==null?'Missing data':number(tm.average)+'% / '+f7.threshold+'% · '+(tm.average<f7.threshold?'Active':'Inactive')],
@@ -168,6 +172,7 @@ function ScenarioPanel({liveData,closeTmTrade,tmCloseLoading,update}) {
         <span className="an__live-mlbl">{name}</span><span>{v}</span>
       </div>)}
     </div>
+    {isC6(tm) && <C6Levels tm={tm}/>}
     {(tm.fault || tm.notice || tm.reason) && <div role="status" className="an__live-note">{tm.fault || tm.reason || tm.notice}</div>}
     {!!t?.changes?.length && <details className="an__live-settings">
       <summary>Stop changes ({t.changes.length})</summary>
@@ -553,7 +558,9 @@ function OptionsPnL({mobile,controls,hidden}) {
 const MONTH_NAMES = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']
 
 // ── Sub-tab 4: Chart View ─────────────────────────────────────────────
-function ChartView() {
+export function ChartView() {
+  const [showC6,setShowC6]=useState(true)
+  const [focusPrice,setFocusPrice]=useState(null)
   const containerRef = useRef(null)
   const chartRef     = useRef(null)
 
@@ -605,67 +612,11 @@ function ChartView() {
     return cells
   })()
 
-  const DAY_TYPE_CLASS = { pdhl: 'an__cal-cell--pdhl', gap: 'an__cal-cell--gap', range: 'an__cal-cell--range', none: 'an__cal-cell--none', holiday: 'an__cal-cell--holiday' }
-  const DAY_TYPE_LABEL = { pdhl: 'PDH/PDL', gap: 'Gap', range: 'Range', none: 'No trade', holiday: '' }
+  const DAY_TYPE_CLASS = { pdhl: 'an__cal-cell--pdhl', gap: 'an__cal-cell--gap', c6: 'an__cal-cell--range', none: 'an__cal-cell--none', holiday: 'an__cal-cell--holiday' }
+  const DAY_TYPE_LABEL = { pdhl: 'PDH/PDL', gap: 'Gap', c6: 'C6-R3', none: 'No data', holiday: '' }
 
-  // Compute TM zone data from API response — used by both chart effect and legend
-  const zoneData = useMemo(() => {
-    if (!data) return null
-
-    // Returns IST minutes-since-midnight for a candle timestamp
-    const istMin = iso => {
-      const d = new Date(new Date(iso).getTime() + 5.5 * 3600000)
-      return d.getUTCHours() * 60 + d.getUTCMinutes()
-    }
-    const pre1015 = data.selectedDayCandles.filter(c => istMin(c[0]) < 10 * 60 + 15)
-
-    let pdhZone = null, pdlZone = null, dayHLZone = null
-
-    if (data.prevDayHigh != null) {
-      const pts     = Math.floor(data.prevDayHigh * 0.0012)
-      const upper   = parseFloat((data.prevDayHigh + pts).toFixed(2))
-      const lower   = parseFloat((data.prevDayHigh - pts).toFixed(2))
-      // "touched" = candle straddled PDH from below (low <= PDH <= high); a gap-up open above PDH is NOT a touch
-      const touched = pre1015.some(c => c[3] <= data.prevDayHigh && c[2] >= data.prevDayHigh)
-      pdhZone = { level: data.prevDayHigh, pts, upper, lower, touched }
-    }
-    if (data.prevDayLow != null) {
-      const pts     = Math.floor(data.prevDayLow * 0.0012)
-      const upper   = parseFloat((data.prevDayLow + pts).toFixed(2))
-      const lower   = parseFloat((data.prevDayLow - pts).toFixed(2))
-      // "touched" = candle straddled PDL from above (low <= PDL <= high); a gap-down open below PDL is NOT a touch
-      const touched = pre1015.some(c => c[3] <= data.prevDayLow && c[2] >= data.prevDayLow)
-      pdlZone = { level: data.prevDayLow, pts, upper, lower, touched }
-    }
-
-    const neitherTouched = !pdhZone?.touched && !pdlZone?.touched
-    if (neitherTouched && pre1015.length > 0) {
-      const h    = parseFloat(Math.max(...pre1015.map(c => c[2])).toFixed(2))
-      const l    = parseFloat(Math.min(...pre1015.map(c => c[3])).toFixed(2))
-      const hPts = Math.floor(h * 0.0012)
-      const lPts = Math.floor(l * 0.0012)
-      dayHLZone = {
-        high: h, hPts, hUpper: parseFloat((h + hPts).toFixed(2)), hLower: parseFloat((h - hPts).toFixed(2)),
-        low:  l, lPts, lUpper: parseFloat((l + lPts).toFixed(2)), lLower: parseFloat((l - lPts).toFixed(2)),
-      }
-    }
-
-    // Hist levels: nearest unvisited old H/L above PDH and below PDL
-    const histZones = (data.histLevels ?? []).map(h => {
-      const pts   = Math.ceil(h.level * 0.0012)
-      const side  = h.level > (data.prevDayHigh ?? 0) ? 'high' : 'low'
-      return {
-        level: h.level,
-        date:  h.date,
-        side,
-        pts,
-        upper: parseFloat((h.level + pts).toFixed(2)),
-        lower: parseFloat((h.level - pts).toFixed(2)),
-      }
-    })
-
-    return { pdhZone, pdlZone, dayHLZone, histZones }
-  }, [data])
+  const overlay=data?.c6Overlay
+  const focus=overlay?.refs.find(r=>r.level===(focusPrice??overlay.focus))
 
   const run = async () => {
     if (!date) { setError('Please select a date.'); return }
@@ -674,6 +625,8 @@ function ChartView() {
       const chartRes = await fetch(`/api/analysis/chart?date=${date}`).then(r => r.json())
       if (!chartRes.connected) throw new Error('Zerodha not connected. Please log in first.')
       if (chartRes.error)      throw new Error(chartRes.error)
+      if (!chartRes.c6Overlay) throw Error('Missing C6-R3 chart data')
+      setFocusPrice(null)
       setData(chartRes)
     } catch (e) {
       setError(e.message)
@@ -748,37 +701,22 @@ function ChartView() {
     markers.sort((a, b) => a.time - b.time)
     if (markers.length) selSeries.setMarkers(markers)
 
-    if (zoneData?.pdhZone) {
-      const { level, pts, upper, lower } = zoneData.pdhZone
-      selSeries.createPriceLine({ price: level, color: '#ef4444', lineWidth: 2, lineStyle: LineStyle.Solid,  axisLabelVisible: true, title: `PDH  ${fmtLevel(level)}` })
-      selSeries.createPriceLine({ price: upper, color: '#f97316', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: `CE ≥${fmtLevel(upper)}  (+${pts}pts)` })
-      selSeries.createPriceLine({ price: lower, color: '#fbbf24', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: `PDH zone −${pts}pts` })
+    for (const ref of overlay.refs) {
+      if (ref.level===focus.level || (!showC6 && ref.type?.startsWith('C6_R3'))) continue
+      const daily=ref.name==='PDH' || ref.name==='PDL'
+      const high=ref.side==='high' || ref.name.includes('Resistance') || ref.name==='Day high'
+      selSeries.createPriceLine({price:ref.level,color:high?'#fb7185aa':'#34d399aa',lineWidth:1,
+        lineStyle:LineStyle.Dotted,axisLabelVisible:daily,title:daily?ref.name:''})
     }
-    if (zoneData?.pdlZone) {
-      const { level, pts, upper, lower } = zoneData.pdlZone
-      selSeries.createPriceLine({ price: level, color: '#22c55e', lineWidth: 2, lineStyle: LineStyle.Solid,  axisLabelVisible: true, title: `PDL  ${fmtLevel(level)}` })
-      selSeries.createPriceLine({ price: upper, color: '#34d399', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: `PDL zone +${pts}pts` })
-      selSeries.createPriceLine({ price: lower, color: '#06b6d4', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: `PE ≤${fmtLevel(lower)}  (−${pts}pts)` })
+    const times=data.selectedDayCandles.map(b=>({time:toChartTime(b[0]),hm:clock(Date.parse(b[0]))}))
+      .filter(b=>b.hm>=focus.from)
+    for (const [key,color,title] of [['upper','#38bdf8','Upper'],['level','#fbbf24',focus.name],['lower','#c084fc','Lower']]) {
+      const line=chart.addLineSeries({color,title,lineWidth:2,lineType:LineType.WithSteps,
+        priceLineVisible:false,crosshairMarkerVisible:false})
+      line.setData(times.map(({time,hm})=>({time,value:(hm<c6.reduce?focus.early:focus.late)[key]})))
     }
-    if (zoneData?.dayHLZone) {
-      const { high, hPts, hUpper, hLower, low, lPts, lUpper, lLower } = zoneData.dayHLZone
-      selSeries.createPriceLine({ price: high,   color: '#8b5cf6', lineWidth: 2, lineStyle: LineStyle.Solid,  axisLabelVisible: true, title: `10:15 H  ${fmtLevel(high)}` })
-      selSeries.createPriceLine({ price: hUpper, color: '#a78bfa', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: `CE ≥${fmtLevel(hUpper)}  (+${hPts}pts)` })
-      selSeries.createPriceLine({ price: hLower, color: '#c4b5fd', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: `H zone −${hPts}pts` })
-      selSeries.createPriceLine({ price: low,    color: '#f43f5e', lineWidth: 2, lineStyle: LineStyle.Solid,  axisLabelVisible: true, title: `10:15 L  ${fmtLevel(low)}` })
-      selSeries.createPriceLine({ price: lUpper, color: '#fb7185', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: `L zone +${lPts}pts` })
-      selSeries.createPriceLine({ price: lLower, color: '#fda4af', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: `PE ≤${fmtLevel(lLower)}  (−${lPts}pts)` })
-    }
-    for (const h of (zoneData?.histZones ?? [])) {
-      const isAbove  = h.side === 'high'
-      const [cLine, cUpper, cLower] = isAbove
-        ? ['#d97706', '#f59e0b', '#92400e']   // amber family — resistance above PDH
-        : ['#4f46e5', '#818cf8', '#3730a3']   // indigo family — support below PDL
-      const label = isAbove ? 'HistH' : 'HistL'
-      selSeries.createPriceLine({ price: h.level, color: cLine,  lineWidth: 2, lineStyle: LineStyle.Solid,  axisLabelVisible: true, title: `${label} ${fmtLevel(h.level)}  (${h.date})` })
-      selSeries.createPriceLine({ price: h.upper, color: cUpper, lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: true, title: `${label} +${h.pts}pts` })
-      selSeries.createPriceLine({ price: h.lower, color: cLower, lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: true, title: `${label} −${h.pts}pts` })
-    }
+    if (overlay.stop && overlay.selected===focus.level)
+      selSeries.createPriceLine({price:overlay.stop,title:'SL at load',lineWidth:2,color:'#ff5757',lineStyle:LineStyle.Dashed})
 
     chart.timeScale().fitContent()
 
@@ -791,7 +729,7 @@ function ChartView() {
       window.removeEventListener('resize', onResize)
       if (chartRef.current) { chartRef.current.remove(); chartRef.current = null }
     }
-  }, [data, zoneData])
+  }, [data, overlay, focus, showC6])
 
   return (
     <div className="an__chartview">
@@ -826,7 +764,7 @@ function ChartView() {
           <div className="an__cal-header">
             <span className="an__cal-title">{MONTH_NAMES[parseInt(calMonth) - 1]} {calYear}</span>
             <div className="an__cal-legend">
-              {[['pdhl','PDH/PDL'],['gap','Gap Up/Down'],['range','Range Day'],['none','No Trade']].map(([k,l]) => (
+              {[['pdhl','PDH/PDL only'],['gap','Gap Up/Down'],['range','C6-R3 available'],['none','History unavailable']].map(([k,l]) => (
                 <span key={k} className={`an__cal-leg an__cal-leg--${k}`}>{l}</span>
               ))}
             </div>
@@ -867,60 +805,29 @@ function ChartView() {
         <div className="an__empty">Select a trading date and click RUN to view the chart.</div>
       )}
 
-      {data && zoneData && (
-        <div className="an__chart-legend">
-          <div className="an__leg-row">
-            {data.prevDate && <span className="an__leg an__leg--prev">▪ {data.prevDate} (prev day)</span>}
-            {data.date     && <span className="an__leg an__leg--sel">▪ {data.date} (selected)</span>}
-          </div>
-          <div className="an__leg-zones">
-            <span className="an__leg-zone-label">TM ZONES</span>
-            {zoneData.pdhZone && (
-              <span className="an__leg-zone-group">
-                <span className="an__leg an__leg--pdh">━ PDH {fmtLevel(zoneData.pdhZone.level)}</span>
-                <span className="an__leg an__leg--pdh-upper">┄ CE ≥{fmtLevel(zoneData.pdhZone.upper)} (+{zoneData.pdhZone.pts})</span>
-                <span className="an__leg an__leg--pdh-lower">┄ Lower {fmtLevel(zoneData.pdhZone.lower)} (−{zoneData.pdhZone.pts})</span>
-              </span>
-            )}
-            {zoneData.pdlZone && (
-              <span className="an__leg-zone-group">
-                <span className="an__leg an__leg--pdl">━ PDL {fmtLevel(zoneData.pdlZone.level)}</span>
-                <span className="an__leg an__leg--pdl-upper">┄ Upper {fmtLevel(zoneData.pdlZone.upper)} (+{zoneData.pdlZone.pts})</span>
-                <span className="an__leg an__leg--pdl-lower">┄ PE ≤{fmtLevel(zoneData.pdlZone.lower)} (−{zoneData.pdlZone.pts})</span>
-              </span>
-            )}
-            {zoneData.dayHLZone && (
-              <span className="an__leg-zone-group an__leg-zone-group--dayhl">
-                <span className="an__leg-zone-group-title">10:15 H/L (PDH/PDL not touched)</span>
-                <span className="an__leg an__leg--dh">━ Day H {fmtLevel(zoneData.dayHLZone.high)}</span>
-                <span className="an__leg an__leg--dh-upper">┄ CE ≥{fmtLevel(zoneData.dayHLZone.hUpper)} (+{zoneData.dayHLZone.hPts})</span>
-                <span className="an__leg an__leg--dh-lower">┄ H lower {fmtLevel(zoneData.dayHLZone.hLower)} (−{zoneData.dayHLZone.hPts})</span>
-                <span className="an__leg an__leg--dl">━ Day L {fmtLevel(zoneData.dayHLZone.low)}</span>
-                <span className="an__leg an__leg--dl-upper">┄ L upper {fmtLevel(zoneData.dayHLZone.lUpper)} (+{zoneData.dayHLZone.lPts})</span>
-                <span className="an__leg an__leg--dl-lower">┄ PE ≤{fmtLevel(zoneData.dayHLZone.lLower)} (−{zoneData.dayHLZone.lPts})</span>
-              </span>
-            )}
-            {zoneData.histZones?.length > 0 && (
-              <span className="an__leg-zone-group an__leg-zone-group--hist">
-                <span className="an__leg-zone-group-title">Hist Levels</span>
-                {zoneData.histZones.map((h, i) => (
-                  <span key={i} className={`an__leg-hist-item an__leg-hist-item--${h.side}`}>
-                    <span className={`an__leg ${h.side === 'high' ? 'an__leg--histh' : 'an__leg--histl'}`}>
-                      ━ {h.side === 'high' ? 'H' : 'L'} {fmtLevel(h.level)}
-                    </span>
-                    <span className={`an__leg ${h.side === 'high' ? 'an__leg--histh-z' : 'an__leg--histl-z'}`}>
-                      ±{h.pts}pts
-                    </span>
-                    <span className="an__leg-hist-date">{h.date}</span>
-                  </span>
-                ))}
-              </span>
-            )}
-          </div>
+      {focus && <div className="an__chart-legend">
+        <div className="an__leg-row">
+          <strong>C6-R3 · {data.date} · {overlay.opening}</strong>
+          <span>Previous session {data.prevDate}</span>
+          <label>Inspect zone <select className="target-select" value={focus.level}
+            onChange={e=>setFocusPrice(Number(e.target.value))}>
+            {overlay.refs.map(r=><option key={r.level} value={r.level}>{r.name} {fmtLevel(r.level)} {r.date??''}{r.level===overlay.selected?' · selected':''}</option>)}
+          </select></label>
+          <label><input type="checkbox" checked={showC6} onChange={e=>setShowC6(e.target.checked)}/> Other C6-R3 prices</label>
         </div>
-      )}
+        <div className="an__leg-row">
+          <span style={{color:'#fbbf24'}}>{focus.level===overlay.selected?'Selected at load':'Preview'} · {focus.name} {fmtLevel(focus.level)}</span>
+          {[focus.early,focus.late].map((z,i)=>i===0 && focus.from===c6.noon?null:
+            <span key={z.width}>{i?'From '+(focus.from===c6.noon?c6.noon:c6.reduce):'Before '+c6.reduce} IST · ±{z.width}% ·
+              <b style={{color:'#c084fc'}}> {fmtLevel(z.lower)}</b> / <b style={{color:'#38bdf8'}}>{fmtLevel(z.upper)}</b>
+            </span>)}
+          {overlay.opening!=='Normal'?'Gap day · C6-R3 inactive':!overlay.available?'C6-R3 history unavailable':
+            overlay.refs.filter(r=>r.type?.startsWith('C6_R3')).length+' intermediate prices'}
+        </div>
+      </div>}
 
       <div ref={containerRef} className="an__chart" />
+      {data?.replay && <C6Trades replay={data.replay}/>}
     </div>
   )
 }

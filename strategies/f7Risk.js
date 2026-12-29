@@ -1,11 +1,13 @@
-import {f7 as c} from './targetRegistry.js'
+import {f7 as c,c6,isC6} from './targetRegistry.js'
 import {marginLots,minimumMargin} from './lotSizing.js'
 import {clock,ist} from './ch.js'
 
 export const round = n=>Number(n.toFixed(8))
 export const bucket = at=>Math.floor(at/300000)*300000
 export const opposite = (z,type)=>type==='CE'?z.lower:z.upper
-export function zone(ref,time,width=time<c.reduce?c.early:c.late) {
+export function zone(ref,time,width) {
+  const config=isC6(ref)?c6:c
+  width??=time<config.reduce?config.early:config.late
   const d=ref.level*width/100
   return {...ref,width,lower:round(ref.level-d),upper:round(ref.level+d)}
 }

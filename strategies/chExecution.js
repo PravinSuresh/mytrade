@@ -158,7 +158,8 @@ export function controller(s, io) {
     }
     const batch = t.lotSize ? Math.floor(io.freeze/t.lotSize)*t.lotSize : io.freeze
     const qty = Math.min(side === 'BUY' ? t.qty - t.confirmedQty : quantity, batch)
-    if (!(qty > 0)) return fail(conflict)
+    if (!Number.isSafeInteger(qty) || qty<=0 || (side==='BUY' && t.lotSize && qty%t.lotSize!==0))
+      return fail(conflict)
     const tag = io.tag()
     s.pending = {tag,side,qty,at:now()}
     if (io.paper) s.pending.paperPrice=price
@@ -227,15 +228,19 @@ export function controller(s, io) {
         if (now()-p.at >= c.orderTimeoutMs) fail(conflict)
         return
       }
+      if (n) t.filledOrders=(t.filledOrders??(t.bought?1:0))+1
       if (p.side === 'BUY') {
         if (!net) return drop('Entry rejected or cancelled')
         t.orderId=o.order_id
-        if (modern) {
+        if (modern && n) {
           const stamp=Date.parse(String(o.exchange_update_timestamp||o.exchange_timestamp).replace(' ','T')+'+05:30')
-          t.filledAt=Number.isFinite(stamp)?stamp:io.paper?p.at:now()
-          if (t.temporary) t.expires=t.filledAt+f7.duration
-          t.activatedAt=t.filledAt
-          log('entry fill',{price:o.average_price,qty:n,at:t.filledAt})
+          const fillTime=Number.isFinite(stamp)?stamp:io.paper?p.at:now()
+          if (!t.confirmedQty) {
+            t.filledAt=fillTime
+            if (t.temporary) t.expires=fillTime+f7.duration
+            t.activatedAt=fillTime
+          }
+          log('entry fill',{price:o.average_price,qty:n,at:fillTime})
         }
         t.entryPremium = ((t.entryPremium || 0)*t.confirmedQty + n*(o.average_price || 0))/net
         if (t.additional && !s.additionalUsed) {
@@ -244,8 +249,15 @@ export function controller(s, io) {
           s.slCount++
         }
         t.bought = net
-        t.peakPremium=t.currentPremium=t.entryPremium
-        t.highestPct=t.profitPct=0
+        if (modern && t.confirmedQty) {
+          // A later batch changes average cost, not the start of the trade.
+          t.peakPremium=Math.max(t.peakPremium??0,t.entryPremium)
+          if (t.lockedPct) t.premiumFloor=Math.max(t.premiumFloor??0,
+            Number((t.entryPremium*(1+t.lockedPct/100)).toFixed(8)))
+        } else {
+          t.peakPremium=t.currentPremium=t.entryPremium
+          t.highestPct=t.profitPct=0
+        }
         if (t.lotSize) t.lots=net/t.lotSize
         t.capital = Math.round(net*t.entryPremium)
         s.dayCapital ??= t.capital
@@ -282,7 +294,7 @@ export function controller(s, io) {
     if (t.bought && !net) {
       if (outstanding.some(o=>o.tradingsymbol===t.symbol)) return fail(conflict)
       const exitPrem = t.soldValue/t.bought
-      t.charges = io.charges?.(t.entryPremium,exitPrem,t.bought) ?? 0
+      t.charges = io.charges?.(t.entryPremium,exitPrem,t.bought,t.filledOrders) ?? 0
       const pnl = Number((t.soldValue - t.entryPremium*t.bought - t.charges).toFixed(2))
       if (Number.isFinite(s.availableCapital)) s.availableCapital = Number((s.availableCapital+pnl).toFixed(2))
       const reversal = finish(s,now(),pnl,exitPrem,log,modern?closed:null)
@@ -343,7 +355,7 @@ export function controller(s, io) {
       if (s.fault === 'Kite stop cancellation unconfirmed. Check broker') s.fault = null
       persist()
     }
-    if (!t.held && !t.manualPosition && !s.exit && net > 0 && net === t.qty) {
+    if (!t.held && !t.manualPosition && !s.exit && net > 0 && (modern || net === t.qty)) {
       const price = io.premium?.(t) ?? matching[0]?.last_price
       const peak = t.peakPremium
       const reason = watchPremium(t,price,log)
@@ -447,7 +459,7 @@ export function controller(s, io) {
       (io.occupied() && 'Another position or order') || (!s.armed && 'Waiting for level or zone entry')
     const margin = io.paper ? s.availableCapital : s.sizingMargin
     const lots = Number.isFinite(margin) ? (modern?eligibleLots:calculateLots)(margin) : null
-    if (modern) return {...s,...allocation(s,time),...windowAt(time),lots,quantity:lots && s.lotSize?lots*s.lotSize:null,
+    if (modern) return {...s,marketTime:time,...allocation(s,time),...windowAt(time),lots,quantity:lots && s.lotSize?lots*s.lotSize:null,
       triggers:rules.triggers(s,time),blocked:reason||null,spotFresh:!!fresh(),rangeRecovery:!!s.gap,
       spotAgeSeconds:s.lastTick?Math.max(0,Math.floor((now()-s.lastTick)/1000)):null}
     return {...s,spotAgeSeconds:s.lastTick ? Math.max(0,Math.floor((now()-s.lastTick)/1000)) : null,spotFresh:!!fresh(),rangeRecovery:!!checkRange(),...windowInfo(s,time),lots,quantity:lots && s.lotSize ? lots*s.lotSize : null,blocked:reason || null, morningLeft:Math.max(0,c.maxSLBeforeNoon-s.slCountPreNoon),

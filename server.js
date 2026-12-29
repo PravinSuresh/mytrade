@@ -1,8 +1,11 @@
+import {chartReferences,c6Calendar} from './strategies/c6Chart.js'
+import {replayC6,replayContract} from './strategies/c6Replay.js'
 import { sessionTrades } from './strategies/sessionTrades.js'
 ﻿import { validLots, sizeATM } from './strategies/lotSizing.js'
 import { targetModeConfig as ch, nearestOption, planPurchase, planLivePurchase, dailyLevels, newDay, since, clock, dateIST, ist } from './strategies/ch.js'
 import { controller, entryEnabled, autoChoice, holdMetrics } from './strategies/chExecution.js'
-import {f7,isF7,registry,started,targetDay,chooseStrategy} from './strategies/targetRegistry.js'
+import {defaultStrategy,initialSelection,isF7,isC6,registry,targetDay,chooseStrategy} from './strategies/targetRegistry.js'
+import {createC6Loader} from './strategies/c6.js'
 import {history as f7History} from './strategies/f7.js'
 import {size as f7Size} from './strategies/f7Risk.js'
 import dns from 'dns'
@@ -4447,11 +4450,11 @@ app.get('/api/prevhl/backtest', async (req, res) => {
 
 const OPT_LOT   = 65      // current NIFTY lot size
 
-function computeTradeCharges(ep, xp, lots) {
+function computeTradeCharges(ep, xp, lots, filledOrders=2) {
   const buy  = ep * lots * OPT_LOT
   const sell = xp * lots * OPT_LOT
   const turn = buy + sell
-  const br   = 40                        // ₹20 × 2 orders
+  const br   = 20 * filledOrders
   const stt  = 0.0015  * sell            // STT 0.15% on sell
   const nse  = 0.0003503 * turn          // NSE 0.03503%
   const sebi = turn / 10_000_000         // SEBI ₹10/crore
@@ -4495,121 +4498,42 @@ function capMultiplier(slCount) {
   return 0.5
 }
 
-// Classify a trading day: 'gap' | 'range' | 'pdhl' | 'none'
-function classifyDayType(dayCandles, pdh, pdl) {
-  if (!dayCandles.length || pdh == null || pdl == null) return 'none'
-  const open = dayCandles[0][1]
-  let gapSide = null
-  if      (open > pdh * 1.0025) gapSide = 'up'
-  else if (open < pdl * 0.9975) gapSide = 'down'
-  if (gapSide) {
-    const orC = dayCandles.filter(c => { const t = c[0].slice(11, 16); return t >= '09:15' && t < '09:30' })
-    if (orC.length >= 3) {
-      let valid = true
-      for (const c of orC) {
-        if (gapSide === 'up'   && c[3] <= pdh * 1.001) { valid = false; break }
-        if (gapSide === 'down' && c[2] >= pdl * 0.999) { valid = false; break }
-      }
-      if (valid) return 'gap'
-    }
-  }
-  const fhc = dayCandles.filter(c => { const t = c[0].slice(11, 16); return t >= '09:15' && t < '10:15' })
-  if (fhc.length >= 10 && fhc.every(c => c[2] <= pdh && c[3] >= pdl)) return 'range'
-  if (dayCandles.some(c => (c[2] >= pdh && c[3] <= pdh) || (c[2] >= pdl && c[3] <= pdl))) return 'pdhl'
-  return 'none'
-}
-
-// ── Analysis: Chart view ──────────────────────────────────────────────
 app.get('/api/analysis/chart', async (req, res) => {
   if (!getAccessToken()) return res.json({ connected: false })
   const { date } = req.query
   if (!date) return res.status(400).json({ error: 'date required' })
 
   try {
-    const r2 = v => parseFloat(v.toFixed(2))
-
-    const fromMs   = new Date(date).getTime() - 7 * 86400000
-    const fromDate = new Date(fromMs).toISOString().slice(0, 10)
-
-    const kiteRes = await kiteGet(
-      `/instruments/historical/${NIFTY_INDEX_TOKEN}/5minute?from=${fromDate}+09:00:00&to=${date}+23:59:59`
-    )
-    const rawC = kiteRes.data?.candles
-    if (!rawC?.length) return res.json({ connected: true, error: 'No NIFTY candle data available' })
-
-    const allCandles = rawC.map(c => [c[0], c[1], c[2], c[3], c[4], c[5]])
-    const allDates   = [...new Set(allCandles.map(c => c[0].slice(0, 10)))].sort()
-
-    const eligible  = allDates.filter(d => d <= date)
-    if (!eligible.length) return res.json({ connected: true, error: 'No data for selected date' })
-
-    const actual    = eligible[eligible.length - 1]
-    const actualIdx = allDates.indexOf(actual)
-    const prevDate  = actualIdx > 0 ? allDates[actualIdx - 1] : null
-
-    const selectedDayCandles = allCandles.filter(c => c[0].startsWith(actual))
-    const prevDayCandles     = prevDate ? allCandles.filter(c => c[0].startsWith(prevDate)) : []
-
-    const prevDayHigh = prevDayCandles.length ? r2(Math.max(...prevDayCandles.map(c => c[2]))) : null
-    const prevDayLow  = prevDayCandles.length ? r2(Math.min(...prevDayCandles.map(c => c[3]))) : null
-
-    const first3      = selectedDayCandles.slice(0, 3)
-    const first15High = first3.length ? r2(Math.max(...first3.map(c => c[2]))) : null
-    const first15Low  = first3.length ? r2(Math.min(...first3.map(c => c[3]))) : null
-
-    // Compute hist levels — same algorithm as live Target Mode engine.
-    // Returns nearest unvisited old H/L above PDH and below PDL.
-    let chartHistLevels = []
-    if (prevDayHigh != null && prevDayLow != null) {
-      try {
-        const dailyCandles = await fetchNiftyDailyCandles(actual)
-        const toIstDate = ts => new Date(new Date(ts).getTime() + 330 * 60000).toISOString().slice(0, 10)
-        // Only candles strictly before the selected day
-        const beforeActual = dailyCandles.filter(c => toIstDate(c[0]) < actual)
-        const last250 = beforeActual.slice(-250)
-
-        const topZone = Math.ceil(prevDayHigh * 0.0012)
-        const botZone = Math.ceil(prevDayLow  * 0.0012)
-        const n = last250.length
-        // Suffix max H and min L (from each index forward to end)
-        const sfxH = new Array(n + 1).fill(0)
-        const sfxL = new Array(n + 1).fill(Infinity)
-        for (let i = n - 1; i >= 0; i--) {
-          sfxH[i] = Math.max(last250[i][2], sfxH[i + 1])
-          sfxL[i] = Math.min(last250[i][3], sfxL[i + 1])
-        }
-        const levels = []
-        for (let i = 0; i < n; i++) {
-          const c = last250[i], date = toIstDate(c[0])
-          // Unvisited candle-high above PDH zone
-          if (c[2] > prevDayHigh + topZone && c[2] > sfxH[i + 1])
-            levels.push({ level: r2(c[2]), date })
-          // Unvisited candle-low below PDL zone
-          if (c[3] < prevDayLow - botZone && c[3] < sfxL[i + 1])
-            levels.push({ level: r2(c[3]), date })
-          // Gap-up overhead: candle-low above PDH zone (never re-tested from below)
-          if (c[3] > prevDayHigh + topZone && c[3] > sfxH[i + 1])
-            levels.push({ level: r2(c[3]), date })
-          // Gap-down support: candle-high below PDL zone (never re-tested from above)
-          if (c[2] < prevDayLow - botZone && c[2] < sfxL[i + 1])
-            levels.push({ level: r2(c[2]), date })
-        }
-        levels.sort((a, b) => a.level - b.level)
-        // Nearest 2 above PDH and nearest 2 below PDL
-        const abovePdh = levels.filter(l => l.level > prevDayHigh).slice(0, 2)
-        const belowPdl = levels.filter(l => l.level < prevDayLow).slice(-2).reverse()
-        chartHistLevels = [...abovePdh, ...belowPdl]
-      } catch (e) {
-        console.error('[chart/histLevels]', e.message)
-      }
+    const fromDate = new Date(Date.parse(date)-30*86400000).toISOString().slice(0,10)
+    const response=await kiteGet(`/instruments/historical/${NIFTY_INDEX_TOKEN}/5minute?from=${fromDate}+00:00:00&to=${date}+23:59:59`)
+    const rows=[...new Map((response.data?.candles??[]).filter(b=>b[0].slice(0,10)<=date &&
+      [b[1],b[2],b[3],b[4]].every(Number.isFinite) && b[3]>0 && b[3]<=Math.min(b[1],b[4]) &&
+      b[2]>=Math.max(b[1],b[4])).map(b=>[Date.parse(b[0]),b])).values()]
+      .sort((a,b)=>Date.parse(a[0])-Date.parse(b[0]))
+    const actual=rows.at(-1)?.[0].slice(0,10)
+    if (!actual) return res.json({connected:true,error:'No data for selected date'})
+    // Historical chart queries must never evict the trading session's daily cache.
+    const today=dateIST(Date.now())
+    const daily=actual===today?await fetchNiftyDailyCandles(actual):
+      (await kiteGet(`/instruments/historical/${NIFTY_INDEX_TOKEN}/day?from=${since(actual)}&to=${actual}`)).data?.candles??[]
+    const prevDate=dailyLevels(actual,daily).pdhDate
+    const selectedDayCandles=rows.filter(b=>b[0].startsWith(actual))
+    const prevDayCandles=rows.filter(b=>b[0].startsWith(prevDate))
+    const state=_tmState?.trade || _pdhlLiveState.enabled?_tmState:_tmPaperState
+    const {info,...c6Overlay}=chartReferences(actual,daily,prevDayCandles,selectedDayCandles,state)
+    let replay
+    try {
+      const expiries=new Set(Object.values(_nfoArchive).map(i=>i.expiry))
+      const contract=replayContract(actual,daily,expiries,optExpiry)
+      const listed=_nfoCache.data?.find(i=>i.name==='NIFTY' && i.expiry===contract.expiry && i.contractLot>0)
+      const lot=listed?.contractLot || (state?.date===actual && state.expiryDate===contract.expiry && state.lotSize)
+      const minutes=await morningBars(actual,'15:30').catch(()=>[])
+      replay=replayC6({date:actual,daily,info,minutes,bars:selectedDayCandles,contract,
+        lotSize:lot||OPT_LOT,estimatedLot:!lot,priceOption:bsPremium,charges:scenarioCharges,strikeFor:roundToStrike})
+    } catch {
+      replay={message:'Trade estimates unavailable for this session.',trades:[]}
     }
-
-    return res.json({
-      connected: true, date: actual, prevDate,
-      selectedDayCandles, prevDayCandles,
-      prevDayHigh, prevDayLow, first15High, first15Low,
-      histLevels: chartHistLevels,
-    })
+    return res.json({connected:true,date:actual,prevDate,selectedDayCandles,prevDayCandles,c6Overlay,replay})
   } catch (err) {
     console.error('[analysis/chart]', err.message)
     return res.status(500).json({ connected: true, error: err.message })
@@ -4625,37 +4549,16 @@ app.get('/api/analysis/calendar', async (req, res) => {
   if (isNaN(y) || isNaN(m) || m < 1 || m > 12) return res.status(400).json({ error: 'invalid year or month' })
 
   try {
-    const r2 = v => parseFloat(v.toFixed(2))
     const monthStart = `${y}-${String(m).padStart(2, '0')}-01`
     const lastDay    = new Date(y, m, 0).getDate()
     const monthEnd   = `${y}-${String(m).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`
-    const fromMs     = new Date(monthStart).getTime() - 7 * 86400000
+    const fromMs     = new Date(monthStart).getTime() - 15 * 86400000
     const fromDate   = new Date(fromMs).toISOString().slice(0, 10)
 
-    const kr   = await kiteGet(
-      `/instruments/historical/${NIFTY_INDEX_TOKEN}/5minute?from=${fromDate}+09:00:00&to=${monthEnd}+23:59:59`
-    )
-    const rawC = kr.data?.candles
-    if (!rawC?.length) return res.json({ connected: true, days: [] })
-
-    const allC   = rawC.map(c => [c[0], c[1], c[2], c[3], c[4], c[5]])
-    const allD   = [...new Set(allC.map(c => c[0].slice(0, 10)))].sort()
-    const mDays  = allD.filter(d => d >= monthStart && d <= monthEnd)
-
-    const days = []
-    for (const date of mDays) {
-      const di   = allD.indexOf(date)
-      const prev = di > 0 ? allD[di - 1] : null
-      if (!prev) continue
-      const dc = allC.filter(c => c[0].startsWith(date))
-      const pc = allC.filter(c => c[0].startsWith(prev))
-      if (!dc.length || !pc.length) continue
-      const pdh = r2(Math.max(...pc.map(c => c[2])))
-      const pdl = r2(Math.min(...pc.map(c => c[3])))
-      const dayType = classifyDayType(dc, pdh, pdl)
-      days.push({ date, dayType, pdh, pdl })
-    }
-
+    const [kr,dr]=await Promise.all(['5minute','day'].map(interval=>kiteGet(
+      `/instruments/historical/${NIFTY_INDEX_TOKEN}/${interval}?from=${fromDate}+00:00:00&to=${monthEnd}+23:59:59`
+    )))
+    const days=c6Calendar(dr.data?.candles??[],kr.data?.candles??[],monthStart,monthEnd)
     return res.json({ connected: true, days })
   } catch (err) {
     console.error('[analysis/calendar]', err.message)
@@ -5103,7 +5006,10 @@ function makeCH(s,paper,saveOverride) {
           s.sizingMargin=margin ?? null
           s.availableCapital=realisedFunds(equity)
         }
-        const plan=f7Size(s.availableCapital,margin,limit,t.lotSize,ch.maxLots*t.lotSize,scenarioCharges)
+        const batch=Math.floor(OPT_FREEZE/t.lotSize)*t.lotSize
+        if (!batch) throw Error('Contract lot exceeds order limit')
+        const plan=f7Size(s.availableCapital,margin,limit,t.lotSize,ch.maxLots*t.lotSize,
+          (entry,exit,qty)=>scenarioCharges(entry,exit,qty,2*Math.ceil(qty/batch)))
         if (plan.lots!==s.sizing?.lots) log('lot change',{previous:s.sizing?.lots,...plan})
         s.sizing=plan
         if (!plan.lots) throw Error('Insufficient funds including charges and price buffer')
@@ -5152,7 +5058,7 @@ function makeCH(s,paper,saveOverride) {
     closed(t,exit) {
       if (paper) return
       _weeklyState.weekChargesAccum = (_weeklyState.weekChargesAccum ?? 0) +
-        scenarioCharges(t.entryPremium,exit,t.bought)
+        (t.charges??scenarioCharges(t.entryPremium,exit,t.bought,t.filledOrders))
       saveWeeklyState()
       bustFundsCache()
       bustDayActivityCache()
@@ -5161,19 +5067,16 @@ function makeCH(s,paper,saveOverride) {
 }
 
 const selectionFile=path.join(__dirname,'target_strategy.json')
-let selection={active:f7.strategy}
+let selection={active:defaultStrategy.strategy}
 try {
   if (fs.existsSync(selectionFile)) {
     const value=JSON.parse(fs.readFileSync(selectionFile,'utf8'))
     if (![value.active,value.pending??value.active].every(id=>registry.some(r=>r.strategy===id))) throw Error()
     selection=value
   } else {
-    for (const file of [TM_DAY_STATE_FILE,TM_PAPER_DAY_STATE_FILE]) {
-      if (!fs.existsSync(file)) continue
-      const prior=JSON.parse(fs.readFileSync(file,'utf8'))
-      if (prior.strategy===ch.strategy && (prior.trade || prior.pending || prior.date===dateIST(Date.now()) && started(prior)))
-        selection={active:ch.strategy,pending:f7.strategy,date:dateIST(Date.now())}
-    }
+    const states=[TM_DAY_STATE_FILE,TM_PAPER_DAY_STATE_FILE].filter(file=>fs.existsSync(file))
+      .map(file=>JSON.parse(fs.readFileSync(file,'utf8')))
+    selection=initialSelection(dateIST(Date.now()),states)
   }
 } catch { selection.error='Review strategy storage before trading' }
 
@@ -5250,6 +5153,11 @@ function syncAuto(date) {
   }
 }
 
+const loadC6=createC6Loader(async (instrument,session)=>{
+  const response=await kiteGet(`/instruments/historical/${instrument}/5minute?from=${session}+00:00:00&to=${session}+23:59:59`)
+  return response.data?.candles??[]
+})
+
 function ensureCH(date) {
   if (selection.pending && date>selection.date && !_tmState.trade && !_tmPaperState.trade) {
     try { saveSelection({active:selection.pending}) }
@@ -5266,14 +5174,22 @@ function ensureCH(date) {
   }
   if (loadingLevels || Date.now()<retryLevelsAt ||
       [_tmState,_tmPaperState].every(s=>(s.levels.length && s.expiryDate) || s.invalid || s.date !== date)) return
-  loadingLevels = Promise.all([fetchNiftyDailyCandles(date),getNfoInstruments()]).then(([candles,contracts])=>{
+  loadingLevels = Promise.all([fetchNiftyDailyCandles(date),getNfoInstruments()]).then(async ([candles,contracts])=>{
     const option=nearestOption(contracts,date,'CE',1)
     if (!option?.contractLot) throw Error('Missing NIFTY contracts')
     const levels = {expiryDate:option.expiry,expiryDay:option.expiry===date,lotSize:option.contractLot}
     const expiries=new Set(Object.values(_nfoArchive).map(i=>i.expiry))
-    for (const state of [_tmState,_tmPaperState]) {
-      if (!state.invalid && state.date===date && (!state.levels.length || !state.expiryDate))
-        Object.assign(state,levels,isF7(state)?f7History(date,candles,expiries,levels.expiryDay):dailyLevels(date,candles))
+    const states=[_tmState,_tmPaperState]
+    for (const state of states) {
+      if (state.invalid || state.date!==date || state.levels.length && state.expiryDate) continue
+      const history=isF7(state)?f7History(date,candles,expiries,levels.expiryDay):dailyLevels(date,candles)
+      if (isC6(state)) {
+        const info=await loadC6(date,NIFTY_INDEX_TOKEN,history)
+        state.c6=info
+        if (state===states[0]) auditCH('C6-R3 session',{strategy:state.strategy,date,session:info.session,
+          available:info.available,candles:info.count,groups:info.groups,levels:info.levels.length})
+      }
+      Object.assign(state,levels,history)
     }
     auditCH('daily levels validated',levels)
   }).catch(()=>{retryLevelsAt=Date.now()+30000; auditCH('daily levels unavailable')})
@@ -8202,8 +8118,8 @@ function availableMargin(eq) {
   return Number(av.live_balance ?? av.cash) + Number(av.collateral ?? 0)
 }
 
-function scenarioCharges(entry,exit,qty) {
-  return computeTradeCharges(entry,exit,qty/OPT_LOT)
+function scenarioCharges(entry,exit,qty,filledOrders) {
+  return computeTradeCharges(entry,exit,qty/OPT_LOT,filledOrders)
 }
 
 

@@ -228,7 +228,7 @@
   flex-direction: column;
   flex: 1;
   min-height: 0;
-  overflow: hidden;
+  overflow-y: auto;
 }
 
 .an__chart-legend {
@@ -343,9 +343,19 @@
 .an__leg--histl-z { color: #818cf8; font-size: 10px; }
 
 .an__chart {
-  flex: 1;
-  min-height: 420px;
+  flex: 0 0 560px;
+  min-width: 0;
 }
+.c6-trades { flex:none; padding:18px; color:#cbd5e1; border-top:1px solid #253348; font-size:13px; }
+.c6-trades header { display:flex; flex-wrap:wrap; gap:10px 20px; align-items:baseline; }
+.c6-trades h3 { margin:0; color:#e2e8f0; font-size:16px; }
+.c6-trades p { line-height:1.6; color:#9eb0c6; margin:8px 0; }
+.c6-trades table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.c6-trades th,.c6-trades td { padding:10px; text-align:right; border-bottom:1px solid #26364d; }
+.c6-trades th { background:#121e30; color:#a8cefa; }
+.c6-trades .reason { white-space:normal; text-align:left; min-width:155px; max-width:240px; }
+.c6-trades .gain { color:#56e0ac; }
+.c6-trades .loss { color:#ff908c; }
 
 /* ── Live Trading Panel ──────────────────────────────────────────────── */
 .an__live {
@@ -1037,3 +1047,9 @@
   .an__gg-panel .an__live-mitem { padding: 10px 8px; font-size: 13px; }
   .an .an__subtab { min-width: 0; font-size: clamp(11px,3.1vw,15px); }
 }
+.c6-levels { color:#c4d5eb; min-width:0; max-width:100%; }
+.c6-levels summary { cursor:pointer; color:#93c5fd; }
+.c6-levels table { width:100%; border-collapse:collapse; margin:10px 0; white-space:nowrap; font-variant-numeric:tabular-nums; }
+.c6-levels th,.c6-levels td { padding:8px; border-bottom:1px solid #26364d; text-align:right; }
+.c6-levels th { color:#93c5fd; background:#101c2e; }
+.c6-levels .selected { background:#173c58; color:white; font-weight:600; }

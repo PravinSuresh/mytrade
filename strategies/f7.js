@@ -1,5 +1,5 @@
 import {clock,dateIST,dailyLevels,entry,targetModeConfig as h} from './ch.js'
-import {f7 as c} from './targetRegistry.js'
+import {f7 as c,isC6} from './targetRegistry.js'
 import {zone,allocation,initial,manage,bucket,round} from './f7Risk.js'
 
 export function history(date,bars,expiries,expiryDay) {
@@ -30,12 +30,23 @@ export function blocked(s,time) {
 
 const inside=(z,p)=>p>=z.lower && p<=z.upper
 const nearest=(levels,p)=>levels.sort((a,b)=>Math.abs(a.level-p)-Math.abs(b.level-p))[0]
-function select(s,ref,time,log) {
+function choose(s,hits,price) {
+  if (!isC6(s) || s.opening!=='Normal' || s.fallback) return nearest(hits,price)
+  return hits.sort((a,b)=>Number(!!a.sources)-Number(!!b.sources) ||
+    Math.abs(a.level-price)-Math.abs(b.level-price) || a.level-b.level)[0]
+}
+function select(s,ref,time,log,at) {
+  if (isC6(s)) ref={...ref,strategy:s.strategy,activatedAt:at,type:ref.type??ref.name}
   s.touchedLevel=ref
   s.zones=[zone(ref,time)]
   s.armed=true
   log(ref.historical?'historical level selected':'reference selected',ref)
   log('zone entered',s.zones[0])
+}
+
+function frozenZones(s,high,low,time) {
+  const config=isC6(s)?{strategy:s.strategy}:{}
+  return [zone({...config,name:'Day high',level:high},time),zone({...config,name:'Day low',level:low},time)]
 }
 
 export function advance(s,time,log) {
@@ -48,7 +59,7 @@ export function advance(s,time,log) {
       log('SL carry',{carry:s.carried})
     }
     if (s.fallback && !s.zones.length) {
-      s.zones=[zone({name:'Day high',level:s.high},time),zone({name:'Day low',level:s.low},time)]
+      s.zones=frozenZones(s,s.high,s.low,time)
       log('frozen zones',{zones:s.zones})
     }
   }
@@ -80,10 +91,14 @@ export function observe(s,tick,log,allow) {
     s.open=s.high=s.low=s.spot=open
     s.opening=open>s.pdh?'Gap up':open<s.pdl?'Gap down':'Normal'
     s.eligible=s.levels.filter(l=>!l.historical || s.opening!=='Normal')
-    const ref=nearest(s.eligible.filter(l=>inside(zone(l,c.marketOpenTime),open)),open)
+    if (isC6(s)) {
+      if (s.opening==='Normal' && s.c6?.available) s.eligible.push(...s.c6.levels)
+      s.eligible=s.eligible.map(l=>({...l,strategy:s.strategy}))
+    }
+    const ref=choose(s,s.eligible.filter(l=>inside(zone(l,c.marketOpenTime),open)),open)
     if (ref) {
       s.openInside=true
-      select(s,ref,time,log)
+      select(s,ref,time,log,Date.parse(s.date+'T09:15:00+05:30'))
     }
   }
   const prev=s.spot??price
@@ -114,9 +129,9 @@ export function observe(s,tick,log,allow) {
   if (!hadLevel) {
     const hit=s.fallback?s.zones.filter(z=>inside(z,price)):
       s.eligible.filter(l=>Math.min(prev,price)<=l.level && Math.max(prev,price)>=l.level)
-    const ref=nearest(hit,s.fallback?price:prev)
+    const ref=choose(s,hit,s.fallback?price:prev)
     if (!ref) return
-    select(s,ref,time,log)
+    select(s,ref,time,log,at)
   }
   const z=s.zones[0], trigger=triggers(s,time)
   if (!s.armed) {
@@ -150,7 +165,8 @@ export function observe(s,tick,log,allow) {
     }
   }
   log(sl.temporary?'Temporary candle SL':'Initial SL',sl)
-  return {...entry(s,type,price,at),...sl,session:s.session,strategy:c.strategy,version:c.version,
+  return {...entry(s,type,price,at),...sl,session:s.session,strategy:s.strategy,version:c.version,
+    ...(isC6(s)?{initialSource:sl.source}:{}),
     activatedAt:at,expires:sl.temporary?at+c.duration:null,changes:[],v2:[],o1:[],outside:0}
 }
 
@@ -173,12 +189,12 @@ export function recover(s,bars,until,log) {
     const at=start+i*60000,time=clock(at)
     if (!s.touchedLevel && !s.fallback && time>=c.fallback && high<s.pdh && low>s.pdl) s.fallback=true
     if (s.fallback && time>=c.noon && !s.zones.length) {
-      s.zones=[zone({name:'Day high',level:high},time),zone({name:'Day low',level:low},time)]
+      s.zones=frozenZones(s,high,low,time)
     }
     if (!s.touchedLevel && (!s.fallback || time>=c.noon)) {
       const hits=s.fallback?s.zones.filter(z=>l<=z.upper && h>=z.lower):s.eligible.filter(r=>l<=r.level && h>=r.level)
-      if (hits.length>1) return false
-      if (hits.length) select(s,hits[0],until,log)
+      if (hits.length>1 && !(isC6(s) && s.opening==='Normal' && !s.fallback)) return false
+      if (hits.length) select(s,choose(s,hits,i?bars[i-1][4]:o),until,log,at)
     }
     high=Math.max(high,h)
     low=Math.min(low,l)
@@ -190,7 +206,7 @@ export function recover(s,bars,until,log) {
     }
   }
   if (until===c.noon && s.fallback && !s.zones.length)
-    s.zones=[zone({name:'Day high',level:high},until),zone({name:'Day low',level:low},until)]
+    s.zones=frozenZones(s,high,low,until)
   s.high=Math.max(high,s.high)
   s.low=Math.min(low,s.low)
   s.gap=false

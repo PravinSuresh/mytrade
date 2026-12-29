@@ -3,12 +3,26 @@ import assert from 'node:assert/strict'
 import {targetDay,registry,f7,chooseStrategy} from './targetRegistry.js'
 import {comparison,tables} from './targetRules.js'
 import {observe,history,recover,blocked} from './f7.js'
-import {manage,allocation,initial,size,closed,premium,eligibleLots} from './f7Risk.js'
+import {manage,allocation,initial,size,closed,premium,eligibleLots,zone} from './f7Risk.js'
 import {finish} from './ch.js'
 import {controller} from './chExecution.js'
 
 const date='2026-12-21', at=time=>Date.parse(date+'T'+time+'+05:30')
 const noop=()=>{}
+test('PDH and PDL zones use the previous daily high and low, excluding today',()=>{
+  const s=history('2026-12-29',[
+    ['2026-12-28',25300,25390.65,25163.55,25374.47],
+    ['2026-12-29',25400,25500,25100,25300]
+  ],new Set(),true)
+  assert.equal(s.pdhDate,'2026-12-28')
+  assert.equal(s.pdh,25390.65)
+  assert.equal(s.pdl,25163.55)
+  for (const [name,level] of [['PDH',s.pdh],['PDL',s.pdl]]) {
+    const z=zone(s.levels.find(l=>l.name===name),'10:15')
+    assert.equal(z.lower,Number((level*0.9987).toFixed(8)))
+    assert.equal(z.upper,Number((level*1.0013).toFixed(8)))
+  }
+})
 const levels=[{name:'PDH',level:25000},{name:'PDL',level:24500}]
 const day=()=>({...targetDay(date),levels,pdh:25000,pdl:24500,session:1,expiryDay:false,average:0.85})
 const tick=(s,time,price,open=25010)=>observe(s,{at:at(time),price,open},noop,true)
@@ -93,6 +107,38 @@ test('fallback freezes prior extremes and needs zone entry',()=>{
   tick(s,'12:01',24790)
   tick(s,'12:04',24850)
   assert.equal(tick(s,'12:05',24851).reference.level,24800)
+})
+for (const type of ['PE','CE']) test(type+' retains O1 beneath tighter temporary protection across restart',()=>{
+  const sign=type==='CE'?1:-1
+  const level=25390.65, temporary=type==='PE'?25382.8:25398.5
+  const start=at('10:15:54'), spot=level+sign*60
+  const t={...trade(),type,expiry:true,reference:{level},at:start,filledAt:start,
+    entrySpot:level+sign*33.2,temporary,slLevel:temporary,expires:start+f7.duration}
+  for(let i=0;i<6;i++){
+    const time=at('10:20')+i*300000
+    manage(t,{at:time,open:spot,close:spot,low:spot-1,high:spot+1},spot,time+300000,noop)
+  }
+  assert.equal(t.outside,6)
+  assert.equal(t.permanent,level)
+  assert.equal(t.slLevel,temporary)
+  const saved=JSON.parse(JSON.stringify(t))
+  manage(saved,null,spot,saved.expires-1,noop)
+  assert.equal(saved.slLevel,temporary)
+  manage(saved,null,spot,saved.expires,noop)
+  assert.equal(saved.slLevel,level)
+  assert.equal(manage(saved,null,level,saved.expires+1,noop),'dynamic_sl')
+  delete saved.permanent
+  saved.slLevel=level-sign*33
+  manage(saved,null,spot,saved.expires+2,noop)
+  assert.equal(saved.slLevel,level)
+})
+test('V2 records a permanent boundary without widening a temporary CE stop',()=>{
+  const t={...trade(),favourable:true,o1Incomplete:true,temporary:24990,slLevel:24990,expires:at('10:10')}
+  for(let i=0;i<6;i++) run(t,i,25010,25020)
+  assert.equal(t.permanent,24967.5)
+  assert.equal(t.slLevel,24990)
+  manage(t,null,25020,t.expires,noop)
+  assert.equal(t.slLevel,24967.5)
 })
 function run(t,i,open,close) {
   const start=at('09:20')+i*300000

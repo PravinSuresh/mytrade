@@ -4896,12 +4896,13 @@ function saveNextSessionState() {
 // Cache for NIFTY 50 daily candles (refreshed once per IST day)
 let _niftyDailyCandlesCache = { date: null, candles: [] }
 async function fetchNiftyDailyCandles(today) {
-  if (_niftyDailyCandlesCache.date === today && _niftyDailyCandlesCache.candles.length > 0)
+  const afterClose = clock(Date.now()) >= "16:00"
+  if (_niftyDailyCandlesCache.afterClose === afterClose && _niftyDailyCandlesCache.date === today && _niftyDailyCandlesCache.candles.length > 0)
     return _niftyDailyCandlesCache.candles
   const fromDate = since(today)
   const res = await kiteGet(`/instruments/historical/${NIFTY_INDEX_TOKEN}/day?from=${fromDate}&to=${today}`)
   const candles = res.data?.candles ?? []
-  _niftyDailyCandlesCache = { date: today, candles }
+  _niftyDailyCandlesCache = { date: today, candles, afterClose }
   console.log(`[histLevels] fetched ${candles.length} daily candles (${fromDate} → ${today})`)
   return candles
 }
@@ -6170,43 +6171,34 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
 
   try {
     const fromDate = new Date(Date.now() + 330 * 60000 - 7 * 86400000).toISOString().slice(0, 10)
-    const [candleR, niftyR, fundsR, posR, ordR, gttR] = await Promise.allSettled([
+    const [candleR, niftyR, fundsR, posR, ordR, gttR, dailyR] = await Promise.allSettled([
       kiteGet(`/instruments/historical/${NIFTY_INDEX_TOKEN}/5minute?from=${fromDate}+09:00:00&to=${today}+15:30:00`),
       kiteGet('/quote?i=NSE%3ANIFTY%2050'),
       kiteGet('/user/margins'),
       kiteGet('/portfolio/positions'),
       kiteGet('/orders'),
       kiteGet('/gtt/triggers'),
+      fetchNiftyDailyCandles(today),
     ])
 
-    // PDH / PDL — primary source: file saved after 3:35 PM on the previous trading day.
-    // Fallback: derive from yesterday's candles in the API response (used if file is stale/missing).
-    let pdh = null, pdl = null, pdhDate = null
+    const daily = dailyR.status === 'fulfilled' ? dailyR.value : []
+    const previous = daily.filter(b=>b[0].slice(0,10)<today).sort((a,b)=>a[0].localeCompare(b[0])).at(-1)
+    const valid = previous && previous[2]>=previous[3] && previous[3]>0
+    const pdh = valid ? previous[2] : null
+    const pdl = valid ? previous[3] : null
+    const pdhDate = valid ? previous[0].slice(0,10) : null
+    if (valid && pdhDate !== _pdhlCprDate) {
+      const pivot = (pdh+pdl+previous[4])/3
+      const base = (pdh+pdl)/2
+      _pdhlCprTop = Number(Math.max(base,2*pivot-base).toFixed(2))
+      _pdhlCprBottom = Number(Math.min(base,2*pivot-base).toFixed(2))
+      _pdhlCprDate = pdhDate
+    }
     let todayCandlesAll = []
     let _formingClose = null   // close of the live forming 5-min bar — kept for FCE; level strategies use only CLOSED bars
 
     if (candleR.status === 'fulfilled') {
       const allC = (candleR.value.data?.candles ?? []).map(c => [c[0], c[1], c[2], c[3], c[4]])
-      const allD = [...new Set(allC.map(c => c[0].slice(0, 10)))].sort()
-      const ti   = allD.indexOf(today)
-      if (ti > 0) {
-        const pc = allC.filter(c => c[0].startsWith(allD[ti - 1]))
-        if (pc.length) {
-          pdh     = parseFloat(Math.max(...pc.map(c => c[2])).toFixed(2))
-          pdl     = parseFloat(Math.min(...pc.map(c => c[3])).toFixed(2))
-          pdhDate = allD[ti - 1]
-          if (pdhDate !== _pdhlCprDate) {
-            const _prevC = pc[pc.length - 1][4]
-            const _pp = (pdh + pdl + _prevC) / 3
-            const _bc = (pdh + pdl) / 2
-            const _tc = 2 * _pp - _bc
-            _pdhlCprTop    = parseFloat(Math.max(_tc, _bc).toFixed(2))
-            _pdhlCprBottom = parseFloat(Math.min(_tc, _bc).toFixed(2))
-            _pdhlCprDate   = pdhDate
-            console.log(`[tm] CPR: top=${_pdhlCprTop} bottom=${_pdhlCprBottom} (prev-day=${pdhDate})`)
-          }
-        }
-      }
       todayCandlesAll = allC.filter(c => c[0].startsWith(today))
       // Level strategies (PDH/PDL, range, custom, Day H/L, Gap&Go) act on CLOSED 5-min
       // bars only — drop the still-forming bar so live entries fire on candle close and
@@ -6220,28 +6212,10 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
       }
     }
 
-    // Override with file-stored values (saved after 3:35 PM on the previous day).
-    // This guarantees PDH/PDL is available from the first second of the next session —
-    // even before the first 5-min candle closes (9:15–9:20 AM) and even after a server restart.
-    const storedHL = readJson(PDH_PDL_FILE, null)
-    if (storedHL?.date && storedHL.date !== today
-        && storedHL.high != null && storedHL.low != null) {
-      pdh     = storedHL.high
-      pdl     = storedHL.low
-      pdhDate = storedHL.date
-    }
-
-    // After 4:00 PM: today's session H/L is complete — expose as next session's PDH/PDL.
-    let nextDayPdh = null, nextDayPdl = null, nextDayDate = null
-    if (todayCandlesAll.length > 0) {
-      const _istNowMsNd = Date.now() + 330 * 60000
-      const _istMinsNd  = new Date(_istNowMsNd).getUTCHours() * 60 + new Date(_istNowMsNd).getUTCMinutes()
-      if (_istMinsNd >= 960) {
-        nextDayPdh  = parseFloat(Math.max(...todayCandlesAll.map(c => c[2])).toFixed(2))
-        nextDayPdl  = parseFloat(Math.min(...todayCandlesAll.map(c => c[3])).toFixed(2))
-        nextDayDate = today
-      }
-    }
+    const completed = clock(Date.now()) >= '16:00' && daily.find(b=>b[0].startsWith(today) && b[2]>=b[3] && b[3]>0)
+    const nextDayPdh = completed ? completed[2] : null
+    const nextDayPdl = completed ? completed[3] : null
+    const nextDayDate = completed ? today : null
 
     // Extra level computation moved to after niftyLtp is initialized (below)
 
@@ -6265,9 +6239,9 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
       }
     }
 
-    if (_istMins >= 935 && todayCandlesAll.length > 0 && _pdhlDayHlSavedDate !== today) {
-      const todayHigh = parseFloat(Math.max(...todayCandlesAll.map(c => c[2])).toFixed(2))
-      const todayLow  = parseFloat(Math.min(...todayCandlesAll.map(c => c[3])).toFixed(2))
+    if (completed && _pdhlDayHlSavedDate !== today) {
+      const todayHigh = nextDayPdh
+      const todayLow = nextDayPdl
       try {
         writeJson(PDH_PDL_FILE, {
           date:    today,
@@ -6331,7 +6305,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
         try {
           const dailyCandles = await fetchNiftyDailyCandles(today)
           // Last 250 trading days; exclude today's (last) candle which may still be live
-          const last250 = dailyCandles.slice(-251, -1)
+          const last250 = dailyCandles.filter(b=>b[0].slice(0,10)<today).slice(-250)
           const topZone = _histTopLevel > 0 ? Math.ceil(_histTopLevel * 0.0012) : 0
           const botZone = _histBotLevel < Infinity ? Math.ceil(_histBotLevel * 0.0012) : 0
           const toIstDate = ts => new Date(new Date(ts).getTime() + 330 * 60000).toISOString().slice(0, 10)
@@ -8101,6 +8075,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
       nextDayPdh, nextDayPdl, nextDayDate, nextDayExtraHigh, nextDayExtraLow,
       nextDayHistAbove, nextDayHistAboveDate, nextDayHistBelow, nextDayHistBelowDate,
       niftyLtp, funds, isExpiry, autoError,
+      kiteMargin: fundsR.status==='fulfilled' ? fundsR.value.data?.equity?.net ?? null : null,
       dayHigh: niftyR.status === 'fulfilled' ? niftyR.value.data?.['NSE:NIFTY 50']?.ohlc?.high : null,
       dayLow: niftyR.status === 'fulfilled' ? niftyR.value.data?.['NSE:NIFTY 50']?.ohlc?.low : null,
       enabled:    _pdhlLiveState.enabled,

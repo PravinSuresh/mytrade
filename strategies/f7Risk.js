@@ -65,7 +65,8 @@ export function manage(t,bar,spot,at,log) {
   const ce=t.type==='CE', sign=ce?1:-1
   const ref=t.reference, reduced=opposite(zone(ref,c.reduce),t.type)
   function revise(value,reason,expiry=false) {
-    if (!expiry && sign*(value-(t.permanent??t.slLevel))>0) t.permanent=value
+    // A tighter temporary stop can mask a permanent adjustment until expiry.
+    if (!expiry && (t.permanent==null || sign*(value-t.permanent)>0)) t.permanent=value
     if (!expiry && sign*(value-t.slLevel)<=0) return
     const event={previous:t.slLevel,revised:value,level:ref.level,spot,time:ist(at),reason,bar,widened:sign*(value-t.slLevel)<0}
     t.changes.push(event)
@@ -101,6 +102,12 @@ export function manage(t,bar,spot,at,log) {
         revise(reduced,'V2 overlap')
       }
     } else t.v2=[]
+  }
+  // Older saved trades may have recorded six qualifying closes but lost the
+  // reference stop. Restore it once, without replaying candles or past exits.
+  if (t.expires && t.o1.length===c.candles && t.outside===c.candles &&
+      (t.permanent==null || sign*(ref.level-t.permanent)>0)) {
+    revise(ref.level,'O1 reference')
   }
   if (t.temporary && at>=t.expires) {
     delete t.temporary

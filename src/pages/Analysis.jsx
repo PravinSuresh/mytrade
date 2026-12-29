@@ -15,7 +15,11 @@ function toChartTime(iso) {
 }
 
 function fmtLevel(n) {
-  return n != null ? Math.round(n).toLocaleString('en-IN') : '—'
+  return n != null ? n.toLocaleString('en-IN',{maximumFractionDigits:2}) : '—'
+}
+
+function fmtFunds(value) {
+  return Number.isFinite(value) ? '₹'+value.toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2}) : '—'
 }
 
 const SHORT_MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']
@@ -128,7 +132,7 @@ function ScenarioPanel({liveData,closeTmTrade,tmCloseLoading,update}) {
         ['Day high',number(tm.high)],['Day low',number(tm.low)],['Zone armed',tm.armed?'Yes':'No'],
         ...(isF7(tm)?[
           ['Session after expiry',tm.expiryDay?'Expiry':number(tm.session)],
-          ['Realised capital',fmtRs(tm.availableCapital)],
+          [paper?'Paper capital':'Realised capital',fmtFunds(tm.availableCapital)],
           ['R2',tm.slCount && !t && !tm.dayDone?(tm.armed?'Armed':'Waiting for inside tick'):'Inactive'],
           ['F7 average / threshold',tm.average==null?'Missing data':number(tm.average)+'% / '+f7.threshold+'% · '+(tm.average<f7.threshold?'Active':'Inactive')],
           ['First signal IST',tm.firstSignal?tm.firstSignal.time+(tm.firstSignal.rejected?' rejected':' accepted'):'Waiting'],
@@ -146,11 +150,11 @@ function ScenarioPanel({liveData,closeTmTrade,tmCloseLoading,update}) {
             ['Temporary SL until',t.temporary?new Date(t.expires).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata'}):'—']
           ]:[])
         ]:[['Additional trade',tm.additionalUsed?'Used':tm.extra?'Eligible':'No']]),
-        ['Available margin',fmtRs(isF7(tm) && !paper?liveData.funds?.total:tm.availableCapital)],
-        ['Eligible lots',number(tm.lots)],['Eligible qty',number(tm.quantity)],
+        ['Kite available margin',fmtFunds(liveData.kiteMargin)],
+        [paper?'Paper eligible lots':'Eligible lots',number(tm.lots)],[paper?'Paper eligible qty':'Eligible qty',number(tm.quantity)],
         [t ? 'Open trade P&L' : 'Last trade P&L',formatResult(t && !paper ? summary(liveData) : tradePnl(t ?? tm.tradeHistory.at(-1),!!t))],
         ['Active level',tm.touchedLevel ? tm.touchedLevel.name + ' ' + number(tm.touchedLevel.level) : 'Waiting'],
-        ...(tm.zones ?? []).map(z=>[z.name + ' zone',number(z.lower)+' – '+number(z.upper)]),
+        ...(tm.zones ?? []).map(z=>[z.name + ' zone · lower / upper',number(z.lower)+' / '+number(z.upper)]),
         ['Morning SL',tm.slCountPreNoon+' used · '+tm.morningLeft+' left'],
         ['Afternoon SL',tm.slCountPostNoon+' used · '+tm.afternoonLeft+' left'],
         ['Entry',tm.blocked || 'Ready for breakout'],['Session',tm.dayDone ? 'Done' : 'Monitoring'],
@@ -341,14 +345,14 @@ function OptionsPnL({mobile,controls,hidden}) {
               <span className="an__live-mlbl">PDH</span>
               <span className="an__live-mval an__live-mval--pdh">{fmtLevel(liveData.pdh)}</span>
               {liveData.pdh != null && (
-                <span className="an__live-mbuf">{liveData.pdhDate ? fmtShortDate(liveData.pdhDate) + ' · ' : ''}candle-close</span>
+                <span className="an__live-mbuf">{liveData.pdhDate ? fmtShortDate(liveData.pdhDate) + ' · ' : ''}daily candle</span>
               )}
             </div>
             <div className="an__live-mitem">
               <span className="an__live-mlbl">PDL</span>
               <span className="an__live-mval an__live-mval--pdl">{fmtLevel(liveData.pdl)}</span>
               {liveData.pdl != null && (
-                <span className="an__live-mbuf">{liveData.pdhDate ? fmtShortDate(liveData.pdhDate) + ' · ' : ''}candle-close</span>
+                <span className="an__live-mbuf">{liveData.pdhDate ? fmtShortDate(liveData.pdhDate) + ' · ' : ''}daily candle</span>
               )}
             </div>
             {liveData.nextDayPdh != null && (
@@ -398,14 +402,9 @@ function OptionsPnL({mobile,controls,hidden}) {
 
           {/* ─ Funds ─ */}
           <div className="an__live-funds">
-            <span className="an__live-flbl">Available</span>
+            <span className="an__live-flbl">Kite available margin</span>
             <span className="an__live-fval">
-              {liveData.funds?.available == null ? '—' : '₹' + liveData.funds.available.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
-            </span>
-            <span className="an__live-fsep">·</span>
-            <span className="an__live-flbl">Total Margin</span>
-            <span className="an__live-fval">
-              {liveData.funds?.total == null ? '—' : '₹' + liveData.funds.total.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+              {fmtFunds(liveData.kiteMargin)}
             </span>
             <span className="an__live-fsep">·</span>
             <span className="an__live-flbl">{result.label}</span>

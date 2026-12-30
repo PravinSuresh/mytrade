@@ -2,6 +2,7 @@ import {minimumMargin,lotRule} from '../../strategies/lotSizing.js'
 import OptionsPnLRules from './OptionsPnLRules'
 import {registry,f7,isF7,isC6,c6} from '../../strategies/targetRegistry.js'
 import C6Levels from './C6Levels'
+import LiveChart from './LiveChart'
 import G3Range from './G3Range'
 import C6Trades,{MonthlyEstimate} from './C6Trades'
 import {ist,clock} from '../../strategies/ch.js'
@@ -128,6 +129,10 @@ export function ScenarioPanel({liveData,closeTmTrade,tmCloseLoading,update}) {
         {tmCloseLoading ? 'Checking…' : 'Close'}
       </button>}
     </div>
+    {isC6(tm) && <p>{tm.legacyC6?'Previous session rules retained until rollover':<>
+      {tm.fourSL!==false?'Profit locking OFF · Daily SL allocation 4 throughout the day':'Standard profit locks and session allowances enabled'}
+      <br/>Post-SL waiting period — none · Fresh zone entry required · Exact level retouch optional
+    </>}</p>}
     <div className="an__live-market">
       {[
         ['NIFTY',number(tm.spot)],['Open',number(tm.open)],['PDH',number(tm.pdh)],['PDL',number(tm.pdl)],
@@ -145,9 +150,16 @@ export function ScenarioPanel({liveData,closeTmTrade,tmCloseLoading,update}) {
           ['CE / PE triggers',number(tm.triggers?.upper)+' / '+number(tm.triggers?.lower)],
           ['Daily SL',tm.slCount+' / '+f7.maxStops+' · '+tm.remaining+' available now'],
           ...(!tm.fourSL?[['Afternoon base + carry',f7.base+' + '+tm.carry+(tm.carried==null?' projected':'')]]:[]),
-          ['L11 trigger',tm.fourSL?'Disabled':lock?'+'+lock[0]+'%':'None'],
+          ...(!tm.fourSL?[['L11 trigger',lock?'+'+lock[0]+'%':'None']]:[]),
+          ...(isC6(tm)?[
+            ['Daily realised P&L',fmtRs(tm.cumulPnl)],
+            ['Reference source',tm.touchedLevel?.name??'Waiting'],
+            ['Re-entry',tm.dayDone || tm.marketTime>=f7.cutoff || !tm.remaining?'Closed':t?'Position active':
+              !tm.slCount && !tm.manualReentry?'First trade':tm.blocked || (tm.armed?'Awaiting breakout':'Awaiting zone return')],
+            ...(t?[['Premium gain',number(t.profitPct)+'%'],['MFE / MAE (spot points)',number(t.mfe)+' / '+number(t.mae)]]:[])
+          ]:[]),
           ['Affordable / final lots (last check)',number(tm.sizing?.affordable)+' / '+number(tm.sizing?.lots)],
-          ['Next milestone',tm.lots && tm.lots<f7.maxLots?fmtFunds(minimumMargin(tm.lots+1)):'—'],
+          ['Next milestone',tm.lots && tm.lots<f7.maxLots?fmtFunds(paper && isC6(tm) && !tm.legacyC6 && tm.lots===1?100000:minimumMargin(tm.lots+1)):'—'],
           ...(t?[
             ['Entry IST',t.openedAt],['Strike / lots',number(t.strike)+' / '+number(t.lots)],
             ['SL source',t.source],['Distance to SL',number(Math.abs(tm.spot-t.slLevel))],
@@ -260,9 +272,10 @@ function MobileOptions({data, saving, toggle, update, error, controls}) {
   </>
 }
 
-function OptionsPnL({mobile,controls,hidden}) {
+function OptionsPnL({mobile,controls,hidden,chart}) {
   const [liveData, setLiveData] = useState(null)
   const [liveErr, setLiveErr] = useState(null)
+  const [pollError,setPollError]=useState(null)
   const [saving, setSaving] = useState(false)
   const [tmCloseLoading, setTmCloseLoading] = useState(false)
   const revision = useRef(0)
@@ -282,11 +295,14 @@ function OptionsPnL({mobile,controls,hidden}) {
         const r = await fetch('/api/live/pdhl-state',{signal:AbortSignal.timeout(5000)})
         const d = await r.json()
         if (!r.ok || d.error) throw Error(d.error || 'Status unavailable')
-        if (active && version === revision.current) setLiveData(d)
+        if (active && version === revision.current) {
+          setLiveData(d)
+          setPollError(null)
+        }
       } catch (e) {
-        if (active) {
-          setLiveErr(e.message)
-          setLiveData(prev=>prev && {...prev,eligibleZone:null})
+        if (active && version===revision.current) {
+          setPollError(e.message)
+          setLiveData(prev=>prev && {...prev,eligibleZone:null,stale:true})
         }
       } finally {
         const now = getISTNow()
@@ -318,6 +334,8 @@ function OptionsPnL({mobile,controls,hidden}) {
     finally { revision.current++; setSaving(false) }
   }
   const toggleEnabled = () => update('pdhl-enable',{enabled:!enabled})
+  if (chart) return <ChartView account={liveData} saving={saving} update={update}
+    toggle={toggleEnabled} liveErr={liveErr || pollError}/>
   const closeTrade = () => update('pdhl-close',{})
   async function closeTmTrade() {
     setTmCloseLoading(true)
@@ -325,7 +343,7 @@ function OptionsPnL({mobile,controls,hidden}) {
     finally { setTmCloseLoading(false) }
   }
   if (mobile) return <div hidden={hidden}><MobileOptions data={liveData} saving={saving}
-    toggle={toggleEnabled} update={update} error={liveErr} controls={controls}/></div>
+    toggle={toggleEnabled} update={update} error={liveErr || pollError} controls={controls}/></div>
   const STATUS_LABEL = {
     idle:            'Watching',
     placing:         'Placing order…',
@@ -360,7 +378,7 @@ function OptionsPnL({mobile,controls,hidden}) {
       {liveData?.unavailable?.length > 0 && liveData.connected && (
         <div className="an__error">Unavailable: {liveData.unavailable.join(', ')}</div>
       )}
-      {liveErr && <div className="an__error">{liveErr}</div>}
+      {(liveErr || pollError) && <div className="an__error">{liveErr || pollError}</div>}
       <PositionActions data={liveData} saving={saving} update={update}/>
       {liveData && (
         <>
@@ -582,7 +600,39 @@ function OptionsPnL({mobile,controls,hidden}) {
 const MONTH_NAMES = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']
 
 // ── Sub-tab 4: Chart View ─────────────────────────────────────────────
-export function ChartView() {
+export function ChartOrders({account,saving,toggle,update}) {
+  const tm=account?.tm
+  const t=tm?.trade
+  const enabled=!!account?.enabled
+  const locked=saving || !account?.connected || account.readOnly || account.stale
+  const matching=account?.controls?.filter(p=>p.source==='auto' && p.symbol===t?.symbol &&
+    p.product===t.product && p.at===t.at && p.qty===t.confirmedQty && p.qty>0)??[]
+  return <section className="chart-orders" aria-label="Live trading controls">
+    <div className="chart-orders__row">
+      <strong>Live account</strong>
+      <span>{account?.stale?'Status unavailable':!account?.connected?'Waiting for Kite':
+        t?tm.status?.replaceAll('_',' '):'No active bot position'}</span>
+      <button className={'an__live-toggle'+(enabled?' an__live-toggle--on':'')}
+        disabled={saving || account?.readOnly || (!enabled && locked)} onClick={toggle}
+        aria-pressed={enabled}>AUTO {enabled?'ON':'OFF'}</button>
+    </div>
+    {t && <div className="chart-orders__trade">
+      <b>{t.symbol || ('ATM '+t.type)}</b> · {t.product} · Filled {t.confirmedQty??0}/{t.qty??'—'}
+      {' · Entry '}{fmtFunds(t.entryPremium)} · LTP {fmtFunds(t.currentPremium)}
+      {' · Spot '}{fmtLevel(t.entrySpot)} · SL {fmtLevel(t.held?t.entrySpot:t.slLevel)}
+      {' · '}{t.openedAt} IST · Order {tm.pending?.id??t.orderId??'Pending'}
+    </div>}
+    {t && tm.status==='active' && matching.length===1 && !locked && !tm.exit && !tm.pending
+      ? <PositionActions data={{...account,controls:matching}} saving={saving} update={update}/>
+      : t && <div className="chart-orders__trade">{formatResult(tradePnl(t,true))} · {tm.fault || tm.exit?.reason ||
+          (saving?'Updating…':'Waiting for verified position')}</div>}
+  </section>
+}
+
+export function ChartView({account,saving,toggle,update,liveErr}) {
+  const [live,setLive]=useState(true)
+  const request=useRef(null)
+  useEffect(()=>()=>request.current?.abort(),[])
   const [showC6,setShowC6]=useState(true)
   const [showG3,setShowG3]=useState(false)
   const [focusPrice,setFocusPrice]=useState(null)
@@ -641,31 +691,37 @@ export function ChartView() {
   })()
 
   const DAY_TYPE_CLASS = { pdhl: 'an__cal-cell--pdhl', gap: 'an__cal-cell--gap', c6: 'an__cal-cell--range', none: 'an__cal-cell--none', holiday: 'an__cal-cell--holiday' }
-  const DAY_TYPE_LABEL = { pdhl: 'PDH/PDL', gap: 'Gap', c6: 'C6-R3', none: 'No data', holiday: '' }
+  const DAY_TYPE_LABEL = { pdhl: 'PDH/PDL', gap: 'Gap', c6: 'SR9', none: 'No data', holiday: '' }
 
   const overlay=data?.c6Overlay
   const focus=overlay?.refs.find(r=>r.level===(focusPrice??overlay.focus))
 
   const run = async () => {
     if (!date) { setError('Please select a date.'); return }
+    request.current?.abort()
+    const abort=new AbortController()
+    request.current=abort
+    setLive(false)
     setLoading(true); setError(null); setData(null)
     try {
-      const chartRes = await fetch(`/api/analysis/chart?date=${date}`).then(r => r.json())
+      const chartRes = await fetch(`/api/analysis/chart?date=${date}`,{signal:abort.signal}).then(r => r.json())
+      if (abort.signal.aborted) return
       if (!chartRes.connected) throw new Error('Zerodha not connected. Please log in first.')
       if (chartRes.error)      throw new Error(chartRes.error)
-      if (!chartRes.c6Overlay) throw Error('Missing C6-R3 chart data')
-      setFocusPrice(null)
+      if (!chartRes.c6Overlay) throw Error('Missing SR9 chart data')
+      const first=chartRes.replay?.trades?.[0]?.reference
+      setFocusPrice(!chartRes.c6Overlay.selected && chartRes.c6Overlay.refs.some(r=>r.level===first)?first:null)
       setShowG3(!!chartRes.c6Overlay.selectedG3 || !!chartRes.replay?.selectedG3)
       setData(chartRes)
     } catch (e) {
-      setError(e.message)
+      if (!abort.signal.aborted) setError(e.message)
     } finally {
-      setLoading(false)
+      if (!abort.signal.aborted) setLoading(false)
     }
   }
 
   useEffect(() => {
-    if (!data || !containerRef.current) return
+    if (live || !data || !containerRef.current) return
     if (chartRef.current) { chartRef.current.remove(); chartRef.current = null }
 
     const chart = createChart(containerRef.current, {
@@ -731,10 +787,12 @@ export function ChartView() {
     if (markers.length) selSeries.setMarkers(markers)
 
     for (const ref of overlay.refs) {
-      if (ref.level===focus.level || (!showC6 && ref.type?.startsWith('C6_R3'))) continue
+      if (ref.level===focus.level || (!showC6 && ref.sources && ref.level!==overlay.selected)) continue
       const daily=ref.name==='PDH' || ref.name==='PDL'
       const high=ref.side==='high' || ref.name.includes('Resistance') || ref.name==='Day high'
-      selSeries.createPriceLine({price:ref.level,color:high?'#fb7185aa':'#34d399aa',lineWidth:1,
+      const color=ref.level===overlay.selected?'#fbbf24':ref.historical?'#b98aff':
+        ref.type?.startsWith('C6_R3')?'#60a5fa':ref.type?.startsWith('SR2')?(high?'#ff972d':'#28e58b'):high?'#fb7185aa':'#34d399aa'
+      selSeries.createPriceLine({price:ref.level,color,lineWidth:ref.level===overlay.selected?3:1,
         lineStyle:LineStyle.Dotted,axisLabelVisible:daily,title:daily?ref.name:''})
     }
     const times=data.selectedDayCandles.map(b=>({time:toChartTime(b[0]),hm:clock(Date.parse(b[0]))}))
@@ -759,7 +817,23 @@ export function ChartView() {
         priceLineVisible:false,crosshairMarkerVisible:false})
       line.setData(times.map(({time,hm})=>({time,value:(hm<c6.reduce?focus.early:focus.late)[key]})))
     }
-    if (overlay.stop && (showG3?overlay.selectedG3:overlay.selected===focus.level))
+    const active=overlay.selectedG3?overlay.g3.find(z=>z.type===overlay.selectedG3):
+      overlay.refs.find(r=>r.level===overlay.selected)
+    if (active && overlay.stop) {
+      const since=overlay.selectedAt?clock(overlay.selectedAt):active.from??c6.noon
+      for (const bounds of active.late?[active.early,active.late]:[active]) {
+        const points=data.selectedDayCandles.filter(b=>{
+          const hm=clock(Date.parse(b[0]))
+          return hm>=since && (!active.late || (hm<c6.reduce)===(bounds===active.early))
+        })
+        if (!points.length) continue
+        const band=chart.addBaselineSeries({baseValue:{type:'price',price:bounds.lower},
+          topFillColor1:'#38bdf828',topFillColor2:'#38bdf828',topLineColor:'transparent',
+          baseLineVisible:false,lastValueVisible:false,priceLineVisible:false,crosshairMarkerVisible:false})
+        band.setData(points.map(b=>({time:toChartTime(b[0]),value:bounds.upper})))
+      }
+    }
+    if (overlay.stop)
       selSeries.createPriceLine({price:overlay.stop,title:'SL at load',lineWidth:2,color:'#ff5757',lineStyle:LineStyle.Dashed})
 
     chart.timeScale().fitContent()
@@ -773,11 +847,18 @@ export function ChartView() {
       window.removeEventListener('resize', onResize)
       if (chartRef.current) { chartRef.current.remove(); chartRef.current = null }
     }
-  }, [data, overlay, focus, showC6, showG3])
+  }, [data, overlay, focus, showC6, showG3,live])
 
   return (
     <div className="an__chartview">
+      <ChartOrders {...{account,saving,toggle,update}}/>
+      {liveErr && <div role="alert" className="an__error">{liveErr}</div>}
       <div className="an__controls">
+        <button className="an__btn chart-go-live" aria-pressed={live} onClick={()=>{
+          request.current?.abort()
+          setDate(getISTNow().toISOString().slice(0,10))
+          setLoading(false); setError(null); setData(null); setLive(true)
+        }}>{live?'● LIVE VIEW':'GO LIVE'}</button>
         <span className="an__label">Year</span>
         <select className="an__select" value={calYear} onChange={e => setCalYear(e.target.value)}>
           <option value="">— Year —</option>
@@ -808,7 +889,7 @@ export function ChartView() {
           <div className="an__cal-header">
             <span className="an__cal-title">{MONTH_NAMES[parseInt(calMonth) - 1]} {calYear}</span>
             <div className="an__cal-legend">
-              {[['pdhl','PDH/PDL only'],['gap','Gap Up/Down'],['range','C6-R3 available'],['none','History unavailable']].map(([k,l]) => (
+              {[['pdhl','PDH/PDL only'],['gap','Gap Up/Down'],['range','SR9 available'],['none','History unavailable']].map(([k,l]) => (
                 <span key={k} className={`an__cal-leg an__cal-leg--${k}`}>{l}</span>
               ))}
             </div>
@@ -845,7 +926,8 @@ export function ChartView() {
 
       {error && <div className="an__error">{error}</div>}
 
-      {!data && !loading && !error && (
+      {live && <LiveChart account={account}/>}
+      {!live && !data && !loading && !error && (
         <div className="an__empty">Select a trading date and click RUN to view the chart.</div>
       )}
 
@@ -853,30 +935,32 @@ export function ChartView() {
         current={period===nowIST.toISOString().slice(0,7)} summary={currentCalendar?.monthly}/>}
       {focus && <div className="an__chart-legend">
         <div className="an__leg-row">
-          <strong>C6-R3 + G3 · {data.date} · {overlay.opening}</strong>
+          <strong>SR9 + G3 · {data.date} · {overlay.opening}</strong>
           <span>Previous session {data.prevDate}</span>
           <label>Inspect zone <select className="target-select" disabled={showG3} value={focus.level}
             onChange={e=>setFocusPrice(Number(e.target.value))}>
             {overlay.refs.map(r=><option key={r.level} value={r.level}>{r.name} {fmtLevel(r.level)} {r.date??''}{r.level===overlay.selected?' · selected':''}</option>)}
           </select></label>
-          {overlay.opening==='Normal' && <label><input type="checkbox" checked={showC6} onChange={e=>setShowC6(e.target.checked)}/> Other C6-R3 prices</label>}
+          {overlay.opening==='Normal' && <label><input type="checkbox" checked={showC6} onChange={e=>setShowC6(e.target.checked)}/> Other SR9 prices</label>}
           {!!overlay.g3?.length && <label><input type="checkbox" checked={showG3} onChange={e=>setShowG3(e.target.checked)}/> G3 frozen range and noon zones</label>}
         </div>
         {showG3 ? <div className="an__leg-row">
           {overlay.g3.map(z=><span key={z.type}>{z.name} {fmtLevel(z.level)} · {fmtLevel(z.lower)} – {fmtLevel(z.upper)}
             {z.type===overlay.selectedG3?' · selected at load':z.type===data.replay?.selectedG3?' · simulated selection':' · preview'}</span>)}
         </div> : <div className="an__leg-row">
-          <span style={{color:'#fbbf24'}}>{focus.level===overlay.selected?'Selected at load':'Preview'} · {focus.name} {fmtLevel(focus.level)}</span>
+          <span style={{color:'#fbbf24'}}>{focus.level===overlay.selected?'Selected at load':
+            focus.level===data.replay?.trades?.[0]?.reference?'Simulated entry level':'Preview'} · {focus.name} {fmtLevel(focus.level)}</span>
           {[focus.early,focus.late].map((z,i)=>i===0 && focus.from===c6.noon?null:
             <span key={z.width}>{i?'From '+(focus.from===c6.noon?c6.noon:c6.reduce):'Before '+c6.reduce} IST · ±{z.width}% ·
               <b style={{color:'#c084fc'}}> {fmtLevel(z.lower)}</b> / <b style={{color:'#38bdf8'}}>{fmtLevel(z.upper)}</b>
             </span>)}
-          {overlay.opening!=='Normal'?'Gap day · C6-R3 inactive':!overlay.available?'C6-R3 history unavailable':
-            overlay.refs.filter(r=>r.type?.startsWith('C6_R3')).length+' intermediate prices'}
+          {overlay.opening!=='Normal'?'Gap day · historical levels in purple':!overlay.available?'SR9 history unavailable':
+            overlay.refs.filter(r=>r.sources).length+' intermediate prices · Blue C6-R3 · Orange SR2 resistance · Green SR2 support'}
+          {focus.sources?.map((s,i)=><small key={i}>{s.origin} {s.side} · {s.date} · Formed {s.formationStart.slice(11,16)}–{s.formationEnd.slice(11,16)} · Confirmed {s.confirmationTime.slice(11,16)} IST</small>)}
         </div>}
       </div>}
 
-      <div ref={containerRef} className="an__chart" />
+      {!live && <div ref={containerRef} className="an__chart" />}
       {data?.replay && <C6Trades replay={data.replay}/>}
     </div>
   )
@@ -1077,8 +1161,8 @@ export default function Analysis({mobile=false,controls}) {
       </div>
 
       {subTab === 'rules' && <OptionsPnLRules />}
-      {(mobile || subTab === 'options') && <OptionsPnL mobile={mobile} controls={controls} hidden={subTab !== 'options'} />}
-      {subTab === 'chart'   && <ChartView />}
+      {(mobile || subTab === 'options' || subTab === 'chart') && <OptionsPnL mobile={mobile} controls={controls}
+        hidden={subTab !== 'options'} chart={subTab==='chart'}/>}
       {subTab === 'weekly'  && <WeeklyTracker />}
     </div>
   )

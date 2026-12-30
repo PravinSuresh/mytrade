@@ -2,7 +2,7 @@ import { targetModeConfig as ch } from '../../strategies/ch.js'
 import './OptionsPnLRules.css'
 import {useState,useEffect} from 'react'
 import {registry,f7,isF7,isC6,defaultStrategy} from '../../strategies/targetRegistry.js'
-import {c6Rules} from '../../strategies/c6Rules.js'
+import {c6Rules,sr9Sections} from '../../strategies/c6Rules.js'
 import {lotRule} from '../../strategies/lotSizing.js'
 import {comparison,tables} from '../../strategies/targetRules.js'
 
@@ -48,11 +48,18 @@ export function StrategyRules({active}) {
       onChange={e=>setPreview(registry.find(r=>r.strategy===e.target.value))}>
       {registry.map(r=><option key={r.strategy} value={r.strategy}>{r.name}</option>)}
     </select></label>
-    {isC6(selected) && <h2>F7 L11 O1 + C6-R3 + G3 – Common Price Rejection</h2>}
+    {isC6(selected) && <>
+      <h2>{selected.name}</h2>
+      <p>With “disable profit lock | 4SL B2B” checked</p>
+      <strong>Maximum four stop-losses throughout the session. No premium profit locking.
+        Immediate index-based stop-loss. No mandatory five-minute wait after an SL. Mandatory square-off at 15:15 IST.</strong>
+    </>}
     <p>{selected.description}</p>
     <details open className="target-compare"><summary>Compare strategies</summary>
       <Comparison title="Key differences" columns={['Parameter',...registry.map(r=>r.name)]} rows={comparison}/>
     </details>
+    {isC6(selected) && <div className="ch-rules__grid">{sr9Sections.map(([title,text])=>
+      <section key={title}><h2>{title}</h2><p>{text}</p></section>)}</div>}
     {isC6(selected)?c6Rules.map(([title,columns,rows,note])=>
       <section key={title} className="target-compare">
         <Comparison {...{title,columns,rows}}/>

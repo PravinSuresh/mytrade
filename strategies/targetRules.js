@@ -46,8 +46,9 @@ export const tables=[
 ]
 function values(r) {
   const f=isF7(r)
+  const sr9=r.baseStrategy===c.strategy
   return [r.description,r.marketOpenTime,f?r.cutoff:r.afternoonEntryEnd+' or '+r.expiryEntryEnd+' on expiry',r.squareOffTime,
-    (r.baseStrategy===c.strategy?'C6-R3 on normal opens. G3 first-hour gap fallback at noon. ':'')+'PDH, PDL and untouched levels. Range fallback at '+(f?r.noon:r.levelSelectionCutoff),
+    (sr9?'SR9 on normal opens. G3 first-hour gap fallback at noon. ':'')+'PDH, PDL and untouched levels. Range fallback at '+(f?r.noon:r.levelSelectionCutoff),
     f?'Gap opens only, 365 days':'Gap opens only, one year',
     f?early:pct(r.openingZonePercentage)+' then '+pct(r.regularZonePercentage),f?late:pct(r.regularZonePercentage),
     f?early+' inside, '+pct(r.accelerated)+' after outside touch':pct(r.openingZonePercentage),
@@ -55,11 +56,11 @@ function values(r) {
     f?'Five sessions, '+r.threshold+'%':'Not applicable',
     f?'Zone or candle':r.openingSLPercentage+'% then '+r.regularSLPercentage+'% from entry',
     f?'V2 and O1':'Fixed',f?'Body overlap and outside closes':'Not applicable',
-    'After SL candle closes, fresh inside tick then breakout',
+    sr9?'Fresh zone visit then immediate breakout':'After SL candle closes, fresh inside tick then breakout',
     'No',
-    f?r.morning:r.maxSLBeforeNoon,f?r.base+' plus carry':r.maxSLAfterNoon,f?'Up to one':'None',
+    sr9?'Shared 4':f?r.morning:r.maxSLBeforeNoon,sr9?'Shared 4':f?r.base+' plus carry':r.maxSLAfterNoon,f&&!sr9?'Up to one':'None',
     f?r.maxStops:r.maxSLBeforeNoon+r.maxSLAfterNoon,
-    f?'None':'Stepped every '+r.expiryStep+'%',f?'L11 by session':'Hybrid 2 by weekday',
+    f?'None':'Stepped every '+r.expiryStep+'%',sr9?'Off by default':f?'L11 by session':'Hybrid 2 by weekday',
     f?'No':'One eligible non-expiry opening trade',money(r.startingCapital),money(r.milestone),r.maxLots]
 }
 export const comparison=['Description','Entry start','Last entry before','Mandatory exit','Reference levels','Historical eligibility',

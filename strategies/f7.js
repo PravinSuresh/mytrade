@@ -1,5 +1,5 @@
 import {clock,dateIST,dailyLevels,entry,targetModeConfig as h} from './ch.js'
-import {f7 as c,isC6} from './targetRegistry.js'
+import {f7 as c,isC6,isSR9} from './targetRegistry.js'
 import {zone,allocation,initial,manage,bucket,round} from './f7Risk.js'
 import {trackG3,freezeHour,evaluateG3,restoreHour,gapDay} from './g3.js'
 
@@ -48,6 +48,10 @@ function select(s,ref,time,log,at) {
   s.touchedLevel=ref
   s.zones=[zone(ref,time)]
   s.armed=true
+  if (isSR9(s)) {
+    log('REFERENCE_SELECTED',{at,price:s.spot,level:ref.level,type:ref.type})
+    log('ZONE_ARMED',{at,level:ref.level,width:s.zones[0].width})
+  }
   log(ref.historical?'historical level selected':'reference selected',ref)
   log('zone entered',s.zones[0])
 }
@@ -106,9 +110,12 @@ export function observe(s,tick,log,allow,occupied=false) {
       s.eligible=s.eligible.map(l=>({...l,strategy:s.strategy}))
     }
     const ref=choose(s,s.eligible.filter(l=>inside(zone(l,c.marketOpenTime),open)),open)
-    if (ref && !s.autoAt) {
+    const openedAt=Date.parse(s.date+'T09:15:00+05:30')
+    const prearmed=isSR9(s) && s.autoAt<=openedAt
+    if (prearmed) s.autoWaiting=false
+    if (ref && (!s.autoAt || prearmed)) {
       s.openInside=true
-      select(s,ref,time,log,Date.parse(s.date+'T09:15:00+05:30'))
+      select(s,ref,time,log,openedAt)
     }
   }
   const prev=s.autoWaiting?price:s.spot??price
@@ -133,7 +140,8 @@ export function observe(s,tick,log,allow,occupied=false) {
   const bar=candle(s,at,price)
   const t=s.trade
   if (t && !s.exit) {
-    const reason=manage(t,s.gap?null:bar,price,at,log)
+    const waitingFill=isSR9(t) && s.status!=='active' && !t.confirmedQty && !t.filledAt
+    const reason=manage(t,s.gap || waitingFill?null:bar,price,at,log)
     if (reason) return {reason,price,at}
   }
   if (!s.opening) return
@@ -151,9 +159,9 @@ export function observe(s,tick,log,allow,occupied=false) {
   const hadLevel=!!s.touchedLevel
   if (!hadLevel) {
     const zoneEntry=s.fallback || s.g3?.active
-    if (s.autoAt) {
+    if (s.autoAt && (!isSR9(s) || baseline || zoneEntry)) {
       const candidates=zoneEntry?s.zones:s.eligible.map(l=>zone(l,time))
-      const ref=nearest(candidates.filter(z=>inside(z,price)),price)
+      const ref=choose(s,candidates.filter(z=>inside(z,price)),price)
       if (ref) {
         select(s,ref,time,log,at)
         if (baseline) s.openInside=true
@@ -171,7 +179,7 @@ export function observe(s,tick,log,allow,occupied=false) {
   if (!s.armed) {
     if (inside(z,price) && allocation(s,time).remaining) {
       s.armed=true
-      log('re-entry armed',z)
+      log(isSR9(s)?'REENTRY_ARMED':'re-entry armed',z)
     }
     return
   }
@@ -193,18 +201,19 @@ export function observe(s,tick,log,allow,occupied=false) {
   if (!s.firstSignal) {
     const rejected=rejectsFirstSignal(s,time)
     s.firstSignal={time,at,rejected}
-    log(rejected?'F7 rejected':'F7 accepted',{average:s.average,time})
+    log(rejected?'F7_ENTRY_BLOCKED':'F7 accepted',{average:s.average,time})
     if (rejected) {
       Object.assign(s,{dayDone:true,status:'done',reason:'F7 low range in restricted window'})
       return
     }
   }
-  log(sl.temporary?'Temporary candle SL':'Initial SL',sl)
+  log('BREAKOUT_DETECTED',{at,price,type,reentry:!!reentry,level:z.level})
+  log(sl.temporary?'TEMPORARY_SL_SET':'INITIAL_SL_SET',sl)
   const confirmedAt=s.g3?.active?(reentry?at:bar.at+300000):null
   if (confirmedAt) log('G3 breakout confirmed',{type,confirmedAt,reference:s.touchedLevel.type,price})
-  return {...entry(s,type,price,at),...sl,session:s.session,strategy:s.strategy,version:c.version,
+  return {...entry(s,type,price,at),...sl,session:s.session,strategy:s.strategy,version:s.sr9Version??c.version,
     ...(confirmedAt?{confirmedAt,openingClass:s.opening,openingIndex:s.open,g3:{...s.g3}}:{}),
-    ...(isC6(s)?{initialSource:sl.source}:{}),
+    ...(isC6(s)?{initialSource:sl.source,legacyC6:s.legacyC6}:{}),
     activatedAt:at,expires:sl.temporary?at+c.duration:null,changes:[],v2:[],o1:[],outside:0}
 }
 
@@ -242,8 +251,11 @@ export function recover(s,bars,until,log,occupied=false) {
     if (i%5===0) bar={at,open:o,high:h,low:l}
     Object.assign(bar,{high:Math.max(bar.high,h),low:Math.min(bar.low,l),close})
     if (t && i%5===4 && bar.at>=(t.filledAt??t.at) && bar.at>(t.lastBar??0)) {
-      if (t.type==='CE'?bar.high>t.entrySpot:bar.low<t.entrySpot) t.favourable=true
-      manage(t,bar,s.spot,at+60000,log)
+      if (t.type==='CE'?bar.high>t.entrySpot:bar.low<t.entrySpot) {
+        t.favourable=true
+        if (isSR9(t)) t.favourableAt=Math.min(t.favourableAt??Infinity,at+59999)
+      }
+      manage(t,bar,isSR9(t)?bar.close:s.spot,at+60000,log)
     }
   }
   if (until===c.noon && s.fallback && !s.zones.length)

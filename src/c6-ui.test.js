@@ -9,7 +9,16 @@ test('Target Mode renders C6 diagnostics and selected rules without broker acces
  const app=await createServer({configFile:false,server:{middlewareMode:true,hmr:false,watch:null},
    appType:'custom',optimizeDeps:{noDiscovery:true}})
  t.after(()=>app.close())
- const {ScenarioPanel}=await app.ssrLoadModule('/src/pages/Analysis.jsx')
+ const {ScenarioPanel,ChartOrders}=await app.ssrLoadModule('/src/pages/Analysis.jsx')
+ const trade={symbol:'NIFTY123CE',product:'MIS',at:1234,confirmedQty:65,qty:65,orderId:'order-1'}
+ const position={...trade,source:'auto',status:'active'}
+ const chart=(changes={},control=position)=>renderToStaticMarkup(createElement(ChartOrders,{account:{
+   connected:true,enabled:true,controls:[control],tm:{trade,status:'active',...changes}
+ }}))
+ for(const label of ['AUTO ON','NIFTY123CE','order-1','SELL']) assert.ok(chart().includes(label))
+ assert.ok(!chart({pending:{id:'order-2'}}).includes('SELL'))
+ assert.ok(!chart({},{...position,at:2345}).includes('SELL'))
+ assert.ok(!chart({},{...position,source:'manual'}).includes('SELL'))
  const {StrategyRules}=await app.ssrLoadModule('/src/pages/OptionsPnLRules.jsx')
  const {MonthlyEstimate}=await app.ssrLoadModule('/src/pages/C6Trades.jsx')
  const month=renderToStaticMarkup(createElement(MonthlyEstimate,{month:'December 2026',current:true,
@@ -20,12 +29,12 @@ test('Target Mode renders C6 diagnostics and selected rules without broker acces
  Object.assign(tm,{marketTime:'10:16',opening:'Normal',c6:{available:true,levels:[level]},touchedLevel:level})
  const html=renderToStaticMarkup(createElement(ScenarioPanel,{liveData:{tm,paper:tm,enabled:false}}))
  for(const r of registry) assert.ok(html.includes(r.strategy))
- assert.ok(html.includes('C6-R3 + G3'))
+ assert.ok(html.includes('SR9 + G3'))
  assert.ok(html.includes('Not Applicable – Non-Gap Day'))
  for(const text of ['Selected','24,967.5','25,032.5','0.16%','09:45','Intermediate Support']) assert.ok(html.includes(text),text)
  for(const r of registry){
    const rules=renderToStaticMarkup(createElement(StrategyRules,{active:r}))
-   for(const text of ['Worked example','25,127.2525','Capital management and live controls','L11 premium protection','G3 – Gap-Day First-Hour Range Fallback','25,217.18'])
+   for(const text of ['SR2 untouched swings','24,962.50','25,032.50','No mandatory five-minute wait','G3 gap-day logic','Temporary re-entry SL'])
      assert.equal(rules.includes(text),r.strategy===c6.strategy,text)
  }
  tm.touchedLevel=null

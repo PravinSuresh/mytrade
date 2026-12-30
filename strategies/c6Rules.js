@@ -1,79 +1,48 @@
-import {c6 as c} from './targetRegistry.js'
-import {tables} from './targetRules.js'
-import {lotRule} from './lotSizing.js'
-const morning='±'+c.early+'%',late='±'+c.late+'%',reaction=c.reactionPercent+'%'
-const candles=[[25180,25130],[25175,25140],[25190,25135],[25165,25145],[25185,25125],[25170,25150]]
+// The Options P&L checkbox remains the authority for allocation and premium exits.
 export const c6Rules=[
-  ['A · Strategy summary',['Setting','Rule'],[
-    ['Instrument','NIFTY 50 ATM options · nearest expiry'],['Direction','Buy CE or PE · one active position'],
-    ['Reference data','Previous session · five-minute NIFTY 50 spot'],
-    ['Common range',c.groupSize+' consecutive candles'],['Minimum reaction',reaction+' within '+c.confirmationSize*5+' minutes'],
-    ['Morning zone',morning],['From '+c.reduce,late],['Entry cutoff',c.cutoff],['Mandatory square-off',c.squareOffTime]]],
-  ['B · Reference levels',['Reference','When eligible'],[
-    ['PDH','Previous completed daily high'],['PDL','Previous completed daily low'],
-    ['Historical untouched highs and lows','Gap opens only · past year'],
-    ['C6-R3 resistance','Confirmed lowest high strictly between PDL and PDH'],
-    ['C6-R3 support','Confirmed highest low strictly between PDL and PDH'],
-    ['Day high and low','If still strictly inside with no selection at '+c.fallback+', freeze the range at '+c.noon]],
-    'A gap above PDH or below PDL disables C6-R3 for the day. Otherwise use an opening zone or the first level touched. Simultaneous matches favour PDH or PDL, then the nearest intermediate price to the open or prior tick, then the lower price. Keep the selected reference for re-entry.'],
-  ['C · Common price and reaction',['Test','Requirement'],[
-    ['Source','Previous session · rolling five-minute groups including wicks'],
-    ['Resistance','Lowest high'],['Support','Highest low'],['Overlap','Highest low ≤ lowest high'],
-    ['Resistance confirmation','Low falls at least '+reaction+' from resistance'],
-    ['Support confirmation','High rises at least '+reaction+' from support'],
-    ['Window','Next six consecutive bars, up to 30 minutes within the session'],
-    ['Previously broken levels','Eligible · one candidate per exact price']]],
-  ['C · Worked example',['Candle','High','Low'],candles.map(([h,l],i)=>[i+1,h,l]),
-    'The common range is 25,150 to 25,165. A low at or below 25,127.2525 confirms resistance. A high at or above 25,187.725 confirms support. Either or both can qualify.'],
-  ['G3 – Gap-Day First-Hour Range Fallback',['Opening condition','Time','Eligible reference levels'],[
-    ['Non-gap','All windows','PDH, PDL, C6-R3 and the normal noon fallback'],
-    ['Gap up','Before noon','PDH, PDL and untouched historical levels'],
-    ['Gap down','Before noon','PDH, PDL and untouched historical levels'],
-    ['Gap with existing reference',c.noon,'Keep the original selection even without a trade'],
-    ['Gap without a reference',c.noon,'Use only G3 High and G3 Low if no prior trade, pending order or risk block']],
-    'On a gap-up or gap-down day, the strategy records and freezes the first one-hour NIFTY high and low at 10:15 AM. If no PDH, PDL or eligible historical reference has been activated before noon, the strategy uses these frozen levels as additional trading references from 12 PM. Both levels use ±0.13% zones and the existing breakout, stop-loss and profit protection mechanisms.'],
-  ['G3 timeline',['Time window','Behaviour'],[
-    [c.marketOpenTime+'–'+c.reduce,'Monitor original references and record the first 12 five-minute bars including wicks'],
-    [c.reduce,'Freeze the first hour, excluding the bar starting now'],
-    [c.reduce+'–'+c.noon,'Only original references can activate'],
-    [c.noon,'Evaluate G3 once. Incomplete history or F7 below '+c.threshold+'% blocks G3.'],
-    [c.noon+'–'+c.cutoff,'Watch both zones until one is entered, then retain it'],
-    ['From '+c.cutoff,'Manage existing positions only'],[c.squareOffTime,'Mandatory square-off']]],
-  ['G3 entries and exits',['Reference','Zone','CE entry','PE entry','CE initial SL','PE initial SL','Dynamic SL','SL allowance'],
-    ['G3 High','G3 Low'].map(name=>[name,late,'Green close above upper','Red close below lower','Lower edge','Upper edge','O1 and V2','Up to two shared afternoon stops']),
-    'Enter the zone at or after noon. No centre touch is needed. A completed five-minute directional close triggers entry on the next executable price before 14:00. After the stop candle closes, R2 requires a fresh inside tick and full breakout. L11 applies on eligible sessions. Profit ends trading.'],
-  ['G3 worked example',['Reference','Price','Lower','Upper'],[['G3 High','25,250','25,217.18','25,282.83'],['G3 Low','25,070','25,037.41','25,102.59']],
-    'With PDH 25,000, PDL 24,800 and an open of 25,100, both frozen zones can produce either a CE or a PE after noon. Later extremes and stops never change these levels.'],
-  ['D · Entry and zone rules',['Trading window','Zone width','CE entry','PE entry','Initial SL','Confirmation'],[
-    ['09:15–09:20 outside',morning,'+'+c.accelerated+'%','−'+c.accelerated+'%','Adverse extreme','Touch then cross'],
-    ['09:15–09:20 inside',morning,'Above upper','Below lower','Opposite edge','Immediate'],
-    ['09:20–10:15',morning,'Above upper','Below lower','Opposite edge','Immediate'],
-    ['10:15–14:00',late,'Green above upper','Red below lower','Opposite edge','Completed five-minute bar then executable tick'],
-    ['From 14:00','—','Closed','Closed','Manage open trades','No new entries']],
-    'At 25,000 the morning range is 24,962.50–25,037.50 and the reduced range is 24,967.50–25,032.50. Accelerated triggers are 24,988.75 and 25,011.25. Either side can break from either reference type. Contraction alone never triggers an entry.'],
-  ['E · Stop-loss and dynamic protection',['Mechanism','Qualification','CE SL','PE SL','Timing'],[
-    ['Initial','Standard breakout','Lower edge','Upper edge','Entry'],
-    ['Opening extreme','Accelerated entry','Observed low','Observed high','Before 09:20'],
-    ['Extended','Extreme beyond '+c.extreme+'%',c.fraction*100+'% toward low',c.fraction*100+'% toward high','Opening entry'],
-    ['Temporary','Stop within 60 minutes and prior boundary candle','Adverse low','Adverse high','Re-entry'],
-    ['O1 reference','All six close favourably outside','Reference','Reference','First six full bars once'],
-    ['O1 inside','Any close inside','Reduced lower','Reduced upper','Same evaluation'],
-    ['V2','After favourable movement, six consecutive bodies overlap zone','Reduced lower','Reduced upper','Rolling five-minute bars'],
-    ['Temporary expiry','After '+c.duration/60000+' minutes','Higher of permanent and lower edge','Lower of permanent and upper edge','First eligible tick']],
-    'C6-R3 uses yesterday’s candles. O1 and V2 use completed bars after the fill. Permanent changes only tighten. A tighter temporary stop stays active until expiry, when protection can return to the best permanent or normal stop.'],
-  ['F · SL count and re-entry',...tables[4].slice(1),
-    'Count stops on confirmed exits. Up to three before noon and one after noon plus one unused morning stop, at most four daily. After a stop, require a fresh inside tick, then an immediate full breakout on either side without another centre touch or close confirmation. For a quick stop use the last completed boundary-intersecting candle before the stop candle.'],
-  ['G · F7 volatility filter',...tables[1].slice(1),
-    'Average (high − low) ÷ open × 100 over five completed daily candles. Apply only to the first signal. Missing data blocks entries.'],
-  ['H · L11 premium protection',['Session after expiry','Activation','Protected profit','Exit condition'],[
-    ...c.locks.map(([gain,floor],i)=>[i+1,gain+'%',floor+'%','Premium at or below floor']),
-    ['Expiry or other','None','None','Index and manual exits remain active']],
-    'With a ₹100 entry in session one, reaching ₹150 activates a ₹110 floor.'],
-  ['I · Capital management and live controls',['Setting','Behaviour'],[
-    ['Starting capital','₹'+c.startingCapital.toLocaleString('en-IN')+' · paper balance carries forward'],
-    ['Sizing',lotRule],
-    ['Maximum',c.maxLots+' lots subject to contract size, available margin, realised capital, protected ask and charges'],
-    ['AUTO','Live entry requires AUTO and broker checks. Paper uses simulated funds.'],
-    ['HOLD','Unavailable for F7'],['SELL','Confirmed app or Kite exit at a loss or breakeven uses one SL if NIFTY moved at least halfway from entry toward the initial stop. Otherwise keep the allowance. Require a fresh zone visit and breakout. Profit or unverified exit ends trading for the day.'],
-    ['Termination','Positive gross realised profit ends trading. Square off at '+c.squareOffTime+' IST.']]]
+  ['Trading windows',['Time window IST','Zone per side','Entry trigger','Confirmation','Initial stop-loss','Re-entry'],[
+    ['09:15–09:20 · inside','0.15%','Cross upper or lower edge','Immediate','Opposite edge','Fresh visit, full breakout'],
+    ['09:15–09:20 · outside','0.15%','Touch centre, then cross ±0.045%','Immediate','Observed extreme with 65% adjustment','Fresh visit, full breakout'],
+    ['09:20–10:15','0.15%','Cross upper or lower edge','Immediate','Opposite edge','Fresh visit, full breakout'],
+    ['10:15–14:00','0.13%','Close beyond edge','Completed green CE or red PE candle','Opposite edge','Immediate full breakout after fresh visit'],
+    ['14:00–15:15','0.13%','No entries','Monitor existing positions','Keep active protection','Closed']
+  ],'At 25,000 the early edges are 24,962.50 and 25,037.50. Accelerated triggers are 24,988.75 and 25,011.25. From 10:15 the edges are 24,967.50 and 25,032.50. Contraction alone does not move an open stop.'],
+  ['Level identification',['Level type','Identification method','Confirmation','Invalidation','Applicable day type'],[
+    ['PDH / PDL','Previous completed session high / low','Daily candle','Superseded next session','All'],
+    ['C6-R3','Six overlapping candle ranges','0.15% rejection within next six bars','No reaction before deadline or close','Normal'],
+    ['SR2 resistance','Strict high above two neighbours each side','Untouched through previous close','Any later high ≥ pivot','Normal'],
+    ['SR2 support','Strict low below two neighbours each side','Untouched through previous close','Any later low ≤ pivot','Normal'],
+    ['Historical','Prior year daily extremes','No later session traded there','Later range covers price','Gap'],
+    ['G3','09:15–10:15 high and low','Available at noon','Prior activation or failed eligibility','Gap'],
+    ['Day range','Pre-noon high and low','Zone visit after noon','Previous selection before fallback','Normal']
+  ]],
+  ['SL mechanisms',['SL type','Activation condition','CE stop-loss','PE stop-loss','Duration or adjustment rule'],[
+    ['Initial','Full breakout','Lower edge','Upper edge','Until tightened or exited'],
+    ['Opening','Accelerated breakout','Observed low','Observed high','Reduce excess distance as described below'],
+    ['O1','Six favourable closes outside','Reference','Reference','First six complete candles only'],
+    ['O1 inside','At least one inside close','Lower edge','Upper edge','Tighten only'],
+    ['V2','Six consecutive intersecting bodies','24,967.50','25,032.50','Rolling after favourable movement at 25,000'],
+    ['Temporary','Early stop and valid prior boundary candle','Candle low','Candle high','Up to 60 minutes, preserve tighter stops']
+  ]]
+]
+
+export const sr9Sections=[
+  ['Strategy overview','Buy one NIFTY ATM call on an upward breakout or put on a downward breakout. Use the nearest available expiry and contract lot size. No simultaneous positions or averaging. All times are IST.'],
+  ['PDH and PDL','Use the last completed trading session across weekends and holidays. An open on either boundary is normal.'],
+  ['C6-R3 common price rejection','Slide six five-minute candles forward one bar at a time. Include wicks. The maximum low must not exceed the minimum high. From the minimum high require a 0.15% fall for resistance. From the maximum low require a 0.15% rise for support. Either or both can qualify in the next six candles, including a shorter end-of-session window. Later retests are allowed.'],
+  ['SR2 untouched swings','Compare a pivot with two completed candles on each side. Equal extremes fail. A single later wick at the pivot disqualifies it through the previous close. Today a touch activates the level. No rejection percentage applies.'],
+  ['SR9 selection','Combine both sources strictly inside PDL and PDH. Keep overlapping zones separate and combine provenance at identical prices. Inside an opening zone, arm immediately. Otherwise wait for spot to touch or cross the centre. On simultaneous activation prefer PDH or PDL, then the nearest intermediate to the preceding price, then the lower price. Either direction can trade. AUTO starts a fresh live search while flat before the first trade.'],
+  ['G3 gap-day logic','Outside the previous range, monitor PDH, PDL and untouched historical prices. Exclude SR9 intermediates and overnight crossings. Freeze the first hour at 10:15. Keep watching original references until noon. Without an earlier activation, eligible gap days can use either frozen zone. On normal days still strictly inside the range and unselected at 11:30, freeze pre-noon extremes at noon. Entering a fallback zone suffices.'],
+  ['F7 low-range filter','Average 100 × (high − low) / open over five prior sessions. Below 0.85%, the first qualifying signal at 09:20–10:15 or 12:00–14:00 skips the day. Other first-entry periods remain eligible. Re-entries are exempt.'],
+  ['Entry rules','A zone visit includes either edge. Breakouts must go strictly beyond it. From 10:15 the first entry needs a completed five-minute close above the upper edge and above its open for CE, or below the lower edge and its open for PE. Wicks and dojis fail. Execute on the next available price before 14:00.'],
+  ['Initial SL','Use the opposite edge at entry. A single spot tick at or beyond the stop requests an immediate exit, including a wick. Reject stops on the wrong side of entry.'],
+  ['Opening 65% adjustment','Use only the observed opening extreme through entry. Beyond 0.35% from the reference retain 65% of that distance. At 25,000 a PE high of 25,100 gives 25,065. A CE low of 24,900 gives 24,935.'],
+  ['O1 dynamic SL','Evaluate the first six full five-minute bars starting at or after the fill. Compare each close with its own time-specific zone. Six favourable outside closes tighten to the reference. Any inside close permits tightening to the applicable opposite edge at evaluation. Otherwise retain the stop.'],
+  ['V2 rolling SL','After spot first moves favourably beyond entry, count only candles starting afterwards. Each real body must intersect the zone. A wick alone resets the count. Six consecutive intersections tighten to the opposite 0.13% edge. Never undo tighter O1 protection.'],
+  ['Temporary re-entry SL','For a stop within 60 minutes use the latest completed trade candle that touched either edge, excluding the stop candle. Use its adverse extreme once, if valid. After 60 minutes revert to the opposite edge or a tighter permanent stop. Keep and log stronger protection if a reset would widen risk.'],
+  ['Re-entry conditions','After a confirmed stop keep the selected level. Wait for a fresh inside tick and then an immediate full breakout in either direction. No exact retouch, reversal on exit or five-minute delay. This also applies after 10:15.'],
+  ['Exit and square-off','Index stops, authorised manual exits, broker risk controls and mandatory 15:15 square-off remain active. A positive gross exit ends trading even if the day is negative.'],
+  ['Daily SL allocation','With the checkbox checked, four confirmed stops share the entire window. Rejected buys consume none. Verified manual losses or breakeven exits count at 50% or more of initial adverse spot risk. Unchecking restores the existing session allowances and premium protection.'],
+  ['Lot sizing','Historical estimates start at ₹30,000. One lot below ₹1,00,000, two at ₹1,00,000, three at ₹1,30,000 and one more per ₹30,000 up to 80. Recalculate after losses. Live sizing retains the configured ₹1,00,001 second tier and broker limits. Reduce for cost and charges, skip if one lot is unaffordable.'],
+  ['Expiry and non-expiry','Use the same entry window and spot protection on both. With the checkbox checked, premium gains are informational on both.']
 ]

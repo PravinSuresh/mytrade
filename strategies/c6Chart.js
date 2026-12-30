@@ -30,7 +30,9 @@ export function chartReferences(date,daily,previous,bars,state) {
   const {pdh,pdl,pdhDate,levels}=dailyLevels(date,daily)
   const saved=state?.date===date && state.strategy===c6.strategy && state.pdhDate===pdhDate &&
     state.pdh===pdh && state.pdl===pdl ? state : null
-  const info=saved?.c6??identifyC6R3Levels(previous,{pdh,pdl,pdhDate},date)
+  const calculated=identifyC6R3Levels(previous,{pdh,pdl,pdhDate},date)
+  const info=!calculated.swingCoverage && saved?.sr9Version===c6.version && saved.c6?.swingCoverage
+    ?saved.c6:calculated
   const open=saved?.open || (bars.length && clock(Date.parse(bars[0][0]))===c6.marketOpenTime && bars[0][1])
   if (!(open>0)) throw Error('Missing opening candle')
   const at=Date.parse(date+'T'+c6.marketOpenTime+':00+05:30')
@@ -38,7 +40,7 @@ export function chartReferences(date,daily,previous,bars,state) {
   observe(preview,{at,open,price:open},()=>{},false)
   const normal=preview.opening==='Normal'
   const refs=preview.eligible.slice()
-  const selected=saved?.touchedLevel
+  const selected=saved?.legacyC6?null:saved?.touchedLevel
   const range=!normal && (saved?.g3?.frozenAt?saved.g3:
     bars.some(b=>clock(Date.parse(b[0]))>=c6.reduce) && historicalHour(date,bars))
   const g3=range?g3Zones(range):[]
@@ -59,10 +61,10 @@ export function chartReferences(date,daily,previous,bars,state) {
   const preferred=(selectedG3?null:selected)??preview.touchedLevel??fallback?.[0]??
     refs.slice().sort((a,b)=>Math.abs(a.level-open)-Math.abs(b.level-open))[0]
   return {info,g3,selectedG3:selectedG3?.type,opening:preview.opening,open,session:pdhDate,available:info.available,
-    selected:selected?.level,focus:preferred.level,stop:saved?.trade?.slLevel,
+    selected:selected?.level,selectedAt:selected?.activatedAt,focus:preferred.level,stop:selected?saved?.trade?.slLevel:undefined,
     refs:refs.sort((a,b)=>a.level-b.level).map(r=>{
       const ref={name:r.name,level:r.level,strategy:c6.strategy}
-      return {...ref,type:r.type,side:r.side,date:r.date,from:r.name.startsWith('Day ')?c6.noon:c6.marketOpenTime,
+      return {...ref,type:r.type,side:r.side,date:r.date,sources:r.sources,historical:r.historical,from:r.name.startsWith('Day ')?c6.noon:c6.marketOpenTime,
         early:zone(ref,c6.marketOpenTime),late:zone(ref,c6.reduce)}
     })}
 }

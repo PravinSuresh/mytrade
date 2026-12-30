@@ -4511,12 +4511,16 @@ app.get('/api/analysis/chart', async (req, res) => {
     const prevDayCandles=rows.filter(b=>b[0].startsWith(prevDate))
     const state=_tmState?.trade || _pdhlLiveState.enabled?_tmState:_tmPaperState
     const {info,...c6Overlay}=chartReferences(actual,daily,prevDayCandles,selectedDayCandles,state)
+    if (req.query.live==='1') {
+      res.set('Cache-Control','no-store')
+      return res.json({connected:true,date:actual,prevDate,selectedDayCandles,prevDayCandles,c6Overlay})
+    }
     let replay
     try {
       const expiries=new Set(Object.values(_nfoArchive).map(i=>i.expiry))
       const minutes=await morningBars(actual,'15:30').catch(()=>[])
       replay=replayC6({...chartContract(actual,daily,expiries,state),daily,info,minutes,bars:selectedDayCandles,
-        priceOption:bsPremium,charges:scenarioCharges,strikeFor:roundToStrike})
+        priceOption:bsPremium,charges:scenarioCharges,strikeFor:roundToStrike,fourSL:fourSL()})
     } catch {
       replay={message:'Trade estimates unavailable for this session.',trades:[]}
     }
@@ -4556,7 +4560,7 @@ app.get('/api/analysis/calendar', async (req, res) => {
     const expiries=new Set(Object.values(_nfoArchive).map(i=>i.expiry))
     const state=_tmState?.trade || _pdhlLiveState.enabled?_tmState:_tmPaperState
     const sessions=days.map(({date})=>chartContract(date,daily,expiries,state))
-    const monthly=await replayMonth({sessions,daily,bars,minutes,now:Date.now()},res).catch(()=>null)
+    const monthly=await replayMonth({sessions,daily,bars,minutes,now:Date.now(),fourSL:fourSL()},res).catch(()=>null)
     if (!res.destroyed) return res.json({connected:true,days,monthly})
   } catch (err) {
     console.error('[analysis/calendar]', err.message)
@@ -4923,7 +4927,10 @@ async function brokerBook() {
   const [positions,orders,gtts] = await Promise.all([
     kiteGet('/portfolio/positions',signal),kiteGet('/orders',signal),kiteGet('/gtt/triggers',signal)
   ])
-  return {positions:positions.data.net.filter(niftyOption), orders:orders.data.filter(niftyOption),
+  // Keep reconciliation scoped to NIFTY. Entry must also respect other manual trades.
+  const otherActivity=positions.data.net.some(p=>!niftyOption(p) && p.quantity!==0) ||
+    orders.data.some(o=>!niftyOption(o) && !['COMPLETE','CANCELLED','REJECTED'].includes(o.status))
+  return {otherActivity,positions:positions.data.net.filter(niftyOption), orders:orders.data.filter(niftyOption),
     protectedSymbols:gtts.data.filter(g=>g.status==='active' && g.condition && niftyOption(g.condition))
       .map(g=>g.condition.tradingsymbol)}
 }
@@ -4950,7 +4957,8 @@ function realisedFunds(eq) {
 
 function makeCH(s,paper,saveOverride) {
   const file = paper ? TM_PAPER_DAY_STATE_FILE : TM_DAY_STATE_FILE
-  const log = (event,fields) => auditCH(event,{paper,strategy:s.strategy,version:1,...fields})
+  const log = (event,fields) => auditCH(event,{paper,strategy:s.strategy,version:s.sr9Version??1,
+    referencePrice:s.touchedLevel?.level,index:s.spot,activeSL:s.trade?.slLevel,...fields})
   if (!paper && !saveOverride && !s.trade) s.availableCapital=null
   if (s.trade?.token) liveFeed.subscribeToken(s.trade.token)
   const enabled = () => entryEnabled(paper, _pdhlLiveState,
@@ -4974,8 +4982,12 @@ function makeCH(s,paper,saveOverride) {
     },
     premium:t=>liveFeed.getTickAge(t.token)<=ch.maxTickAgeMs ? liveFeed.getLtp(t.token) : null,
     paper, charges:saveOverride ? undefined : scenarioCharges,
+    currentATM(t,spot) {
+      return nearestOption(_nfoCache.data??[],s.date,t.type,spot)?.tradingsymbol===t.symbol
+    },
     async prepare(t) {
-      const i = nearestOption(await getNfoInstruments(),s.date,t.type,t.entrySpot)
+      const instruments=await getNfoInstruments()
+      const i = nearestOption(instruments,s.date,t.type,isC6(s) && !s.legacyC6?s.spot:t.entrySpot)
       if (!i || i.expiry!==s.expiryDate || !(i.contractLot>0 && i.tickSize>0 && i.token)) return null
       return {symbol:i.tradingsymbol,strike:i.strike,token:i.token,lotSize:i.contractLot,tickSize:i.tickSize,
         lots:1,qty:i.contractLot,expiryDate:i.expiry,expiry:s.expiryDay,product:s.expiryDay?'NRML':'MIS'}
@@ -5007,7 +5019,7 @@ function makeCH(s,paper,saveOverride) {
         const batch=Math.floor(OPT_FREEZE/t.lotSize)*t.lotSize
         if (!batch) throw Error('Contract lot exceeds order limit')
         const plan=f7Size(s.availableCapital,margin,limit,t.lotSize,ch.maxLots*t.lotSize,
-          (entry,exit,qty)=>scenarioCharges(entry,exit,qty,2*Math.ceil(qty/batch)))
+          (entry,exit,qty)=>scenarioCharges(entry,exit,qty,2*Math.ceil(qty/batch)),paper && isC6(s) && !s.legacyC6)
         if (plan.lots!==s.sizing?.lots) log('lot change',{previous:s.sizing?.lots,...plan})
         s.sizing=plan
         if (!plan.lots) throw Error('Insufficient funds including charges and price buffer')
@@ -5094,6 +5106,16 @@ function loadCH(date,file) {
         (saved.pending && !saved.trade))) throw Error()
     const state = targetDay(date,saved,selection.active)
     state.fourSL=fourSL()
+    // Keep the old engine for an already established pre-upgrade session.
+    if (isC6(state) && !state.sr9Version) {
+      if (state.opening || state.trade || state.pending || state.slCount || state.tradeHistory?.length) {
+        state.legacyC6=true
+        if (state.trade) state.trade.legacyC6=true
+      } else if (!state.invalid) {
+        state.sr9Version=c6.version
+        state.levels=[]
+      }
+    }
     // A pre-G3 save cannot prove that the gap-day morning was untouched.
     if (isC6(state) && state.date===date && state.opening && state.opening!=='Normal' &&
         !state.g3 && !state.touchedLevel && !state.trade && !state.pending && clock(Date.now())>=c6.reduce)
@@ -5191,6 +5213,10 @@ function ensureCH(date) {
       if (isC6(state)) {
         const info=await loadC6(date,NIFTY_INDEX_TOKEN,history)
         state.c6=info
+        if (state===states[0]) {
+          for (const ref of info.levels) auditCH('SR9_LEVEL_GENERATED',{strategy:state.strategy,date,...ref})
+          for (const ref of info.invalidated) auditCH('SWING_LEVEL_INVALIDATED',{strategy:state.strategy,date,...ref})
+        }
         if (state===states[0]) auditCH('C6-R3 session',{strategy:state.strategy,date,session:info.session,
           available:info.available,candles:info.count,groups:info.groups,levels:info.levels.length})
       }
@@ -5201,9 +5227,9 @@ function ensureCH(date) {
     .finally(()=>{loadingLevels=null})
 }
 
-function driveCH(tick) {
+function driveCH(tick,token=getAccessToken()) {
   const date = dateIST(Date.now())
-  if (!getAccessToken()) return
+  if (!token) return
   ensureCH(date)
   try { manualDay(date) } catch { auditCH('manual state unreadable') }
   for (const t of _manualTrades) {
@@ -5226,7 +5252,34 @@ function driveCH(tick) {
   }
 }
 
-liveFeed.onSpot(tick => driveCH(tick))
+// Chart clients share the existing full-mode subscription. Never queue a
+// backlog of old quotes for a slow client. EventSource will resynchronise.
+const chartClients=new Set()
+app.get('/api/analysis/spot-stream',(req,res)=>{
+  const session=getAccessToken()
+  if (!session) return res.sendStatus(401)
+  res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache, no-transform',
+    'X-Accel-Buffering':'no'})
+  res.write('retry: 3000\n\n')
+  const send=(message,token)=>{
+    if (res.destroyed || token!==session || !res.write(message)) {
+      chartClients.delete(send)
+      res.end()
+    }
+  }
+  chartClients.add(send)
+  const keepAlive=setInterval(()=>send(': ping\n\n',getAccessToken()),15000)
+  res.on('close',()=>{ clearInterval(keepAlive); chartClients.delete(send) })
+})
+liveFeed.onSpot(tick=>{
+  const token=getAccessToken()
+  driveCH(tick,token)
+  if (!chartClients.size || !Number.isFinite(tick.at) || !(tick.price>0)) return
+  const age=Date.now()-tick.at
+  if (age>ch.maxTickAgeMs || age< -1000 || clock(tick.at)<'09:15' || clock(tick.at)>='15:30') return
+  const message='data: '+JSON.stringify({at:tick.at,price:tick.price})+'\n\n'
+  for (const send of chartClients) send(message,token)
+})
 liveFeed.onOption((token,price)=>{
   for (const [state,engine] of [[_tmState,liveCH],[_tmPaperState,paperCH]]) {
     if (engine && !state.invalid && state.trade?.token===token) {

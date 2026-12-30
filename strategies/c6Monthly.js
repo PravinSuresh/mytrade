@@ -15,11 +15,11 @@ function groupByDay(rows) {
   return map
 }
 
-export function monthlyReplay({sessions,daily,bars,minutes,now}) {
+export function monthlyReplay({sessions,daily,bars,minutes,now,fourSL=true}) {
   const five=groupByDay(bars),one=groupByDay(minutes)
   const result={net:0,gross:0,charges:0,trades:0,wins:0,losses:0,days:0,skipped:[],partial:[],
     fallback:0,estimatedContracts:0,open:0,asOf:dateIST(now)}
-  for (const {date,contract,lotSize,estimatedLot} of sessions) {
+  for (const {date,contract,lotSize,estimatedLot} of [...sessions].sort((a,b)=>a.date.localeCompare(b.date))) {
     if (date>result.asOf) continue
     try {
       const levels=dailyLevels(date,daily)
@@ -27,7 +27,7 @@ export function monthlyReplay({sessions,daily,bars,minutes,now}) {
       const selected=five.get(date)
       if (!selected?.length || Date.parse(selected[0][0])!==Date.parse(date+'T09:15:00+05:30'))
         throw Error('No opening candle')
-      const replay=replayC6({date,daily,info,minutes:one.get(date)??[],bars:selected,
+      const replay=replayC6({date,daily,info,minutes:one.get(date)??[],bars:selected,fourSL,capital:30000+result.net/100,
         contract,lotSize,estimatedLot,priceOption:bsPremium,charges:scenarioCharges,strikeFor:roundToStrike,now})
       if (!replay.through) throw Error('Missing input')
       if (!info.available || replay.incomplete) result.partial.push(date)

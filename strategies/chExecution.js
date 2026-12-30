@@ -1,11 +1,32 @@
 import {entryCutoff, rangeFault, recoverRange, targetModeConfig as c, clock, dateIST, advance, blocked, observe, finish, protect, windowInfo, calculateLots, protectPremium} from './ch.js'
 
-import {isF7,f7} from './targetRegistry.js'
+import {isF7,isSR9,f7} from './targetRegistry.js'
 import {gapDay,restoreHour} from './g3.js'
 import * as rules from './f7.js'
-import {premium as lock,allocation,eligibleLots,closed} from './f7Risk.js'
+import {premium as lock,allocation,eligibleLots,simulationLots,closed} from './f7Risk.js'
 
 const terminal = o => ['COMPLETE','REJECTED','CANCELLED'].includes(o.status)
+
+// A manual order can arrive during quote and margin requests. Only the
+// already confirmed quantity of this split purchase may be present.
+function clearForBuy(t,{positions,orders,protectedSymbols=[],otherActivity}) {
+  if (otherActivity || !Array.isArray(positions) || !Array.isArray(orders) || !Array.isArray(protectedSymbols) ||
+      protectedSymbols.length || orders.some(o=>!o.order_id || !terminal(o))) return false
+  const open=positions.filter(p=>p.quantity!==0)
+  const ours=p=>p.tradingsymbol===t.symbol && p.product===t.product
+  if (t.confirmedQty ? open.length!==1 || !ours(open[0]) || open[0].quantity!==t.confirmedQty : open.length) return false
+  // Order fills can become visible before the positions endpoint catches up.
+  const filled=new Map()
+  for (const o of orders) {
+    if (!o.filled_quantity) continue
+    if (!Number.isInteger(o.filled_quantity) || !['BUY','SELL'].includes(o.transaction_type)) return false
+    const key=o.tradingsymbol+'/'+o.product
+    filled.set(key,(filled.get(key)??0)+(o.transaction_type==='BUY'?1:-1)*o.filled_quantity)
+  }
+  for (const [key,qty] of filled)
+    if (qty>0 && (key!==t.symbol+'/'+t.product || qty>t.confirmedQty)) return false
+  return true
+}
 const exchangeTime=o=>Date.parse(String(o.exchange_update_timestamp||o.exchange_timestamp).replace(' ','T')+'+05:30')
 
 function externalSale(t,orders) {
@@ -117,6 +138,8 @@ export function controller(s, io) {
   }
   function drop(reason) {
     const cancelled=s.trade
+    if (isSR9(s) && cancelled && !cancelled.bought && !s.tradeHistory.length &&
+        !s.firstSignal?.rejected && s.firstSignal?.at===cancelled.at) delete s.firstSignal
     s.trade = s.pending = s.exit = null
     s.armed = false
     s.status = s.dayDone ? 'done' : 'idle'
@@ -130,7 +153,7 @@ export function controller(s, io) {
     if (!allowed(t) || s.trade || s.status !== 'idle') return
     s.status = 'placing'
     t.strategy=s.strategy
-    t.version=1
+    t.version=isSR9(s)?2:1
     s.trade = t
     s.notice = null
     log('entry signal',{type:t.type,spot:t.entrySpot,sl:t.initialSL,reason:t.entryReason})
@@ -141,6 +164,7 @@ export function controller(s, io) {
     s.exit = {reason,at,price}
     s.status = 'closing'
     log('exit requested',s.exit)
+    if (reason==='eod') log('FORCED_SQUARE_OFF',s.exit)
     persist()
   }
   // A fresh exchange tick can still be in transit when the wall clock crosses a boundary.
@@ -188,6 +212,12 @@ export function controller(s, io) {
     if (io.paper || s.trade || s.pending || s.dayDone || s.status!=='idle') return
     const at=now()
     s.autoAt=at
+    if (isSR9(s) && s.touchedLevel && (s.slCount || s.manualReentry)) {
+      s.armed=false
+      s.reentryAt=Math.max(s.reentryAt||0,at+1)
+      persist()
+      return
+    }
     s.autoWaiting=true
     s.openInside=false
     s.touchedLevel=s.lateLevel=null
@@ -233,6 +263,24 @@ export function controller(s, io) {
       throw error
     }
     if (s.trade !== t || s.pending) return
+    if (side==='BUY' && !io.paper && !s.exit) {
+      const clear=clearForBuy(t,await io.snapshot(t))
+      if (s.trade!==t || s.pending) return
+      if (!clear) {
+        if (!t.confirmedQty) return drop('Another position or order. Entry cancelled.')
+        // Leave an already filled batch protected. Reconcile again before any sale.
+        t.qty=t.confirmedQty
+        s.status='active'
+        s.notice='Remaining purchase cancelled. Check Kite positions and orders.'
+        persist()
+        return
+      }
+    }
+    if (side==='BUY' && !t.confirmedQty && isSR9(s)) {
+      if (io.currentATM && !io.currentATM(t,s.spot)) return drop('ATM changed before submission')
+      if (!(t.type==='CE'?s.spot>t.slLevel:s.spot<t.slLevel)) return drop('Invalid stop at submission')
+      t.entrySpot=s.spot
+    }
     if (side === 'BUY' && (!allowed(t) || s.exit)) {
       if (!t.confirmedQty) drop('Signal expired or disabled')
       else requestExit('incomplete entry')
@@ -279,6 +327,8 @@ export function controller(s, io) {
         orders.some(o => !o.order_id || !o.status)) throw Error('Incomplete broker data')
     if (s.notice === 'Broker check failed') s.notice = null
     const matching = positions.filter(p => p.tradingsymbol === t.symbol && p.product === t.product)
+    if (!io.paper && !s.pending && !t.confirmedQty && !t.bought && matching.some(p=>p.quantity!==0))
+      return drop('Manual position already present. Entry cancelled.')
     if (matching.length > 1) return fail(conflict)
     const net = matching.length ? matching[0].quantity : 0
     if (!Number.isInteger(net) || net < 0) return fail(conflict)
@@ -319,6 +369,13 @@ export function controller(s, io) {
           const fillTime=Number.isFinite(stamp)?stamp:io.paper?p.at:now()
           if (!t.confirmedQty) {
             t.filledAt=fillTime
+            if (isSR9(t)) {
+              s.special=null
+              t.favourable=false
+              delete t.favourableAt
+              t.mfe=t.mae=0
+              log('ENTRY_CONFIRMED',{fillTime,spot:t.entrySpot,sl:t.slLevel,price:o.average_price,qty:n})
+            }
             if (t.temporary) t.expires=fillTime+f7.duration
             t.activatedAt=fillTime
           }
@@ -562,7 +619,7 @@ export function controller(s, io) {
     const reason = (modern?rules.blocked:blocked)(s,time) || io.unavailable?.() || (!io.enabled() && 'AUTO off') || (!fresh() && 'Waiting for fresh spot') ||
       (io.occupied() && 'Another position or order') || (!s.armed && 'Waiting for level or zone entry')
     const margin = io.paper ? s.availableCapital : s.sizingMargin
-    const lots = Number.isFinite(margin) ? (modern?eligibleLots:calculateLots)(margin) : null
+    const lots = Number.isFinite(margin) ? (io.paper && isSR9(s)?simulationLots:modern?eligibleLots:calculateLots)(margin) : null
     if (modern) return {...s,marketTime:time,...allocation(s,time),...windowAt(time),lots,quantity:lots && s.lotSize?lots*s.lotSize:null,
       triggers:rules.triggers(s,time),blocked:reason||null,spotFresh:!!fresh(),rangeRecovery:!!s.gap,
       spotAgeSeconds:s.lastTick?Math.max(0,Math.floor((now()-s.lastTick)/1000)):null}

@@ -1,4 +1,4 @@
-import {f7 as c,c6,isC6} from './targetRegistry.js'
+import {f7 as c,c6,isC6,isSR9} from './targetRegistry.js'
 import {marginLots,minimumMargin} from './lotSizing.js'
 import {clock,ist} from './ch.js'
 
@@ -22,7 +22,8 @@ export function allocation(s,time) {
   return {morningLeft,carry,afternoonLeft,remaining:Math.min(c.maxStops-s.slCount,time<c.noon?morningLeft:afternoonLeft)}
 }
 export const eligibleLots = marginLots
-export function size(capital,margin,price,lot,freeze,charges) {
+export const simulationLots = funds=>funds>=100000?Math.min(80,2+Math.floor((funds-100000)/30000)):1
+export function size(capital,margin,price,lot,freeze,charges,simulation=false) {
   if (![capital,margin,price,lot,freeze].every(Number.isFinite) || price<=0 || !Number.isSafeInteger(lot) || lot<=0)
     throw Error('Missing capital or contract data')
   let affordable=Math.min(c.maxLots,Math.floor(freeze/lot))
@@ -32,8 +33,8 @@ export function size(capital,margin,price,lot,freeze,charges) {
     if (price*qty+charges(price,price,qty)<=funds) break
     affordable--
   }
-  const eligible=eligibleLots(margin), lots=Math.min(eligible,affordable)
-  return {eligible,affordable,lots,qty:lots*lot,margin,capital,next:eligible<c.maxLots?minimumMargin(eligible+1):null}
+  const eligible=simulation?simulationLots(margin):eligibleLots(margin), lots=Math.min(eligible,affordable)
+  return {eligible,affordable,lots,qty:lots*lot,margin,capital,next:simulation && eligible===1?100000:eligible<c.maxLots?minimumMargin(eligible+1):null}
 }
 
 export function premium(t,price,log,disableLock=false) {
@@ -79,7 +80,7 @@ export function manage(t,bar,spot,at,log) {
     t.slLevel=value
     t.source=reason
     t.activatedAt=at
-    log('SL modification',event)
+    log(isSR9(t) && !expiry ? reason.split(' ')[0]+'_SL_UPDATED':'SL modification',event)
   }
   if (bar && bar.at>=(t.filledAt??t.at) && bar.at>(t.lastBar??0)) {
     const z=zone(ref,clock(bar.at))
@@ -95,10 +96,11 @@ export function manage(t,bar,spot,at,log) {
         else if (t.o1.some(b=>{
           const bounds=zone(ref,clock(b.at))
           return b.close>=bounds.lower && b.close<=bounds.upper
-        })) revise(reduced,'O1 inside')
+        })) revise(isSR9(t)?opposite(z,t.type):reduced,'O1 inside')
       }
     }
-    if (t.favourable && Math.max(bar.open,bar.close)>=z.lower && Math.min(bar.open,bar.close)<=z.upper) {
+    if (t.favourable && (!isSR9(t) || t.favourableAt==null || bar.at>t.favourableAt) &&
+        Math.max(bar.open,bar.close)>=z.lower && Math.min(bar.open,bar.close)<=z.upper) {
       if (t.v2.at(-1)?.at!==bar.at-300000) t.v2=[]
       t.v2.push(bar)
       if (t.v2.length>c.candles) t.v2.shift()
@@ -118,9 +120,21 @@ export function manage(t,bar,spot,at,log) {
   if (t.temporary && at>=t.expires) {
     delete t.temporary
     const normal=opposite(zone(ref,clock(at)),t.type)
-    revise(t.permanent!=null && sign*(t.permanent-normal)>0?t.permanent:normal,'Temporary SL expired',true)
+    const next=t.permanent!=null && sign*(t.permanent-normal)>0?t.permanent:normal
+    if (isSR9(t) && sign*(next-t.slLevel)<0) {
+      t.source='Retained tighter stop'
+      log('TEMPORARY_WIDENING_BLOCKED',{at,spot,current:t.slLevel,candidate:next})
+    } else revise(next,'Temporary SL expired',true)
   }
-  if (sign*(spot-t.entrySpot)>0) t.favourable=true
+  const move=sign*(spot-t.entrySpot)
+  if (move>0 && !t.favourable) {
+    t.favourable=true
+    if (isSR9(t)) t.favourableAt=at
+  }
+  if (isSR9(t)) {
+    t.mfe=Math.max(t.mfe??0,move)
+    t.mae=Math.max(t.mae??0,-move)
+  }
   if (sign*(spot-t.slLevel)<=0) return t.changes.length?'dynamic_sl':'sl'
 }
 
@@ -135,17 +149,18 @@ export function closed(s,t,x,exitPrem,now,log) {
   const stop=['sl','dynamic_sl'].includes(x.reason) || (retry && 2*adverse>=risk)
   if (retry) {
     s.manualReentry=true
+    if (isSR9(s)) s.reentryAt=Math.max(now,fill,s.lastTick||0)+1
     log('Manual exit allowance',{risk,adverse,consumed:stop})
   }
   s.special=null
   if (stop) {
-    s.reentryAt=bucket(fill)+300000
+    s.reentryAt=isSR9(s)?Math.max(now,fill,s.lastTick||0)+1:bucket(fill)+300000
     s.armed=false
     s.slCount++
     if (time<c.noon) s.slCountPreNoon++
     else s.slCountPostNoon++
     if (!manual && x.at-(t.filledAt??t.at)<=c.duration && t.intersection?.at<bucket(x.at)) s.special=t.intersection
-    log('SL execution',{time,count:s.slCount,special:s.special})
+    log(isSR9(s)?'SL_EXIT_CONFIRMED':'SL execution',{time,count:s.slCount,special:s.special})
   }
   s.profitBooked=exitPrem!=null && exitPrem>t.entryPremium
   log('capital adjustment',{capital:s.availableCapital})
@@ -153,6 +168,6 @@ export function closed(s,t,x,exitPrem,now,log) {
     s.dayDone=true
     s.status='done'
     s.reason=s.profitBooked?'Profit booked':!stop?x.reason:clock(now)>=c.cutoff?'Entry cutoff':'SL allowance exhausted'
-    log('trading stopped',{reason:s.reason})
+    log(s.profitBooked?'PROFIT_EXIT_DAY_COMPLETE':s.slCount>=4?'DAILY_SL_EXHAUSTED':'trading stopped',{reason:s.reason})
   }
 }

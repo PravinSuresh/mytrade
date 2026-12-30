@@ -16,7 +16,8 @@ export default function C6Levels({tm}) {
     tm.touchedLevel || tm.fallback?'Inactive – Another Level Selected':'Watching'
   const active=tm.touchedLevel?.sources
   return <details className="an__live-settings c6-levels">
-    <summary>C6-R3 – Intermediate Support &amp; Resistance</summary>
+    <summary>SR9 · C6-R3 and SR2 · Intermediate Support &amp; Resistance</summary>
+    {info?.swingCoverage===false && <p>Incomplete previous session. Only swings with continuous coverage through 15:30 qualify.</p>}
     <p>{info?.session??tm.pdhDate} · {info?.retrieved??0} retrieved · {info?.count??0} valid candles · {info?.groups??0} common groups · {count('Support')} supports · {count('Resistance')} resistances</p>
     <p>NIFTY {fmt(tm.spot)} · {tm.opening??'Awaiting open'} · {active?'Selected':status}</p>
     <label><input type="checkbox" checked={hide} onChange={e=>setHide(e.target.checked)}/> Hide inactive levels</label>
@@ -26,19 +27,18 @@ export default function C6Levels({tm}) {
         const selected=active && ref.level===tm.touchedLevel.level
         if (hide && !selected && status!=='Watching') return null
         const z=zone({...ref,strategy:tm.strategy},now)
-        return ['Support','Resistance'].map(side=>{
-          const source=ref.sources.find(s=>s.side===side)
-          if (!source) return null
-          return <tr key={ref.level+side} className={selected?'selected':''}>
-            <td style={{color:side==='Support'?'#55e0ac':'#ff938d'}}>{side}</td>
+        return ref.sources.map((source,i)=>{
+          const {side,origin}=source
+          return <tr key={ref.level+'-'+i} className={selected?'selected':''}>
+            <td style={{color:origin!=='SR2'?'#75baff':side==='Support'?'#55e0ac':'#ffad52'}}>{origin??'C6-R3'} {side}</td>
             <td>{fmt(ref.level)}</td><td>{time(source.formationStart)}</td><td>{time(source.formationEnd)}</td>
-            <td>{time(source.confirmationTime)}</td><td>{fmt(source.reactionPercent)}%</td>
+            <td>{time(source.confirmationTime)}</td><td>{source.untouchedPassed?'Untouched':fmt(source.reactionPercent)+'%'}</td>
             <td>{tm.spot==null?'—':fmt(ref.level-tm.spot)}</td><td>{fmt(z.lower)}</td><td>{fmt(z.upper)}</td>
             <td>{selected?'Selected':status}</td>
           </tr>
         })
       })}</tbody>
     </table></div>
-    <small>Times mark candle starts. Each price trades once as a candidate. The first qualifying group per side is shown.</small>
+    <small>C6-R3 times mark candle starts. SR2 is verified at the previous close. Multiple sources at one price share a single signal.</small>
   </details>
 }

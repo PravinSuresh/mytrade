@@ -13,13 +13,15 @@ export const f7 = {
 }
 export const c6 = {
   ...f7, strategy:'F7_L11_O1_C6_R3', baseStrategy:f7.strategy,
-  name:'F7 L11 O1 + C6-R3 + G3 – Common Price Rejection (0.15% / 0.13%)',
+  name:'F7 O1 V2 + SR9 + G3 – Untouched Swing & Common Price Rejection (4 SL)',
+  version:2,
   gapDayFallback:{enabled:true,mode:'G3'},
   early:0.15, late:0.13, reactionPercent:0.15, groupSize:6, confirmationSize:6,
-  description:'C6-R3 identifies intermediate support and resistance levels from six consecutive five-minute NIFTY candles sharing a common price range during the previous trading session. A level qualifies when NIFTY subsequently rejects or rebounds by at least 0.15% within 30 minutes. Qualified levels become additional reference levels for the existing breakout strategy.'
+  description:'SR9 combines C6-R3 common price rejection with untouched SR2 swings on normal opens. Gap days use historical references and G3. Spot zones narrow from ±0.15% to ±0.13% at 10:15.'
 }
 export const registry = [f7,{...h,name:h.strategy,version:1,description:'Buys immediate spot breakouts with a fixed entry-based stop and stepped premium locks.'},c6]
 export const isC6 = s => s?.strategy===c6.strategy
+export const isSR9 = s => isC6(s) && !s.legacyC6
 export const isF7 = s => s?.strategy === f7.strategy || isC6(s)
 export const started = s => !!(s.firstSignal || s.tradeHistory?.length || s.slCount || s.profitBooked || s.manualStops?.length)
 export function chooseStrategy(active,id,date,states) {
@@ -45,6 +47,7 @@ export function targetDay(date,saved,id=defaultStrategy.strategy) {
   const s=newDay(date,saved?.strategy===h.strategy && id===h.strategy ? saved : undefined)
   if (saved?.trade || saved?.pending || saved?.openTrade) return newDay(date,saved)
   s.strategy=id
+  if (isC6(s)) s.sr9Version=c6.version
   s.availableCapital=saved?.availableCapital ?? (isF7(s)?f7:h).startingCapital
   return s
 }

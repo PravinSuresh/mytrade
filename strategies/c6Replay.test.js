@@ -18,23 +18,23 @@ function replay(minutes,extra={}) {
     strikeFor:s=>Math.round(s/50)*50,charges:()=>50,now:start+minutes.length*60000,
     priceOption:(type,s,k)=>100+(type==='CE'?1:-1)*(s-k),...extra})
 }
-for(const sign of [1,-1]) test('models five lots on a fixed ATM strike through '+(sign>0?'CE':'PE')+' stop',()=>{
+for(const sign of [1,-1]) test('models one affordable lot on a fixed ATM strike through '+(sign>0?'CE':'PE')+' stop',()=>{
   const first=sign>0?bar(0,25000,25045,25000,25045):bar(0,25000,25000,24955,24955)
   const second=sign>0?bar(1,25045,25045,24960,24960):bar(1,24955,25040,24955,25040)
   const model=replay([first,second])
   const t=model.trades[0]
-  assert.equal(model.qty,325)
+  assert.equal(t.qty,65)
   assert.equal(t.type,sign>0?'CE':'PE')
   assert.equal(t.strike,25000+sign*50)
   assert.equal(t.entry,'09:15')
   assert.equal(t.exit,'09:16')
   assert.match(t.exitReason,/Spot SL/)
   assert.equal(t.exitPremium,100+sign*(t.exitSpot-t.strike))
-  assert.equal(model.net,Math.round((t.exitPremium-t.entryPremium)*325*100)/100-50)
+  assert.equal(model.net,Math.round((t.exitPremium-t.entryPremium)*65*100)/100-50)
   assert.equal(t.net,model.net)
 })
 test('L11 lock closes at profit and excludes subsequent entries',()=>{
-  const r=replay([bar(0,25000,25120,25000,25120),bar(1,25120,25120,25020,25020),bar(2,25020,25050,24900,24900)])
+  const r=replay([bar(0,25000,25120,25000,25120),bar(1,25120,25120,25020,25020),bar(2,25020,25050,24900,24900)],{fourSL:false})
   assert.equal(r.trades.length,1)
   assert.equal(r.trades[0].exitReason,'L11 premium floor')
   assert.ok(r.net>0)
@@ -71,7 +71,7 @@ test('a wide wick crosses the stop within a tenth of a point',()=>{
   assert.ok(Math.abs(t.exitSpot-t.sl)<=0.101)
 })
 
-test('monthly worker sums five-lot daily replays, flags missing data and ignores future sessions',async()=>{
+test('monthly worker sums capital-sized daily replays, flags missing data and ignores future sessions',async()=>{
   const dates=[date,'2026-12-24','2026-12-25','2026-12-28']
   const sessions=dates.map(date=>({date,contract,lotSize:65}))
   const history=[...daily,...dates.map(d=>[d,25000,25300,24700,25000])]

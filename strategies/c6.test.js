@@ -205,10 +205,8 @@ test('C6 reference carries through O1, V2, temporary R2 and L11',()=>{
   s.armed=false
   closed(s,t,{reason:'sl',at:time('09:51'),filledAt:time('09:51')},90,time('09:51'),noop)
   tick(s,'09:52',25000)
-  assert.equal(tick(s,'09:53',24950),undefined)
-  assert.equal(s.armed,false)
-  tick(s,'09:55',25000)
-  const r=tick(s,'09:55:01',24950)
+  assert.equal(s.armed,true)
+  const r=tick(s,'09:52:01',24950)
   assert.equal(r.reference.level,25000)
   assert.equal(r.temporary,25060)
 })

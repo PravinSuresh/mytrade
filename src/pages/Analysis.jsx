@@ -144,8 +144,8 @@ export function ScenarioPanel({liveData,closeTmTrade,tmCloseLoading,update}) {
           ['Zone width',tm.zones?.length?'±'+tm.zones[0].width+'%':'Waiting'],
           ['CE / PE triggers',number(tm.triggers?.upper)+' / '+number(tm.triggers?.lower)],
           ['Daily SL',tm.slCount+' / '+f7.maxStops+' · '+tm.remaining+' available now'],
-          ['Afternoon base + carry',f7.base+' + '+tm.carry+(tm.carried==null?' projected':'')],
-          ['L11 trigger',lock?'+'+lock[0]+'%':'None'],
+          ...(!tm.fourSL?[['Afternoon base + carry',f7.base+' + '+tm.carry+(tm.carried==null?' projected':'')]]:[]),
+          ['L11 trigger',tm.fourSL?'Disabled':lock?'+'+lock[0]+'%':'None'],
           ['Affordable / final lots (last check)',number(tm.sizing?.affordable)+' / '+number(tm.sizing?.lots)],
           ['Next milestone',tm.lots && tm.lots<f7.maxLots?fmtFunds(minimumMargin(tm.lots+1)):'—'],
           ...(t?[
@@ -160,14 +160,15 @@ export function ScenarioPanel({liveData,closeTmTrade,tmCloseLoading,update}) {
         [t ? 'Open trade P&L' : 'Last trade P&L',formatResult(t && !paper ? summary(liveData) : tradePnl(t ?? tm.tradeHistory.at(-1),!!t))],
         ['Active level',tm.touchedLevel ? tm.touchedLevel.name + ' ' + number(tm.touchedLevel.level) : 'Waiting'],
         ...(tm.zones ?? []).map(z=>[z.name + ' zone · lower / upper',number(z.lower)+' / '+number(z.upper)]),
-        ['Morning SL',tm.slCountPreNoon+' used · '+tm.morningLeft+' left'],
-        ['Afternoon SL',tm.slCountPostNoon+' used · '+tm.afternoonLeft+' left'],
+        ...(tm.fourSL?[['SL 09:15 – 14:00',tm.slCount+' used · '+Math.max(0,4-tm.slCount)+' left']]:[
+          ['Morning SL',tm.slCountPreNoon+' used · '+tm.morningLeft+' left'],
+          ['Afternoon SL',tm.slCountPostNoon+' used · '+tm.afternoonLeft+' left']]),
         ['Entry',tm.blocked || 'Ready for breakout'],['Session',tm.dayDone ? 'Done' : 'Monitoring'],
         ...(t ? [['Position',t.symbol || t.type],['Quantity',t.confirmedQty],['Entry spot',number(t.entrySpot)],
           ['Entry premium',number(t.entryPremium)],['Initial SL',number(t.initialSL)],['Current SL',number(t.slLevel)],
           ['Premium',number(t.currentPremium)],['Peak %',number(t.highestPct)],
-          ['Peak premium',number(t.peakPremium)],['Profit lock',t.lockedPct ? '+'+t.lockedPct+'%' : '—'],
-            ['Premium floor',number(t.premiumFloor)],
+          ['Peak premium',number(t.peakPremium)],['Profit lock',tm.fourSL?'Disabled':t.lockedPct ? '+'+t.lockedPct+'%' : '—'],
+            ['Premium floor',tm.fourSL?'—':number(t.premiumFloor)],
           ['Reason',t.entryReason],['Exit',tm.exit?.reason ?? '—']] : [])
       ].map(([name,v])=><div className="an__live-mitem" key={name}>
         <span className="an__live-mlbl">{name}</span><span>{v}</span>
@@ -191,6 +192,22 @@ export function ScenarioPanel({liveData,closeTmTrade,tmCloseLoading,update}) {
   </div>
 }
 
+function RiskControls({data,saving,update}) {
+  const zone=data?.connected && !data.enabled && !data.trade && !data.tm?.trade &&
+    !data.controls?.length && data.eligibleZone
+  return <>
+    <label className="an__four-sl">
+      <input type="checkbox" checked={data?.fourSL!==false} disabled={!data || data.readOnly || saving}
+        onChange={e=>update('four-sl',{fourSL:e.target.checked})}/>
+      disable profit lock | 4SL B2B
+    </label>
+    {zone && <div role="status" className="an__eligible-zone">
+      {zone.name} {fmtLevel(zone.level)}
+      <small>Eligible zone {fmtLevel(zone.lower)} – {fmtLevel(zone.upper)}</small>
+    </div>}
+  </>
+}
+
 function MobileOptions({data, saving, toggle, update, error, controls}) {
   const bot = data?.tm?.trade
   const active = bot ?? data?.trade
@@ -209,6 +226,7 @@ function MobileOptions({data, saving, toggle, update, error, controls}) {
     {controls && createPortal(<button className={'mob-auto'+(enabled?' is-on':'')}
       disabled={locked} onClick={toggle} aria-pressed={enabled}>AUTO {enabled?'ON':'OFF'}</button>,controls)}
     <section className="mob-options">
+      <RiskControls data={data} saving={saving} update={update}/>
       <div className="mob-levels">
         <span>PDH <b>{fmtLevel(data?.pdh)}</b></span><span>PDL <b>{fmtLevel(data?.pdl)}</b></span>
         <span>D High <b>{fmtLevel(data?.dayHigh)}</b></span><span>D Low <b>{fmtLevel(data?.dayLow)}</b></span>
@@ -261,12 +279,15 @@ function OptionsPnL({mobile,controls,hidden}) {
     async function poll() {
       const version = revision.current
       try {
-        const r = await fetch('/api/live/pdhl-state')
+        const r = await fetch('/api/live/pdhl-state',{signal:AbortSignal.timeout(5000)})
         const d = await r.json()
         if (!r.ok || d.error) throw Error(d.error || 'Status unavailable')
         if (active && version === revision.current) setLiveData(d)
       } catch (e) {
-        if (active) setLiveErr(e.message)
+        if (active) {
+          setLiveErr(e.message)
+          setLiveData(prev=>prev && {...prev,eligibleZone:null})
+        }
       } finally {
         const now = getISTNow()
         const m = now.getUTCHours() * 60 + now.getUTCMinutes()
@@ -292,7 +313,7 @@ function OptionsPnL({mobile,controls,hidden}) {
         if (!refresh.ok) throw Error('Refresh failed. Check Kite.')
         setLiveData(await refresh.json())
       }
-      if (path === 'pdhl-enable' || path === 'lots') setLiveData(prev => ({...prev, ...d}))
+      if (['pdhl-enable','lots','four-sl'].includes(path)) setLiveData(prev => ({...prev, ...d,eligibleZone:null}))
     } catch(e) { setLiveErr(e.message) }
     finally { revision.current++; setSaving(false) }
   }
@@ -335,6 +356,7 @@ function OptionsPnL({mobile,controls,hidden}) {
           {enabled ? 'AUTO ON' : 'AUTO OFF'}
         </button>
       </div>
+      <RiskControls data={liveData} saving={saving} update={update}/>
       {liveData?.unavailable?.length > 0 && liveData.connected && (
         <div className="an__error">Unavailable: {liveData.unavailable.join(', ')}</div>
       )}

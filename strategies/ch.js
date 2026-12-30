@@ -91,9 +91,15 @@ export function nearestOption(instruments,date,type,spot) {
     .sort((a,b)=>a.expiry.localeCompare(b.expiry) || Math.abs(a.strike-spot)-Math.abs(b.strike-spot) || b.strike-a.strike)[0]
 }
 
-export const entryCutoff = s => s.expiryDay === false ? c.afternoonEntryEnd : c.expiryEntryEnd
+export const entryCutoff = s => s.fourSL || s.expiryDay === false ? c.afternoonEntryEnd : c.expiryEntryEnd
 
 export function windowInfo(s,time) {
+  if (s.fourSL) return {
+    window:time>=c.marketOpenTime && time<c.afternoonEntryEnd ? '09:15 – 14:00' : null,
+    next:time<c.marketOpenTime ? c.marketOpenTime : null,
+    extra:!!s.profitBooked && !s.expiryDay && !s.additionalUsed && !s.dayDone &&
+      time<c.openingStrategyEndTime && s.slCount<4
+  }
   const windows = s.expiryDay ? [[c.marketOpenTime,entryCutoff(s)]] :
     [[c.marketOpenTime,c.openingStrategyEndTime],[c.openingStrategyEndTime,c.levelSelectionCutoff],
       [c.afternoonSessionStart,entryCutoff(s)]]
@@ -112,7 +118,7 @@ export function blocked(s, time) {
   if (s.status !== 'idle') return s.status
   if (time < c.marketOpenTime) return 'Before open'
   if (time >= entryCutoff(s)) return 'Entry cutoff'
-  if (time < c.afternoonSessionStart ? s.slCountPreNoon >= c.maxSLBeforeNoon : s.slCountPostNoon >= c.maxSLAfterNoon)
+  if (s.fourSL ? s.slCount>=4 : time < c.afternoonSessionStart ? s.slCountPreNoon >= c.maxSLBeforeNoon : s.slCountPostNoon >= c.maxSLAfterNoon)
     return 'SL allowance exhausted'
   if (s.expiryDay == null) return 'Waiting for expiry'
   const {window,extra} = windowInfo(s,time)
@@ -245,7 +251,7 @@ export function entry(s, type, spot, at, reversal = false) {
     entryReason:reversal ? 'Opening reversal' : s.touchedLevel.name + (type === 'CE' ? ' upper breakout' : ' lower breakout')}
 }
 
-export function protectPremium(t, price, log) {
+export function protectPremium(t, price, log, disableLock=false) {
   if (t.held || t.manualPosition || !(t.entryPremium>0 && Number.isFinite(price) && price>0)) return
   t.currentPremium = price
   t.peakPremium = Math.max(t.peakPremium ?? t.entryPremium,price)
@@ -255,13 +261,13 @@ export function protectPremium(t, price, log) {
   const rule = !t.expiry && Number.isFinite(t.at) && c.weekdays[new Date(t.at+330*60000).getUTCDay()]
   const lock = t.expiry ? (stage>=3 ? c.expiryThirdLock+(stage-3)*c.expiryLockStep : stage*c.expiryLockStep) :
     (rule?.locks ?? c.intermediate).findLast(([threshold])=>t.highestPct>=threshold)?.[1]
-  if (lock > (t.lockedPct ?? 0)) {
+  if (!disableLock && lock > (t.lockedPct ?? 0)) {
     t.lockedPct = lock
     t.premiumFloor = clean(t.entryPremium + pct(t.entryPremium,lock))
     log('premium lock',{lock,floor:t.premiumFloor})
   }
   if (rule && t.profitPct >= rule.target) return 'target'
-  if (price <= t.premiumFloor) return 'lock_profit'
+  if (!disableLock && price <= t.premiumFloor) return 'lock_profit'
 }
 
 export function protect(t, price) {
@@ -394,7 +400,7 @@ export function finish(s, now, pnl, exitPrem, log, onClosed) {
   s.status = 'idle'
   s.armed = false
   if (onClosed) return onClosed(s,t,x,exitPrem,now,log)
-  if (x.reason === 'sl' && !t.additional) {
+  if (x.reason === 'sl' && (!t.additional || t.countOnStop)) {
     s.reentryAt=Math.floor((x.filledAt??now)/300000)*300000+300000
     s.slCount++
     if (time < c.afternoonSessionStart) s.slCountPreNoon++
@@ -410,10 +416,10 @@ export function finish(s, now, pnl, exitPrem, log, onClosed) {
     return
   }
   if (s.profitBooked || t.additional || !['sl','lock_profit'].includes(x.reason) ||
-      s.slCountPostNoon >= c.maxSLAfterNoon || clock(now) >= c.squareOffTime) {
+      (s.fourSL ? s.slCount>=4 : s.slCountPostNoon >= c.maxSLAfterNoon) || clock(now) >= c.squareOffTime) {
     s.dayDone = true
     s.status = 'done'
-    s.reason = s.profitBooked ? 'Profit booked' : x.reason === 'sl' ? 'Afternoon SL limit' : x.reason
+    s.reason = s.profitBooked ? 'Profit booked' : x.reason === 'sl' ? (s.fourSL?'SL allowance exhausted':'Afternoon SL limit') : x.reason
     log('trading terminated',{reason:s.reason})
     return
   }

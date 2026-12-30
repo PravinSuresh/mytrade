@@ -4915,7 +4915,7 @@ async function atmClose(reason, exitPrem, isExpiry = false) {
 let liveCH, paperCH, loadingLevels, retryLevelsAt = 0
 const auditCH = (event, fields = {}) => console.log(JSON.stringify({ist:ist(Date.now()), strategy:ch.strategy,event,...fields}))
 const niftyOption = p => /^NIFTY\d.*(CE|PE)$/.test(p.tradingsymbol)
-const otherBusy = () => _manualTrades.length > 0 ||
+const otherBusy = () => !!_tmState.manualStops?.length || _manualTrades.length > 0 ||
   [_pdhlLiveState,_gapGoState,_atmState].some(x => x.trade || ['placing','pending_fill','closing'].includes(x.status))
 
 async function brokerBook() {
@@ -5078,7 +5078,9 @@ try {
   }
 } catch { selection.error='Review strategy storage before trading' }
 
+const fourSL = () => selection.fourSL !== false
 function saveSelection(next) {
+  next={fourSL:fourSL(),...next}
   fs.writeFileSync(selectionFile+'.tmp',JSON.stringify(next))
   fs.renameSync(selectionFile+'.tmp',selectionFile)
   selection=next
@@ -5091,6 +5093,7 @@ function loadCH(date,file) {
         (!!saved.trade !== ['placing','pending_fill','active','closing'].includes(saved.status)) ||
         (saved.pending && !saved.trade))) throw Error()
     const state = targetDay(date,saved,selection.active)
+    state.fourSL=fourSL()
     // A pre-G3 save cannot prove that the gap-day morning was untouched.
     if (isC6(state) && state.date===date && state.opening && state.opening!=='Normal' &&
         !state.g3 && !state.touchedLevel && !state.trade && !state.pending && clock(Date.now())>=c6.reduce)
@@ -5750,7 +5753,7 @@ function pdhlIsPermDisabled(capital, dayPnl, isExpiry, istMins) {
   return false
 }
 
-async function pdhlSellPosition(tradingsymbol, quantity, isExpiry = false, product = null) {
+async function pdhlSellPosition(tradingsymbol, quantity, isExpiry = false, product = null, orderIds = []) {
   try {
     // Cancel any regular pending orders (SL, SL-M, LIMIT) for this symbol
     const ordData = await kiteGet('/orders')
@@ -5787,7 +5790,6 @@ async function pdhlSellPosition(tradingsymbol, quantity, isExpiry = false, produ
     order_type: sellLimitPrice != null ? 'LIMIT' : 'MARKET', product: product ?? (isExpiry ? 'NRML' : 'MIS'), validity: 'DAY',
     ...(sellLimitPrice != null ? { price: String(sellLimitPrice) } : {}),
   }
-  const orderIds = []
   for (const qty of chunks) {
     const resp = await fetch('https://api.kite.trade/orders/regular', {
       method: 'POST',
@@ -6712,9 +6714,9 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
 
       // FCE exits within 9:15–9:20 window
       const inFceWindow = t2.isFirstCandleException && _istMins >= 555 && _istMins < 560
-      const fceTrailHit = !skipAppSl && inFceWindow && t2.fcPeak60
+      const fceTrailHit = !fourSL() && !skipAppSl && inFceWindow && t2.fcPeak60
         && currentPrem != null && t2.entryPremium != null && currentPrem < t2.entryPremium * 1.50
-      const fceFloorHit = !skipAppSl && inFceWindow && !fceTrailHit && t2.fcPeak20
+      const fceFloorHit = !fourSL() && !skipAppSl && inFceWindow && !fceTrailHit && t2.fcPeak20
         && currentPrem != null && t2.entryPremium != null && currentPrem < t2.entryPremium * 1.05
 
       // Lock-profit floor: FCE trades after 9:20 carry a 5% per-trade premium floor if 20% peaked
@@ -6726,7 +6728,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
       const _cumulPct = _initCap > 0 ? _cumulPnl / _initCap : 0
 
       // Final-trade loss lock: arm / upgrade state on each tick, then set tmLossLockHit
-      const _isFinalTrade = _pdhlLiveState.targetMode && !isExpiry
+      const _isFinalTrade = !fourSL() && _pdhlLiveState.targetMode && !isExpiry
         && (_pdhlLiveState.slCount ?? 0) === 2 && !(t2.fceOriginated ?? false)
       if (_isFinalTrade && (_pdhlLiveState.tm2ndSlCumulPct ?? null) !== null) {
         const _sl2Pct = _pdhlLiveState.tm2ndSlCumulPct
@@ -6765,13 +6767,13 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
       const slTradeRef         = (hasAnyTarget && !protectiveTargetOn) ? { ...t2, slType: 'pct15' } : t2
 
       // Index-based lock: non-expiry only; suppressed when a protective target is active
-      const idxLockFloor = (!isExpiry && _pdhlLiveState.indexLockEnabled) ? pdhlIndexLockFloor(t2.peakMove ?? 0) : null
+      const idxLockFloor = (!fourSL() && !isExpiry && _pdhlLiveState.indexLockEnabled) ? pdhlIndexLockFloor(t2.peakMove ?? 0) : null
       const indexLockHit = !fceTrailHit && !fceFloorHit && !skipAppSl && !protectiveTargetOn && _pdhlLockGate && idxLockFloor !== null
         && (t2.type === 'CE' ? niftyLtp <= t2.entrySpot + idxLockFloor : niftyLtp >= t2.entrySpot - idxLockFloor)
 
       // % lock-profit: ladder now based on cumulative P&L % (day PnL + live PnL) / initial capital.
       // FCE carried floor (5%) is per-trade premium-based and handled separately.
-      const shouldLock = !fceTrailHit && !fceFloorHit && !indexLockHit && !skipAppSl && !protectiveTargetOn
+      const shouldLock = !fourSL() && !fceTrailHit && !fceFloorHit && !indexLockHit && !skipAppSl && !protectiveTargetOn
         && (_pdhlLiveState.lockProfit || fceCarriedFloor !== null)
       const stdFloor   = shouldLock
         ? (isExpiry ? pdhlExpiryLockFloor(t2.peakCumulPct ?? 0) : pdhlLockFloor(t2.peakCumulPct ?? 0))
@@ -6786,12 +6788,12 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
 
       const slHit = (!fceTrailHit && !fceFloorHit && !lockProfitHit && !indexLockHit && !skipAppSl && !protectiveTargetOn
         && !(isExpiry && _pdhlLiveState.targetMode)
-        && !(_pdhlLiveState.tmLossLockSlSuppressed ?? false))
+        && (fourSL() || !_pdhlLiveState.tmLossLockSlSuppressed))
         ? pdhlSlHitLtp(slTradeRef, niftyLtp, currentPrem)
         : false
       // On expiry, profit exits are handled entirely by the lock-profit ladder above (no index/trail)
       const trailSlHit = (!fceTrailHit && !fceFloorHit && !lockProfitHit && !indexLockHit && !protectiveTargetOn)
-        ? (isExpiry ? false : pdhlTrailSlHitNonExpiry(t2, niftyLtp))
+        ? (!fourSL() && !isExpiry && pdhlTrailSlHitNonExpiry(t2, niftyLtp))
         : false
 
       // Target levels: now fire unobstructed when protectiveTargetOn (lock-profit and index-lock are suppressed above)
@@ -6999,7 +7001,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
         let _ggExit = checkTargetExit(_ggt2.type, niftyLtp)
 
         // Index lock
-        if (!_ggExit && _gapGoState.indexLockEnabled) {
+        if (!fourSL() && !_ggExit && _gapGoState.indexLockEnabled) {
           const _ggIdxFloor = pdhlIndexLockFloor(_gapGoState.peakMove)
           if (_ggIdxFloor !== null) {
             const _ggIdxLevel = _ggt2.type === 'CE' ? _ggt2.entrySpot + _ggIdxFloor : _ggt2.entrySpot - _ggIdxFloor
@@ -7009,7 +7011,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
         }
 
         // % lock-profit (cumulative ladder) — same rules as PDH/PDL
-        if (!_ggExit && _gapGoState.lockProfit) {
+        if (!fourSL() && !_ggExit && _gapGoState.lockProfit) {
           const _ggCumulFloor = pdhlLockFloor(_ggt2.peakCumulPct ?? 0)
           if (_ggCumulFloor !== null && _ggCumulPct <= _ggCumulFloor) _ggExit = 'lock_profit'
         }
@@ -7204,7 +7206,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
         if (cumulPct > _atmState.peakCumulPct) _atmState.peakCumulPct = cumulPct
 
         // Trigger floor logic once peak hits 20% (cumul) or 20% (first-trade premium)
-        if (!_atmState.floorTriggered) {
+        if (!fourSL() && !_atmState.floorTriggered) {
           const premHit = _atmState.tradeCount === 1 && (_atmState.trade.peakPremPct ?? 0) >= 0.20
           if (_atmState.peakCumulPct >= 0.20 || premHit) {
             _atmState.floorTriggered = true
@@ -7214,11 +7216,11 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
 
         // Compute current floor in ₹
         let _currentFloor = null
-        if (!isExpiry && _atmState.floorTriggered) {
+        if (!fourSL() && !isExpiry && _atmState.floorTriggered) {
           const steps = Math.floor(_atmState.peakCumulPct / 0.20)
           _currentFloor = Math.max(0, (steps - 1) * 0.20) * dayCapital
         }
-        if (isExpiry && _atmState.peakCumulPct >= 0.90) {
+        if (!fourSL() && isExpiry && _atmState.peakCumulPct >= 0.90) {
           _currentFloor = 0.60 * dayCapital
         }
         _atmState.slFloor = _currentFloor
@@ -7230,7 +7232,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
         const expiryAboveFloor = isExpiry && _atmState.peakCumulPct >= 0.90 && cumulPct >= 0.60
 
         // Check index-based SL (0.18% of entry index from entry spot, before floor triggers)
-        const indexSlHit = !_atmState.floorTriggered && t.slLevel != null && niftyLtp != null
+        const indexSlHit = (fourSL() || !_atmState.floorTriggered) && t.slLevel != null && niftyLtp != null
           && (t.type === 'CE' ? niftyLtp <= t.slLevel : niftyLtp >= t.slLevel)
 
         if (floorBreach && !expiryAboveFloor) {
@@ -7347,6 +7349,8 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
     if (_pdhlLiveState.targetMode && niftyLtp != null && _istMins >= 555 && _istMins < 930) {
       manualDay(today)
 
+      if (ordR.status==='fulfilled' && Array.isArray(ordR.value.data))
+        liveCH.manualStops(null,ordR.value.data)
       // Phase A: detect new manual positions (always runs — observation only)
       {
         const autoSymbol = _tmState.trade?.symbol ?? null
@@ -7360,6 +7364,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
           // Skip for 30 s after auto-close: Kite position snapshot may still show the trade open
           if (sym === _tmState.lastClosedSymbol && Date.now() - (_tmState.lastClosedAt ?? 0) < 30000) continue
           if (_manualTrades.some(t => t.symbol === sym && t.product === pos.product)) continue
+          if (_tmState.manualStops?.some(batch=>batch.symbol===sym && batch.product===pos.product)) continue
           const netQty = pos.day_buy_quantity - pos.day_sell_quantity
           if (netQty <= 0) continue
 
@@ -7384,7 +7389,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
 
           _manualTrades.push({
             symbol: sym, type, netQty, entryPrem, entrySpot, product, mode, at:Date.now(),
-            slLevel, slPrem, targetPrem, peakFavorableMove: 0, lockedPts: 0,
+            slLevel, initialSL:slLevel, slPrem, targetPrem, peakFavorableMove: 0, lockedPts: 0,
             managing: _pdhlLiveState.enabled,  // true if AUTO was already on at detection
             openedAt: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' }),
           })
@@ -7397,7 +7402,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
         let t = _manualTrades[i]
 
         // Activate management the first tick AUTO is on — stays active permanently after that
-        if (t.busy) continue
+        if (t.busy || _tmState.manualStops?.some(batch=>batch.symbol===t.symbol && batch.product===t.product)) continue
         if (!manualControlled(t) && !t.managing && _pdhlLiveState.enabled) {
           t = { ...t, managing: true }
           _manualTrades[i] = t
@@ -7444,7 +7449,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
             t = { ...t, peakFavorableMove: favorableMove }
             _manualTrades[i] = t
           }
-          if (t.peakFavorableMove >= 100) {
+          if (!fourSL() && t.peakFavorableMove >= 100) {
             const newLock = Math.floor((t.peakFavorableMove - 50) / 50) * 50
             if (newLock > t.lockedPts) {
               const newSl = t.type === 'CE'
@@ -7455,7 +7460,8 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
               console.log(`[mt] lock ${newLock}pts: SL → ${newSl} (${t.symbol})`)
             }
           }
-          const slHit = !hasKiteSl && (t.type === 'CE' ? niftyLtp <= t.slLevel : niftyLtp >= t.slLevel)
+          const stop = fourSL() ? t.initialSL ?? t.slLevel : t.slLevel
+          const slHit = !hasKiteSl && (t.type === 'CE' ? niftyLtp <= stop : niftyLtp >= stop)
           if (slHit) exitReason = 'sl'
         } else {
           // Far mode: premium-based SL and target
@@ -7471,7 +7477,18 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
         if (exitReason) {
           try {
             t.busy = true
-            await pdhlSellPosition(t.symbol, netQty, isExpiry,t.product)
+            const ids=[]
+            const countStop=fourSL() && exitReason==='sl' && _istMins<840
+            try {
+              await pdhlSellPosition(t.symbol, netQty, isExpiry,t.product,ids)
+            } finally {
+              if (countStop && ids.length) liveCH.manualStops({symbol:t.symbol,product:t.product,ids})
+            }
+            if (countStop) {
+              // Keep the original stop while Kite confirms or rejects the sale.
+              delete t.busy
+              continue
+            }
             console.log(`[mt] closed ${t.type} ${t.symbol} reason=${exitReason} pnl=${Math.round(livePnl)} (weekly P&L tracked via Kite sync)`)
             _manualTrades.splice(i, 1)
             saveManual()
@@ -8088,6 +8105,10 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
         touchedSide:       _atmState.touchedSide,
       },
       selection,
+      eligibleZone: !_pdhlLiveState.enabled && !controls.length && posR.status==='fulfilled' &&
+        Array.isArray(posR.value.data?.net) && !posR.value.data.net.some(p=>p.quantity!==0) &&
+        ordersAvailable && !ordR.value.data.some(o=>!['COMPLETE','CANCELLED','REJECTED'].includes(o.status))
+        ? liveCH.previewZone() : null,
       tm: liveCH.view(),
       paper: paperCH.view(),
     }
@@ -8137,7 +8158,7 @@ function liveTickCoalesced(query) {
 // GET /api/live/pdhl-state — browser polls this for display; logic lives in runLiveTick().
 app.get('/api/live/pdhl-state', async (req, res) => {
   const out = await liveTickCoalesced({})
-  res.json({...out,selectedLots,lotNotice})
+  res.json({...out,selectedLots,lotNotice,fourSL:fourSL()})
 })
 
 // ── GET /api/live/ws-status — quick WebSocket health check ──
@@ -8216,6 +8237,16 @@ app.post('/api/live/lots', async (req,res) => {
   } catch { res.status(500).json({error:'Unable to save lot selection'}) }
 })
 
+app.post('/api/live/four-sl',(req,res)=>{
+  const value=req.body?.fourSL
+  if (typeof value!=='boolean') return res.status(400).json({error:'Expected a boolean'})
+  if (selection.error) return res.status(409).json({error:selection.error})
+  try {
+    saveSelection({...selection,fourSL:value})
+    for (const state of [_tmState,_tmPaperState]) state.fourSL=value
+    res.json({fourSL:value})
+  } catch { res.status(500).json({error:'Could not save profit lock preference'}) }
+})
 app.get('/api/live/target-strategy',(req,res)=>res.json(selection))
 app.post('/api/live/target-strategy',async (req,res)=>{
   const id=req.body?.strategy

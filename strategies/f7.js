@@ -16,6 +16,11 @@ export function history(date,bars,expiries,expiryDay) {
   return {...levels,average,session}
 }
 
+export function rejectsFirstSignal(s,time) {
+  return !s.firstSignal && s.average<c.threshold &&
+    ((time>=c.openingStrategyEndTime && time<c.reduce) || time>=c.noon)
+}
+
 export function blocked(s,time) {
   if (s.fault || s.dayDone) return s.fault || s.reason || 'Trading completed'
   if (s.status!=='idle') return s.status
@@ -186,7 +191,7 @@ export function observe(s,tick,log,allow,occupied=false) {
   s.armed=false
   log(reentry?'R2 breakout':'zone breakout',{type,price})
   if (!s.firstSignal) {
-    const rejected=s.average<c.threshold && ((time>=c.openingStrategyEndTime && time<c.reduce) || time>=c.noon)
+    const rejected=rejectsFirstSignal(s,time)
     s.firstSignal={time,at,rejected}
     log(rejected?'F7 rejected':'F7 accepted',{average:s.average,time})
     if (rejected) {

@@ -12,6 +12,10 @@ export function zone(ref,time,width) {
   return {...ref,width,lower:round(ref.level-d),upper:round(ref.level+d)}
 }
 export function allocation(s,time) {
+  if (s.fourSL) {
+    const remaining=Math.max(0,c.maxStops-s.slCount)
+    return {morningLeft:remaining,carry:0,afternoonLeft:remaining,remaining}
+  }
   const morningLeft=Math.max(0,c.morning-s.slCountPreNoon)
   const carry=Math.min(1,morningLeft)
   const afternoonLeft=Math.max(0,c.base+carry-s.slCountPostNoon)
@@ -32,13 +36,13 @@ export function size(capital,margin,price,lot,freeze,charges) {
   return {eligible,affordable,lots,qty:lots*lot,margin,capital,next:eligible<c.maxLots?minimumMargin(eligible+1):null}
 }
 
-export function premium(t,price,log) {
+export function premium(t,price,log,disableLock=false) {
   if (!(t.entryPremium>0 && price>0 && Number.isFinite(price))) return
   t.currentPremium=price
   t.peakPremium=Math.max(t.peakPremium??t.entryPremium,price)
   t.profitPct=round((price/t.entryPremium-1)*100)
   t.highestPct=round((t.peakPremium/t.entryPremium-1)*100)
-  const lock=!t.expiry && c.locks[t.session-1]
+  const lock=!disableLock && !t.expiry && c.locks[t.session-1]
   if (!lock) return
   if (!t.premiumFloor && t.highestPct>=lock[0]) {
     t.lockedPct=lock[1]

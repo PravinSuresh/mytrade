@@ -1053,3 +1053,19 @@
 .c6-levels th,.c6-levels td { padding:8px; border-bottom:1px solid #26364d; text-align:right; }
 .c6-levels th { color:#93c5fd; background:#101c2e; }
 .c6-levels .selected { background:#173c58; color:white; font-weight:600; }
+.an__four-sl {
+  display:flex; align-items:center; justify-content:center; gap:10px;
+  min-height:48px; margin:8px 0; padding:0 8px; border-radius:10px;
+  color:#f2f7ff; background:#18273d; font-size:clamp(14px,4vw,16px);
+  font-weight:650; cursor:pointer;
+}
+.an__four-sl input { width:22px; height:22px; accent-color:#32ee92; flex:none; }
+.an__eligible-zone {
+  background:#06150f; color:#39ff72; border:5px solid #ffeb00;
+  animation:eligible-border 1.2s steps(1,end) infinite;
+  border-radius:12px; text-align:center; padding:10px; margin:8px 0;
+  font-size:22px; font-weight:800; overflow-wrap:anywhere;
+}
+.an__eligible-zone small { display:block; font-size:14px; margin-top:4px; }
+@keyframes eligible-border { 50% { border-color:transparent; } }
+@media (prefers-reduced-motion:reduce) { .an__eligible-zone { animation:none; } }

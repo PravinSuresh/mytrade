@@ -62,6 +62,22 @@ export function entryEnabled(paper, live, weeklyReady) {
   return paper === true || (live.targetMode === true && live.enabled === true && weeklyReady === true)
 }
 
+function recordManualStop(s,orders) {
+  if (!orders.length || orders.some(o=>!o || !terminal(o))) return false
+  const fills=orders.filter(o=>o.filled_quantity>0 && o.transaction_type==='SELL')
+  if (!fills.length) return true
+  const fill=Math.max(...fills.map(exchangeTime))
+  if (!Number.isFinite(fill) || dateIST(fill)!==s.date) return false
+  if (s.slCount<4) {
+    s.slCount++
+    if (clock(fill)<c.afternoonSessionStart) s.slCountPreNoon++
+    else s.slCountPostNoon++
+  }
+  s.armed=false
+  s.reentryAt=Math.max(s.reentryAt||0,Math.floor(fill/300000)*300000+300000)
+  return true
+}
+
 export function controller(s, io) {
   const {now,log,save} = io
   const modern=isF7(s)
@@ -73,7 +89,7 @@ export function controller(s, io) {
     return spots.findLast(p=>p.at<=end && p.at>=at-c.maxTickAgeMs)?.price??null
   }
   const cutoff=()=>modern?f7.cutoff:entryCutoff(s)
-  const watchPremium=modern?lock:protectPremium
+  const watchPremium=(trade,price,logger)=>(modern?lock:protectPremium)(trade,price,logger,s.fourSL)
   const windowAt=time=>modern?{window:time>=f7.marketOpenTime && time<f7.cutoff?f7.marketOpenTime+' – '+f7.cutoff:null}:windowInfo(s,time)
   let busy = null, nextCheck = 0
   let holdCommand = null
@@ -86,7 +102,7 @@ export function controller(s, io) {
   }
   function allowed(t) {
     const time = clock(now())
-    return !(now()<s.reentryAt) && windowAt(time).window && (!modern || !s.gap && allocation(s,time).remaining && (clock(t.at)<f7.reduce)===(time<f7.reduce)) &&
+    return !(now()<s.reentryAt) && (!s.fourSL || s.slCount<4) && windowAt(time).window && (!modern || !s.gap && allocation(s,time).remaining && (clock(t.at)<f7.reduce)===(time<f7.reduce)) &&
       (!t.additional || windowAt(time).extra) && io.enabled() && fresh() && !s.fault && !s.dayDone && dateIST(now()) === s.date &&
       time < cutoff() && time >= c.marketOpenTime &&
       t.opening === (time < c.openingStrategyEndTime) &&
@@ -311,8 +327,11 @@ export function controller(s, io) {
         t.entryPremium = ((t.entryPremium || 0)*t.confirmedQty + n*(o.average_price || 0))/net
         if (t.additional && !s.additionalUsed) {
           s.additionalUsed=true
-          s.slCountPreNoon++
-          s.slCount++
+          if (s.fourSL) t.countOnStop=true
+          else {
+            s.slCountPreNoon++
+            s.slCount++
+          }
         }
         t.bought = net
         if (modern && t.confirmedQty) {
@@ -568,5 +587,26 @@ export function controller(s, io) {
     if (reason) { requestExit(reason); return pump(true) }
     if (peak!==t.peakPremium) persist()
   }
-  return {premium,tick,heartbeat,manual,view,setHold,activate}
+  // Run the same selection as a fresh AUTO activation without arming live state.
+  function previewZone() {
+    const at=now(), time=clock(at)
+    if (io.paper || io.enabled() || io.occupied() || !fresh() || dateIST(at)!==s.date ||
+        s.invalid || s.pending || s.trade || s.exit || at<s.reentryAt ||
+        (modern && rules.rejectsFirstSignal(s,time)) ||
+        (modern?rules.blocked:blocked)(s,time)) return null
+    const copy=structuredClone(s)
+    controller(copy,{...io,now:()=>at,save:()=>{},log:()=>{}}).activate()
+    if (copy.fault || copy.dayDone || copy.gap || (modern?rules.blocked:blocked)(copy,time)) return null
+    return copy.zones.find(z=>copy.spot>=z.lower && copy.spot<=z.upper)??null
+  }
+  function manualStops(submission,orders) {
+    if (submission) (s.manualStops??=[]).push(submission)
+    else if (s.manualStops?.length) {
+      const pending=s.manualStops.filter(batch=>!recordManualStop(s,batch.ids.map(id=>orders.find(o=>o.order_id===id))))
+      if (pending.length===s.manualStops.length) return
+      s.manualStops=pending
+    } else return
+    persist()
+  }
+  return {premium,tick,heartbeat,manual,view,setHold,activate,previewZone,manualStops}
 }

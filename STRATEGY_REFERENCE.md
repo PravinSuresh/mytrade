@@ -24,6 +24,10 @@ The chart fixes its replay to **F7 L11 O1 + C6-R3 + G3 – Common Price Rejectio
 
 ## Paper and live execution
 
+The Options P&L checkbox **disable profit lock | 4SL B2B** defaults on and persists in target_strategy.json. Live and paper use separate four-stop allowances from 09:15 inclusive to 14:00 exclusive, with no noon reset. The checkbox overrides the session allocations and disables profit locks including manual zone ratchets. Ordinary stops, dynamic candle stops, explicit HOLD protection, fixed targets, eligibility filters, profit termination and square-off still apply. Unchecking restores strategy rules with the existing counts. Historical chart and monthly replay retain their baseline rules.
+
+App-triggered manual stop sales submitted during this window consume one live allowance per batch once the broker reports fills. External manual entries cannot be prevented by the app. Standalone Kite exits are not inferred to be stops. With AUTO off and the account flat, the green level previews a fresh live activation inside a qualifying zone without changing live selection.
+
 Turning AUTO on while flat starts live level selection from the latest fresh index price or the next valid tick. Earlier touches and breakouts cannot trigger a live entry. Session ranges, eligibility, risk limits and open trades are preserved. Paper evaluation still begins at market open.
 
 Across all strategies, a confirmed stop (including a manual exit counted as a stop) blocks re-arming and entry until the next five-minute boundary after the fill. A 10:02 fill requires a fresh zone visit at or after 10:05 followed by a breakout. Scenario H no longer reverses immediately.

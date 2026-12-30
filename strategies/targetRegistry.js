@@ -21,7 +21,7 @@ export const c6 = {
 export const registry = [f7,{...h,name:h.strategy,version:1,description:'Buys immediate spot breakouts with a fixed entry-based stop and stepped premium locks.'},c6]
 export const isC6 = s => s?.strategy===c6.strategy
 export const isF7 = s => s?.strategy === f7.strategy || isC6(s)
-export const started = s => !!(s.firstSignal || s.tradeHistory?.length || s.slCount || s.profitBooked)
+export const started = s => !!(s.firstSignal || s.tradeHistory?.length || s.slCount || s.profitBooked || s.manualStops?.length)
 export function chooseStrategy(active,id,date,states) {
   if (!registry.some(r=>r.strategy===id) || states.some(s=>s.invalid || s.trade || s.pending || s.fault)) return null
   return states.some(started) && id!==active?{active,pending:id,date}:{active:id}

@@ -8262,6 +8262,10 @@ app.post('/api/live/pdhl-enable', (req,res) => {
     if (selection.error || _tmState.invalid || _tmState.fault)
       return res.status(409).json({error:selection.error || _tmState.fault || 'Review Target Mode state first'})
   }
+  if (enabled && !_pdhlLiveState.enabled) {
+    try { liveCH.activate() }
+    catch { return res.status(503).json({error:'AUTO disabled. Could not initialise live entry state.'}) }
+  }
   if (!setAuto({...autoChoice(date,enabled,_tmState),strategy:selection.active,userId:loadSession()?.user_id}))
     return res.status(503).json({error:'AUTO disabled. Could not save choice. Check server storage.'})
   res.json({enabled,targetMode:true,autoError:false})

@@ -41,7 +41,7 @@ export const c6Rules=[
     ['From '+c.cutoff,'Manage existing positions only'],[c.squareOffTime,'Mandatory square-off']]],
   ['G3 entries and exits',['Reference','Zone','CE entry','PE entry','CE initial SL','PE initial SL','Dynamic SL','SL allowance'],
     ['G3 High','G3 Low'].map(name=>[name,late,'Green close above upper','Red close below lower','Lower edge','Upper edge','O1 and V2','Up to two shared afternoon stops']),
-    'Enter the zone at or after noon. No centre touch is needed. A completed five-minute directional close triggers entry on the next executable price before 14:00. R2 can re-enter immediately after a fresh inside tick and full breakout. L11 applies on eligible sessions. Profit ends trading.'],
+    'Enter the zone at or after noon. No centre touch is needed. A completed five-minute directional close triggers entry on the next executable price before 14:00. After the stop candle closes, R2 requires a fresh inside tick and full breakout. L11 applies on eligible sessions. Profit ends trading.'],
   ['G3 worked example',['Reference','Price','Lower','Upper'],[['G3 High','25,250','25,217.18','25,282.83'],['G3 Low','25,070','25,037.41','25,102.59']],
     'With PDH 25,000, PDL 24,800 and an open of 25,100, both frozen zones can produce either a CE or a PE after noon. Later extremes and stops never change these levels.'],
   ['D · Entry and zone rules',['Trading window','Zone width','CE entry','PE entry','Initial SL','Confirmation'],[

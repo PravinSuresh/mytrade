@@ -59,7 +59,7 @@ export function StrategyRules({active}) {
         {note && <p>{note}</p>}
       </section>):isF7(selected)?<>
       <p>Use the nearest expiry NIFTY ATM option. Monitor PDH and PDL, adding untouched levels on gap opens. Select the nearest zone containing the open, otherwise wait for a level touch. Before {f7.openingStrategyEndTime}, an outside open followed by a touch uses ±{f7.accelerated}% triggers. If still strictly inside yesterday’s range without a selection at {f7.fallback}, freeze the pre-noon extremes at noon and wait for either zone.</p>
-      <p>From {f7.reduce}, wait for a completed green close above the zone for CE or red close below for PE. R2 uses an immediate full breakout after a new inside tick. For a quick stop, use the latest completed boundary-intersecting candle before the stop candle if its extreme is adverse. The temporary stop expires after {f7.duration/60000} minutes.</p>
+      <p>From {f7.reduce}, wait for a completed green close above the zone for CE or red close below for PE. After a stop, R2 requires a new inside tick after the five-minute candle closes, then a full breakout. For a quick stop, use the latest completed boundary-intersecting candle before the stop candle if its extreme is adverse. The temporary stop expires after {f7.duration/60000} minutes.</p>
       <p>V2 starts after favourable movement. O1 checks the first {f7.candles} full candles independently. Permanent changes only tighten protection. Exit on a spot stop, premium floor, manual sale or square-off. Positive gross realised profit ends trading. Lots are capped by funds, charges, price buffer and quantity limits.</p>
       <div className="ch-rules__grid">{tables.map(([title,columns,rows])=>
         <section key={title}><Comparison {...{title,columns,rows}}/></section>)}</div>
@@ -84,7 +84,7 @@ export function StrategyRules({active}) {
         <p>The stop stays fixed below the entry index for calls and above it for puts. A wider zone does not move an existing stop.</p>
         <h2>SL counts and re-entry</h2>
         <p>Allow <strong>{ch.maxSLBeforeNoon} stops before {ch.afternoonSessionStart}</strong> and <strong>{ch.maxSLAfterNoon} from {ch.afternoonSessionStart}</strong>. The exit fill time determines which allowance applies.</p>
-        <p>One immediate reversal is possible after a confirmed opening stop before {ch.openingStrategyEndTime}. Otherwise, wait for a return to the zone and a fresh breakout.</p>
+        <p>After a stop, wait for the five-minute candle to close, then for a fresh zone visit and breakout.</p>
         <p>Booking a profit ends expiry trading. On other days, one extra breakout before {ch.openingStrategyEndTime} can use a remaining morning allowance. It counts once on purchase, even if it wins. Trading ends when it closes.</p>
       </section>
       <section>
@@ -98,7 +98,7 @@ export function StrategyRules({active}) {
       </section>
       <section>
         <h2>Live controls and sizing</h2>
-        <p>Enable AUTO each trading day for live entries. Turning AUTO off blocks new entries and keeps monitoring open positions.</p>
+        <p>Turning AUTO on while flat starts a fresh search from the current index price. Paper trading starts at market open. Turning AUTO off blocks new entries and keeps monitoring open positions.</p>
         <p><strong>HOLD</strong> replaces the usual stop and premium locks with an exit on a return to the entry index. Square-off still applies. <strong>SELL</strong> requests an exit.</p>
         <p>Paper trading starts with &#8377;{ch.startingCapital.toLocaleString('en-IN')} and carries realised results forward. Live sizing uses Kite’s net available margin.</p>
         <p>{lotRule} Live orders are reduced to fit the protected price and split at the order quantity limit. Broker approval still applies.</p>

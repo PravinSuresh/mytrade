@@ -288,7 +288,12 @@ for (const type of ['CE','PE']) for (const points of [19.95,20,21]) {
     assert.equal(s.dayDone,false)
     assert.equal(tick(s,'12:07',25300),undefined)
     assert.equal(tick(s,'12:07:01',25250),undefined)
-    assert.equal(tick(s,'12:07:02',25300)?.type,'CE')
+    if (points>=20) {
+      assert.equal(tick(s,'12:07:02',25300),undefined)
+      assert.equal(s.armed,false)
+      tick(s,'12:10',25250)
+      assert.equal(tick(s,'12:10:01',25300)?.type,'CE')
+    } else assert.equal(tick(s,'12:07:02',25300)?.type,'CE')
   })
 }
 

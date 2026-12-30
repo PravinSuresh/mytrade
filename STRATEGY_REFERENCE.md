@@ -24,6 +24,10 @@ The chart fixes its replay to **F7 L11 O1 + C6-R3 + G3 – Common Price Rejectio
 
 ## Paper and live execution
 
+Turning AUTO on while flat starts live level selection from the latest fresh index price or the next valid tick. Earlier touches and breakouts cannot trigger a live entry. Session ranges, eligibility, risk limits and open trades are preserved. Paper evaluation still begins at market open.
+
+Across all strategies, a confirmed stop (including a manual exit counted as a stop) blocks re-arming and entry until the next five-minute boundary after the fill. A 10:02 fill requires a fresh zone visit at or after 10:05 followed by a breakout. Scenario H no longer reverses immediately.
+
 All strategies recalculate lot tiers before entry. Below ₹1,00,001 use one lot, from ₹1,00,001 use two, from ₹1,30,000 use three, then add one per ₹30,000 up to 80. Falling funds reduce the tier. Affordability and other controls can further limit orders.
 
 For F7 and C6-R3 + G3, a verified manual app or Kite exit at a gross loss or breakeven consumes one allowance if adverse NIFTY movement reaches **at least 50%** of the original entry-to-initial-stop distance. CE measures a fall and PE measures a rise. Smaller moves preserve the count. Both require a fresh R2 setup and remaining allowance. Live entries also require AUTO and broker checks. Profit ends the day. Unverified exits block automatic re-entry.

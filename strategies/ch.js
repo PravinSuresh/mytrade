@@ -6,7 +6,7 @@ export const targetModeConfig = Object.freeze({
   afternoonSessionStart: '12:00', expiryEntryEnd: '13:30', afternoonEntryEnd: '14:00', squareOffTime: '15:15',
   openingZonePercentage: 0.045, openingSLPercentage: 0.09,
   regularZonePercentage: 0.12, regularSLPercentage: 0.135,
-  immediateReversalEnabled: true, maxImmediateReversals: 1,
+  immediateReversalEnabled: false, maxImmediateReversals: 0,
   maxSLBeforeNoon: 2, maxSLAfterNoon: 2,
   expiryStep:100, expiryLockStep:50, expiryThirdLock:200,
   intermediate:[[50,5],[75,20],[100,50],[150,75],[200,100],[300,200]],
@@ -140,7 +140,7 @@ function resetFallback(s, log) {
 // while an earlier afternoon range setup or position has priority.
 function watchLateLevel(s,log) {
   if (!s.fallback || s.expiryDay !== false || s.lateLevel || s.dayDone || s.fault) return
-  const hits = s.levels.filter(l=>!l.historical && s.low<=l.level && l.level<=s.high)
+  const hits = s.levels.filter(l=>!l.historical && (s.autoAt?s.autoLow:s.low)<=l.level && l.level<=(s.autoAt?s.autoHigh:s.high))
   if (hits.length > 1) {
     s.lateAmbiguous = true
     return
@@ -185,7 +185,7 @@ export function recoverRange(s, bars, until = c.levelSelectionCutoff, log = ()=>
         h < Math.max(o,close) || l > Math.min(o,close)) return false
     high = Math.max(high,h)
     low = Math.min(low,l)
-    if (!first) {
+    if (!first && !(start+i*60000<s.autoAt)) {
       const hits = s.levels.filter(x=>(!x.historical || s.opening !== 'Normal') && l<=x.level && x.level<=h)
       if (hits.length > 1) return false
       first = hits[0]
@@ -193,7 +193,7 @@ export function recoverRange(s, bars, until = c.levelSelectionCutoff, log = ()=>
   }
   // Before the cutoff, a partial history must also explain any touch
   // in the current minute. Never guess between levels in a single bar.
-  if (!first && until < c.levelSelectionCutoff) {
+  if (!first && !s.autoAt && until < c.levelSelectionCutoff) {
     const hits = s.levels.filter(x=>(!x.historical || s.opening !== 'Normal') && s.low<=x.level && x.level<=s.high)
     if (hits.length > 1) return false
     first = hits[0]
@@ -213,7 +213,7 @@ export function recoverRange(s, bars, until = c.levelSelectionCutoff, log = ()=>
     if (s.fault || time < c.afternoonSessionStart) return true
   }
   const current = s.zones.find(z=>inside(z,s.spot))
-  if (current) {
+  if (current && !(s.lastTick<s.reentryAt)) {
     s.armed = true
     if (s.fallback) s.touchedLevel = current
   }
@@ -275,7 +275,7 @@ export function observe(s, tick, log, allow) {
   const {price, at, open} = tick
   const time = clock(at)
   if (s.date !== dateIST(at) || time < c.marketOpenTime || !(price > 0) ||
-      at < s.lastTick || (at === s.lastTick && price === s.spot)) return
+      at < s.lastTick || (!tick.activation && at === s.lastTick && price === s.spot)) return
   const gapInFeed = !s.lastTick ? time > c.marketOpenTime : at - s.lastTick > c.maxTickAgeMs
   if (!s.opening && open > 0 && s.levels.length) {
     s.open = open
@@ -285,8 +285,8 @@ export function observe(s, tick, log, allow) {
   }
   // Full index packets include session extremes. On a late connection they
   // can prove a single touch but cannot tell which of several levels came first.
-  let prev = s.spot ?? price
-  if (gapInFeed && s.opening && !s.touchedLevel && !s.fallback && !s.dayDone && !s.fault && tick.live) {
+  let prev = s.autoWaiting || s.reentryAt && s.lastTick<s.reentryAt ? price : s.spot ?? price
+  if (!s.autoAt && gapInFeed && s.opening && !s.touchedLevel && !s.fallback && !s.dayDone && !s.fault && tick.live) {
     const rangeKnown = tick.high >= price && tick.low > 0 && tick.low <= price
     const possible = s.levels.filter(l => (!l.historical || s.opening !== 'Normal') &&
       tick.low <= l.level && l.level <= tick.high)
@@ -311,6 +311,12 @@ export function observe(s, tick, log, allow) {
     s.high = Math.max(s.high,price,tick.high || price)
     s.low = Math.min(s.low,price,tick.low || price)
   }
+  if (!s.trade && (at<s.reentryAt || s.autoAt && tick.backup)) return
+  if (s.autoAt && s.opening) {
+    s.autoWaiting=false
+    s.autoLow=Math.min(s.autoLow??price,price)
+    s.autoHigh=Math.max(s.autoHigh??price,price)
+  }
   if (s.opening && time < c.afternoonEntryEnd) watchLateLevel(s,log)
   if (s.trade && !s.exit) {
     const reason = protect(s.trade,price,log)
@@ -328,7 +334,9 @@ export function observe(s, tick, log, allow) {
   }
   if (!s.fallback && !s.touchedLevel) {
     const eligible = s.levels.filter(l => !l.historical || s.opening !== 'Normal')
-    const wick = eligible.filter(l=>tick.low<=l.level && l.level<=tick.high)
+    const wick = s.autoAt ? eligible.filter(l=>inside(zone(l,s.phase),price))
+      .sort((a,b)=>Math.abs(a.level-price)-Math.abs(b.level-price)).slice(0,1)
+      : eligible.filter(l=>tick.low<=l.level && l.level<=tick.high)
     if (wick.length>1 && !eligible.some(l=>crossed(prev,price,l.level))) {
       s.fault='Ambiguous first touch in index range'
       return
@@ -387,12 +395,12 @@ export function finish(s, now, pnl, exitPrem, log, onClosed) {
   s.armed = false
   if (onClosed) return onClosed(s,t,x,exitPrem,now,log)
   if (x.reason === 'sl' && !t.additional) {
+    s.reentryAt=Math.floor((x.filledAt??now)/300000)*300000+300000
     s.slCount++
     if (time < c.afternoonSessionStart) s.slCountPreNoon++
     else s.slCountPostNoon++
     if (s.fallback && s.expiryDay) resetFallback(s,log)
     else if (s.fallback) { s.touchedLevel=null; selectLateLevel(s,log) }
-    else s.armed = s.zones.some(z => inside(z,x.price) || inside(z,s.spot))
     log('stop executed',{time,count:s.slCount})
   }
   s.profitBooked ||= pnl > 0
@@ -408,10 +416,5 @@ export function finish(s, now, pnl, exitPrem, log, onClosed) {
     s.reason = s.profitBooked ? 'Profit booked' : x.reason === 'sl' ? 'Afternoon SL limit' : x.reason
     log('trading terminated',{reason:s.reason})
     return
-  }
-  if (x.reason==='sl' && c.immediateReversalEnabled && !t.reversal && t.opening && !s.profitBooked &&
-      s.reversals < c.maxImmediateReversals && time < c.openingStrategyEndTime &&
-      clock(now) < c.openingStrategyEndTime && !blocked(s,clock(now))) {
-    return entry(s,t.type === 'CE' ? 'PE' : 'CE',s.spot,now,true)
   }
 }

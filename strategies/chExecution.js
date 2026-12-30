@@ -20,6 +20,7 @@ function externalSale(t,orders) {
       fills.reduce((n,o)=>n+(o.transaction_type==='BUY'?o.filled_quantity:0),0)!==t.bought ||
       sales.reduce((n,o)=>n+o.filled_quantity,0)!==t.bought) return
   return {at:Math.max(...sales.map(exchangeTime)),count:sales.length,
+    stop:sales.some(o=>o.order_id===t.kiteStopId && !!t.kiteStopId || ['SL','SL-M'].includes(o.order_type)),
     value:sales.reduce((v,o)=>v+o.average_price*o.filled_quantity,0)}
 }
 const conflict = 'Broker position or orders require review'
@@ -85,7 +86,7 @@ export function controller(s, io) {
   }
   function allowed(t) {
     const time = clock(now())
-    return windowAt(time).window && (!modern || !s.gap && allocation(s,time).remaining && (clock(t.at)<f7.reduce)===(time<f7.reduce)) &&
+    return !(now()<s.reentryAt) && windowAt(time).window && (!modern || !s.gap && allocation(s,time).remaining && (clock(t.at)<f7.reduce)===(time<f7.reduce)) &&
       (!t.additional || windowAt(time).extra) && io.enabled() && fresh() && !s.fault && !s.dayDone && dateIST(now()) === s.date &&
       time < cutoff() && time >= c.marketOpenTime &&
       t.opening === (time < c.openingStrategyEndTime) &&
@@ -116,7 +117,6 @@ export function controller(s, io) {
     t.version=1
     s.trade = t
     s.notice = null
-    if (t.reversal) { s.reversals++; log('immediate reversal',{type:t.type}) }
     log('entry signal',{type:t.type,spot:t.entrySpot,sl:t.initialSL,reason:t.entryReason})
     persist()
   }
@@ -168,7 +168,30 @@ export function controller(s, io) {
       if (before !== s.phase + String(s.fallback) + s.status) persist()
     }
   }
+  function activate() {
+    if (io.paper || s.trade || s.pending || s.dayDone || s.status!=='idle') return
+    const at=now()
+    s.autoAt=at
+    s.autoWaiting=true
+    s.openInside=false
+    s.touchedLevel=s.lateLevel=null
+    s.lateAmbiguous=s.armed=false
+    s.autoLow=s.autoHigh=null
+    if (s.g3?.active) s.zones=s.g3.zones
+    else if (s.fallback && modern) s.zones=s.frozenZones??s.zones
+    else if (!s.fallback) s.zones=[]
+    if (s.g3?.original && !s.tradeHistory.length) delete s.g3.evaluatedAt
+    if (s.bar && s.bar.at<at) s.bar.partial=true
+    if (fresh() && s.opening && !s.gap && !(at<s.reentryAt) && clock(at)<cutoff()) {
+      const lastTick=s.lastTick
+      const observeSpot=modern?rules.observe:observe
+      observeSpot(s,{at,price:s.spot,activation:true},log,false,io.occupied())
+      s.lastTick=lastTick
+    }
+    persist()
+  }
   function tick(t) {
+    if (!s.trade && t.at<s.autoAt) return
     if (!Number.isFinite(t.at) || !(t.price > 0) || now()-t.at > c.maxTickAgeMs || t.at-now() > 1000 || t.at < s.lastTick) return
     if (s.lastTick === t.at && t.price === s.spot) return
     if (clock(now()) >= c.squareOffTime) return heartbeat()
@@ -328,7 +351,7 @@ export function controller(s, io) {
         const sale=modern && !io.paper && !s.pending && (!s.exit || s.exit.reason==='manual') &&
           externalSale(t,orders)
         if (sale) {
-          s.exit={reason:'external close',at:sale.at,filledAt:sale.at,price:spotAt(sale.at)}
+          s.exit={reason:sale.stop?'sl':'external close',at:sale.at,filledAt:sale.at,price:spotAt(sale.at)}
           t.soldValue=sale.value
           t.filledOrders=(t.filledOrders??1)+sale.count
           t.confirmedQty=0
@@ -348,11 +371,10 @@ export function controller(s, io) {
       t.charges = io.charges?.(t.entryPremium,exitPrem,t.bought,t.filledOrders) ?? 0
       const pnl = Number((t.soldValue - t.entryPremium*t.bought - t.charges).toFixed(2))
       if (Number.isFinite(s.availableCapital)) s.availableCapital = Number((s.availableCapital+pnl).toFixed(2))
-      const reversal = finish(s,now(),pnl,exitPrem,log,modern?closed:null)
+      finish(s,now(),pnl,exitPrem,log,modern?closed:null)
       persist()
       io.release?.(t)
       io.closed(t,exitPrem)
-      if (reversal && allowed(reversal)) { start(reversal); return reconcile() }
       return
     }
     const same = outstanding.filter(o=>o.tradingsymbol===t.symbol)
@@ -546,5 +568,5 @@ export function controller(s, io) {
     if (reason) { requestExit(reason); return pump(true) }
     if (peak!==t.peakPremium) persist()
   }
-  return {premium,tick,heartbeat,manual,view,setHold}
+  return {premium,tick,heartbeat,manual,view,setHold,activate}
 }

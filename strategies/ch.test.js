@@ -38,19 +38,23 @@ test('2 opening PDL to PE',()=>{
   spot(s,'09:15',24900)
   assert.equal(spot(s,'09:16',24888).type,'PE')
 })
-test('3 confirmed opening SL reverses at new spot',()=>{
+test('3 opening SL blocks reversals until the next candle',()=>{
   const s=day()
   s.trade=signal(s)
   const t=stop(s,'09:17')
-  assert.equal(t.type,'PE')
-  assert.equal(t.initialSL,25032.509)
+  assert.equal(t,undefined)
+  assert.equal(spot(s,'09:19:59',24960),undefined)
+  assert.equal(s.armed,false)
   assert.equal(s.slCountPreNoon,1)
 })
 test('4 second SL cannot reverse',()=>{
   const s=day()
   s.trade=signal(s)
-  s.trade=stop(s,'09:17')
-  assert.equal(stop(s,'09:18'),undefined)
+  stop(s,'09:17')
+  spot(s,'09:20',25000)
+  s.trade=spot(s,'09:20:01',24960)
+  assert.equal(s.trade.type,'PE')
+  assert.equal(stop(s,'09:21'),undefined)
   assert.equal(s.slCount,2)
 })
 test('5 09:20 changes zone only',()=>{
@@ -112,11 +116,12 @@ test('15 fallback recalculates on SL',()=>{
   assert.equal(s.zones[0].level,25050)
   assert.equal(s.touchedLevel,null)
 })
-test('16 inside at SL qualifies for fresh crossing',()=>{
+test('16 inside at SL cannot arm a fresh crossing',()=>{
   const s=day()
   s.trade=signal(s,'09:30')
   stop(s,'09:31')
-  assert.equal(spot(s,'09:32',25031).type,'CE')
+  assert.equal(spot(s,'09:32',25031),undefined)
+  assert.equal(s.armed,false)
 })
 test('17 morning suspension',()=>{
   const s=day()
@@ -368,7 +373,7 @@ test('31 simultaneous SL, manual and clock',async()=>{
   await Promise.all([m.tick('15:15',24980),m.beat('15:15'),m.e.manual()])
   assert.equal(m.orders.length,2)
 })
-test('no reversal until confirmed flat, fresh strike after restart',async()=>{
+test('no reversal after confirmed flat across restart',async()=>{
   const m=await active()
   await m.tick('09:17',24990)
   await m.beat('09:17:01')
@@ -376,8 +381,8 @@ test('no reversal until confirmed flat, fresh strike after restart',async()=>{
   m.restart()
   m.fill(65,'COMPLETE',90)
   await m.beat('09:17:02')
-  assert.equal(m.orders.length,3)
-  assert.equal(m.orders.at(-1).tradingsymbol,'NIFTYPE')
+  assert.equal(m.orders.length,2)
+  assert.equal(m.s.reentryAt,at('09:20'))
   assert.equal(m.s.slCount,1)
 })
 test('failed position lookup never implies flat',async()=>{
@@ -649,7 +654,9 @@ test('fresh crossing required when stop is outside',()=>{
   stop(s,'09:32',25035)
   assert.equal(spot(s,'09:33',25050),undefined)
   assert.equal(spot(s,'09:34',25025),undefined)
-  assert.equal(spot(s,'09:35',25032).type,'CE')
+  assert.equal(spot(s,'09:35',25032),undefined)
+  spot(s,'09:35:01',25000)
+  assert.equal(spot(s,'09:35:02',25032).type,'CE')
 })
 test('first central level remains after cutoff even without a trade',()=>{
   const s=day()

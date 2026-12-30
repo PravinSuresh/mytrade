@@ -18,7 +18,7 @@ export const c6 = {
   early:0.15, late:0.13, reactionPercent:0.15, groupSize:6, confirmationSize:6,
   description:'C6-R3 identifies intermediate support and resistance levels from six consecutive five-minute NIFTY candles sharing a common price range during the previous trading session. A level qualifies when NIFTY subsequently rejects or rebounds by at least 0.15% within 30 minutes. Qualified levels become additional reference levels for the existing breakout strategy.'
 }
-export const registry = [f7,{...h,name:h.strategy,version:1,description:'Buys immediate spot breakouts with a fixed entry-based stop, one possible opening reversal and stepped premium locks.'},c6]
+export const registry = [f7,{...h,name:h.strategy,version:1,description:'Buys immediate spot breakouts with a fixed entry-based stop and stepped premium locks.'},c6]
 export const isC6 = s => s?.strategy===c6.strategy
 export const isF7 = s => s?.strategy === f7.strategy || isC6(s)
 export const started = s => !!(s.firstSignal || s.tradeHistory?.length || s.slCount || s.profitBooked)

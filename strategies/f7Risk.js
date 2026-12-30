@@ -135,6 +135,8 @@ export function closed(s,t,x,exitPrem,now,log) {
   }
   s.special=null
   if (stop) {
+    s.reentryAt=bucket(fill)+300000
+    s.armed=false
     s.slCount++
     if (time<c.noon) s.slCountPreNoon++
     else s.slCountPostNoon++

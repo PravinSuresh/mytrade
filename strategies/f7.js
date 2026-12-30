@@ -37,6 +37,7 @@ function choose(s,hits,price) {
     Math.abs(a.level-price)-Math.abs(b.level-price) || a.level-b.level)[0]
 }
 function select(s,ref,time,log,at) {
+  if (s.fallback && s.zones.length===2) s.frozenZones=s.zones
   if (isC6(s)) ref={...ref,strategy:s.strategy,activatedAt:at,type:ref.type??ref.name}
   if (s.g3?.active) log('G3 first zone entered',{at,type:ref.type,level:ref.level,selection:'Nearest eligible zone, high first on tie'})
   s.touchedLevel=ref
@@ -89,7 +90,7 @@ function candle(s,at,price) {
 
 export function observe(s,tick,log,allow,occupied=false) {
   const {at,price,open}=tick,time=clock(at)
-  if (dateIST(at)!==s.date || time<c.marketOpenTime || at<s.lastTick || at===s.lastTick && price===s.spot) return
+  if (dateIST(at)!==s.date || time<c.marketOpenTime || at<s.lastTick || !tick.activation && at===s.lastTick && price===s.spot) return
   const missing=tick.live && (s.lastTick?at-s.lastTick>h.maxTickAgeMs:time>c.marketOpenTime)
   if (!s.opening && open>0 && s.levels.length) {
     s.open=s.high=s.low=s.spot=open
@@ -100,12 +101,12 @@ export function observe(s,tick,log,allow,occupied=false) {
       s.eligible=s.eligible.map(l=>({...l,strategy:s.strategy}))
     }
     const ref=choose(s,s.eligible.filter(l=>inside(zone(l,c.marketOpenTime),open)),open)
-    if (ref) {
+    if (ref && !s.autoAt) {
       s.openInside=true
       select(s,ref,time,log,Date.parse(s.date+'T09:15:00+05:30'))
     }
   }
-  const prev=s.spot??price
+  const prev=s.autoWaiting?price:s.spot??price
   if ((missing || tick.backup) && s.opening) {
     s.recoverAfter=Math.floor(at/60000)*60000+60000
     s.gap=true
@@ -139,10 +140,22 @@ export function observe(s,tick,log,allow,occupied=false) {
   advance(s,time,log,occupied)
   s.high=Math.max(s.high,price,tick.high||price)
   s.low=Math.min(s.low,price,tick.low||price)
-  if (t || s.dayDone || s.fault || time>=c.cutoff) return
+  if (t || s.dayDone || s.fault || time>=c.cutoff || at<s.reentryAt || s.autoAt && tick.backup) return
+  const baseline=s.autoWaiting
+  s.autoWaiting=false
   const hadLevel=!!s.touchedLevel
   if (!hadLevel) {
     const zoneEntry=s.fallback || s.g3?.active
+    if (s.autoAt) {
+      const candidates=zoneEntry?s.zones:s.eligible.map(l=>zone(l,time))
+      const ref=nearest(candidates.filter(z=>inside(z,price)),price)
+      if (ref) {
+        select(s,ref,time,log,at)
+        if (baseline) s.openInside=true
+        return
+      }
+      if (baseline || zoneEntry) return
+    }
     const hit=zoneEntry?s.zones.filter(z=>inside(z,price)):
       s.eligible.filter(l=>Math.min(prev,price)<=l.level && Math.max(prev,price)>=l.level)
     const ref=choose(s,hit,zoneEntry?price:prev)
@@ -160,7 +173,7 @@ export function observe(s,tick,log,allow,occupied=false) {
   let type
   const reentry=s.slCount || s.manualReentry
   if (!reentry && time>=c.reduce) {
-    if (!hadLevel || !bar || clock(bar.at)<(s.g3?.active?c.noon:c.reduce)) return
+    if (!hadLevel || !bar || bar.at<s.autoAt || clock(bar.at)<(s.g3?.active?c.noon:c.reduce)) return
     if (bar.close>z.upper && bar.close>bar.open) type='CE'
     if (bar.close<z.lower && bar.close<bar.open) type='PE'
   } else {
@@ -214,7 +227,7 @@ export function recover(s,bars,until,log,occupied=false) {
       s.zones=frozenZones(s,high,low,time)
     }
     const g3=s.g3?.active
-    if (!s.touchedLevel && (!s.fallback || time>=c.noon) && (!g3 || time>=c.noon && time<c.cutoff)) {
+    if (at>=(s.autoAt??0) && at>=(s.reentryAt??0) && !s.touchedLevel && (!s.fallback || time>=c.noon) && (!g3 || time>=c.noon && time<c.cutoff)) {
       const hits=s.fallback || g3?s.zones.filter(z=>l<=z.upper && h>=z.lower):s.eligible.filter(r=>l<=r.level && h>=r.level)
       if (hits.length>1 && !g3 && !(isC6(s) && s.opening==='Normal' && !s.fallback)) return false
       if (hits.length) select(s,choose(s,hits,g3?o:i?bars[i-1][4]:o),until,log,at)

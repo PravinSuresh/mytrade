@@ -5039,7 +5039,7 @@ function makeCH(s,paper,saveOverride) {
         const equity = (await kiteGet('/user/margins',signal)).data?.equity
         s.sizingMargin = availableMargin(equity)
         s.availableCapital = equity?.net ?? null
-        Object.assign(t,s.chartManual ? chartLots(equity,s.sizingMargin,price,t.lotSize,s.expiryDay,ch.maxLots)
+        Object.assign(t,s.chartManual ? chartLots(equity,s.sizingMargin,price,t.lotSize,ch.maxLots)
           : planLivePurchase(equity,price,t.lotSize,ch.maxLots*t.lotSize,s.sizingMargin))
       }
       return price
@@ -5233,7 +5233,7 @@ function ensureCH(date) {
     .finally(()=>{loadingLevels=null})
 }
 
-import {breakout,chartLots,morningRange,manualZone,expiredLevels} from './strategies/chartSemi.js'
+import {SEMI_STOP_LIMIT,chartReferences as semiReferences,breakout,chartLots,morningRange,manualZone,expiredLevels} from './strategies/chartSemi.js'
 const chartFile=path.join(__dirname,'chart_position.json')
 let chartState=null, chartEngine=null, chartTick=null
 function saveChart() {
@@ -5295,6 +5295,7 @@ app.post('/api/live/chart-order',async(req,res)=>{
       if (!chartTick || !liveFeed.isConnected() || now-chartTick.at>ch.maxTickAgeMs ||
           dateIST(chartTick.at)!==date || clock(now)<ch.marketOpenTime || clock(now)>=ch.squareOffTime)
         return reject('Fresh market prices required before square-off')
+      if (chartMode(date,owner).profitBooked) return reject('Profit booked. Chart trading finished for today.')
       await startChart(date,owner,type)
       if (!chartState.trade) return reject(chartState.notice || 'Entry cancelled')
     } else {
@@ -5338,17 +5339,23 @@ function startChart(date,owner,type,signal=null) {
   return chartEngine.heartbeat()
 }
 function watchSemi(date,tick) {
-  const mode=chartState?.semi
-  if (!mode || mode.date!==date || mode.owner!==loadSession()?.user_id ||
+  const owner=loadSession()?.user_id
+  const mode=chartMode(date,owner)
+  if (!owner || mode.profitBooked ||
       _pdhlLiveState.enabled || _tmState.trade || _tmState.pending || _tmState.invalid || otherBusy() ||
       !liveFeed.isConnected() || dateIST(tick.at)!==date || Date.now()-tick.at>ch.maxTickAgeMs ||
       clock(tick.at)<ch.marketOpenTime || clock(Date.now())>=ch.squareOffTime) {
     previousSemi=null
     return
   }
-  const open=tick.open || _tmState.open
-  const gap=open>0 && (open>_tmState.pdh || open<_tmState.pdl)
-  const after=mode.enabled && mode.stops<2 && gap && clock(tick.at)>='11:00'
+  // Manual zone tracking starts on the first eligible tick, even without saved prices.
+  if (mode!==chartState?.semi) {
+    chartState??={owner,date}
+    chartState.semi=mode
+    previousSemi=null
+  }
+  const {gap,prices}=semiReferences(_tmState,tick.open || _tmState.open)
+  const after=mode.enabled && mode.stops<SEMI_STOP_LIMIT && gap && clock(tick.at)>='11:00'
   // Keep the 11:00 crossing eligible while Kite publishes the final minute.
   // Never replay a move from before activation or across a feed outage.
   if (!previousSemi || tick.at-previousSemi.at>ch.maxTickAgeMs) rangeStart=null
@@ -5368,7 +5375,7 @@ function watchSemi(date,tick) {
   previousSemi=tick
   const zone=mode.zone
   const initial=rangeStart!==null && tick.at-rangeStart<=ch.maxTickAgeMs
-  const signal=breakout(mode,prev,tick.price,gap?_tmState.levels.map(l=>l.level):[],after?mode.range:null,initial)
+  const signal=breakout(mode,prev,tick.price,prices,after?mode.range:null,initial)
   if (mode.range) rangeStart=null
   if (signal) return startChart(date,mode.owner,signal.type,signal)
   if (zone!==mode.zone) saveChart()
@@ -5388,7 +5395,7 @@ function driveCH(tick,token=getAccessToken()) {
   }
   ensureCH(date)
   try { manualDay(date) } catch { auditCH('manual state unreadable') }
-  if (!wasTrading && tick && tick===chartTick && chartState?.semi) {
+  if (!wasTrading && tick && tick===chartTick) {
     try { watchSemi(date,tick)?.catch(()=>auditCH('SEMI entry error')) }
     catch { auditCH('SEMI worker error') }
   }
@@ -5441,6 +5448,10 @@ liveFeed.onSpot(tick=>{
   for (const send of chartClients) send(message,token)
 })
 liveFeed.onOption((token,price)=>{
+  if (chartState?.trade?.expiry && chartState.trade.token===token && chartState.owner===loadSession()?.user_id) {
+    try { chartEngine.premium(price)?.catch(()=>auditCH('chart premium worker error')) }
+    catch { auditCH('chart premium state error') }
+  }
   for (const [state,engine] of [[_tmState,liveCH],[_tmPaperState,paperCH]]) {
     if (engine && !state.invalid && state.trade?.token===token) {
       try { engine.premium(price)?.catch(()=>auditCH('premium worker error')) }
@@ -8228,7 +8239,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
       controls,
       chartPosition:chartPosition(),semi:chartMode(today),
       chartNotice:chartState?.date===today && !chartState.trade ? chartState.notice : null,
-      chartReady:!otherBusy() && !_tmState.trade && !_tmState.pending && !_tmState.invalid &&
+      chartReady:!chartMode(today).profitBooked && !otherBusy() && !_tmState.trade && !_tmState.pending && !_tmState.invalid &&
         posR.value?.data?.net?.every(p=>p.quantity===0) &&
         ordR.value?.data?.every(o=>['COMPLETE','REJECTED','CANCELLED'].includes(o.status)),
       connected: true, today, pdh, pdl, pdhDate,

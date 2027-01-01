@@ -624,10 +624,12 @@ export function ChartOrders({account,saving,toggle,update,live=true,liveErr}) {
     </div>
     {manual && <div className="chart-orders__trade">
       <b>{manual.symbol || 'ATM '+manual.type}</b> · {manual.product} · Filled {manual.confirmedQty}/{manual.qty??'—'}
-      {' · Spot '}{fmtLevel(manual.entrySpot)} · SL {fmtLevel(manual.slLevel)} · Target {fmtLevel(manual.targetLevel)}
+      {' · Spot '}{fmtLevel(manual.entrySpot)} · SL {fmtLevel(manual.slLevel)} · {manual.expiry?(manual.spotLocked?'50 pt lock active':'Lock trigger '+fmtLevel(manual.targetLevel)):'Target '+fmtLevel(manual.targetLevel)}
+      {manual.premiumFloor>0 && <> · Premium floor ₹{fmtLevel(manual.premiumFloor)} (+{manual.lockedPct}%)</>}
       {manual.revision>0 && !saving && ' · Levels saved'}
     </div>}
     {live && account?.connected && <div className="chart-dock">
+      {account.semi?.profitBooked && <span>Profit booked · Chart trading finished for today</span>}
       {(liveErr || manual?.error || account.chartNotice) && <span role="alert">{liveErr || manual?.error || account.chartNotice}</span>}
       {manual ? <button disabled={locked || !manual.confirmedQty || (manual.status!=='active' && !manual.error)}
         onClick={()=>update('chart-order',{action:'sell',at:manual.at})}>

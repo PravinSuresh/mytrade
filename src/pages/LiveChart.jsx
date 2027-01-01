@@ -1,6 +1,7 @@
 import {useEffect,useMemo,useRef,useState} from 'react'
 import {createChart,ColorType,LineStyle} from 'lightweight-charts'
 import {dateIST,clock} from '../../strategies/ch.js'
+import {SEMI_STOP_LIMIT} from '../../strategies/chartSemi.js'
 import {isC6} from '../../strategies/targetRegistry.js'
 import {asCandle,candleTime,chartSession,levelColor,levelSession,submitChartLevels} from '../liveChart.js'
 
@@ -76,8 +77,8 @@ function LevelForm({account,saving,update,session,preview}) {
     submitChartLevels(session,levels,preview,update)
   }}>
     <strong>NIFTY levels · {local?mode.levels.length+' marked on this chart only':mode.levels.length+' saved for '+mode.date}</strong>
-    {!local && <span>SEMI MANUAL · {mode.stops}/2 stops
-      {mode.stops>=2?' · Entries paused':mode.zone?' · Zone '+mode.zone.low+' – '+mode.zone.high:''}
+    {!local && <span>SEMI MANUAL · {mode.stops}/{SEMI_STOP_LIMIT} stops
+      {mode.stops>=SEMI_STOP_LIMIT?' · Entries paused':mode.zone?' · Zone '+mode.zone.low+' – '+mode.zone.high:''}
       {mode.range && ' · Morning range '+mode.range.low+' – '+mode.range.high}</span>}
     {[0,1,2,3].map(i=><input key={i} name="price" type="number" inputMode="decimal" step="0.01"
       min="30.01" aria-label={'NIFTY level '+(i+1)} placeholder={'Level '+(i+1)} defaultValue={mode.levels[i]??''}/>)}
@@ -359,7 +360,7 @@ export default function LiveChart({account,saving,update}) {
       <div className="spot-chart__canvas" ref={container}/>
       {manual?.confirmedQty>0 && <div key={manual.at+'-'+manual.revision}>
         <PriceHandle field="slLevel" api={api} trade={manual} update={update} disabled={disabled}/>
-        <PriceHandle field="targetLevel" api={api} trade={manual} update={update} disabled={disabled}/>
+        {!manual.expiry && <PriceHandle field="targetLevel" api={api} trade={manual} update={update} disabled={disabled}/>}
       </div>}
     </div>
     <LevelForm account={display} session={period} {...{saving,update,preview}}/>

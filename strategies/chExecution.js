@@ -1,6 +1,7 @@
 import {entryCutoff, rangeFault, recoverRange, targetModeConfig as c, clock, dateIST, advance, blocked, observe, finish, protect, windowInfo, calculateLots, protectPremium} from './ch.js'
 
 import {isF7,isSR9,f7} from './targetRegistry.js'
+import {chartPremium} from './chartSemi.js'
 import {gapDay,restoreHour} from './g3.js'
 import * as rules from './f7.js'
 import {premium as lock,allocation,eligibleLots,simulationLots,closed} from './f7Risk.js'
@@ -251,8 +252,16 @@ export function controller(s, io) {
       const trade=s.trade
       if (!trade || s.exit || !(trade.confirmedQty || s.pending)) return
       const sign=trade.type==='CE'?1:-1
-      if ((t.price-trade.slLevel)*sign<=0) requestExit('sl',t.at,t.price)
-      else if ((t.price-trade.targetLevel)*sign>=0) requestExit('target',t.at,t.price)
+      if ((t.price-trade.slLevel)*sign<=0) requestExit(trade.spotLocked?'lock_profit':'sl',t.at,t.price)
+      else if (trade.expiry) {
+        if (!trade.spotLocked && (t.price-trade.entrySpot)*sign>=120) {
+          const floor=+(trade.entrySpot+sign*50).toFixed(2)
+          if ((floor-trade.slLevel)*sign>0) trade.slLevel=floor
+          trade.spotLocked=true
+          trade.revision++
+          persist()
+        }
+      } else if ((t.price-trade.targetLevel)*sign>=0) requestExit('target',t.at,t.price)
       if (s.exit) return pump(true)
       return
     }
@@ -296,12 +305,11 @@ export function controller(s, io) {
       t.entrySpot=s.spot
       const setup=t.breakout ?? t.manualZone
       if (setup && (s.spot-setup.boundary)*sign<=0) return drop('Breakout reversed before submission')
+      t.targetLevel=Number((s.spot+sign*120).toFixed(2))
       if (setup?.level!=null) {
         t.slLevel=t.initialSL=Number((setup.level-sign*10).toFixed(2))
-        t.targetLevel=Number((s.spot+sign*80).toFixed(2))
       } else {
-        t.slLevel=t.initialSL=setup ? (sign===1?setup.low:setup.high) : Number((s.spot-sign*50).toFixed(2))
-        t.targetLevel=Number((s.spot+sign*(setup?60:100)).toFixed(2))
+        t.slLevel=t.initialSL=Number((s.spot-sign*40).toFixed(2))
       }
     }
     if (side==='BUY' && !t.confirmedQty && isSR9(s)) {
@@ -392,7 +400,7 @@ export function controller(s, io) {
       if (p.side === 'BUY') {
         if (!net) return drop('Entry rejected or cancelled')
         t.orderId=o.order_id
-        if (modern && n) {
+        if ((modern || s.chartManual) && n) {
           const stamp=exchangeTime(o)
           const fillTime=Number.isFinite(stamp)?stamp:io.paper?p.at:now()
           if (!t.confirmedQty) {
@@ -419,7 +427,7 @@ export function controller(s, io) {
           }
         }
         t.bought = net
-        if (modern && t.confirmedQty) {
+        if ((modern || s.chartManual && t.expiry) && t.confirmedQty) {
           // A later batch changes average cost, not the start of the trade.
           t.peakPremium=Math.max(t.peakPremium??0,t.entryPremium)
           if (t.lockedPct) t.premiumFloor=Math.max(t.premiumFloor??0,
@@ -452,7 +460,7 @@ export function controller(s, io) {
     if (net !== t.confirmedQty) {
       if (!matching.length && t.confirmedQty) return fail('Missing broker position. Check broker')
       if (!net && t.confirmedQty && !outstanding.some(o=>o.tradingsymbol===t.symbol)) {
-        const sale=modern && !io.paper && !s.pending && (!s.exit || s.exit.reason==='manual') &&
+        const sale=(modern || s.chartManual) && !io.paper && !s.pending && (!s.exit || s.exit.reason==='manual') &&
           externalSale(t,orders)
         if (sale) {
           s.exit={reason:sale.stop?'sl':'external close',at:sale.at,filledAt:sale.at,price:spotAt(sale.at)}
@@ -475,6 +483,7 @@ export function controller(s, io) {
       t.charges = io.charges?.(t.entryPremium,exitPrem,t.bought,t.filledOrders) ?? 0
       const pnl = Number((t.soldValue - t.entryPremium*t.bought - t.charges).toFixed(2))
       if (Number.isFinite(s.availableCapital)) s.availableCapital = Number((s.availableCapital+pnl).toFixed(2))
+      if (s.chartManual && pnl>0) s.semi.profitBooked=true
       if (t.breakout && s.exit?.reason==='sl') s.semi.stops++
       finish(s,now(),pnl,exitPrem,log,modern?closed:null)
       persist()
@@ -533,6 +542,8 @@ export function controller(s, io) {
       if (s.fault === 'Kite stop cancellation unconfirmed. Check broker') s.fault = null
       persist()
     }
+    if (s.chartManual && t.expiry && !s.exit && net>0)
+      checkChartPremium(t,io.premium?.(t) ?? matching[0]?.last_price)
     if (!t.held && !t.manualPosition && !s.exit && net > 0 && (modern || net === t.qty)) {
       const price = io.premium?.(t) ?? matching[0]?.last_price
       const peak = t.peakPremium
@@ -665,9 +676,21 @@ export function controller(s, io) {
     try { await pump(true); return cmd.applied }
     finally { holdCommand = null }
   }
+  function checkChartPremium(t,price) {
+    const floor=t.premiumFloor
+    const reason=chartPremium(t,price)
+    if (reason) requestExit(reason)
+    else if (floor!==t.premiumFloor) persist()
+  }
   function premium(price) {
     const t=s.trade
-    if (!t?.confirmedQty || s.exit || t.held || t.manualPosition) return
+    if (!t?.confirmedQty || s.exit || t.held) return
+    if (s.chartManual) {
+      checkChartPremium(t,price)
+      if (s.exit) return pump(true)
+      return
+    }
+    if (t.manualPosition) return
     const peak=t.peakPremium
     const reason=watchPremium(t,price,log)
     if (reason) { requestExit(reason); return pump(true) }
@@ -698,6 +721,8 @@ export function controller(s, io) {
     const t=s.trade
     if (!s.chartManual || !t || t.at!==at || t.revision!==revision || s.status!=='active' ||
         s.pending || s.exit || !fresh() || !Number.isFinite(value) || value<=0) return false
+    if (t.expiry && key==='targetLevel') return false
+    if (t.spotLocked && (value-t.entrySpot)*(t.type==='CE'?1:-1)<50) return false
     const distance=(value-s.spot)*(t.type==='CE'?1:-1)
     if (!(key==='slLevel' ? distance<=-10 : key==='targetLevel' && distance>0)) return false
     const previous=t[key]

@@ -1,4 +1,6 @@
 export const SEMI_STOP_LIMIT=3
+export const chartEntryOpen=time=>time>='09:15' && time<'14:00'
+export const chartSquareOff='15:25'
 
 export function expiredLevels(mode,date,time) {
   if (!mode || (mode.date===date && time<'15:30') || (!mode.levels.length && !mode.zone)) return null
@@ -13,6 +15,25 @@ export function chartLots(equity,available,price,lotSize,cap) {
   const desired=available<=75000 ? 1 : 2+Math.floor((available-75000)/30000)
   const lots=Math.min(cap,Math.floor(funds/cost),desired)
   return {lots,qty:lots*lotSize}
+}
+
+export const chartInterval=5*60*1000
+
+// Use exchange candle starts and require uninterrupted, completed five-minute bars.
+export function chartBreakeven(trade,bars,end) {
+  const first=Math.ceil(trade.filledAt/chartInterval)*chartInterval
+  let previous=null, count=0
+  for (const [stamp,open,high,low,close] of bars) {
+    const start=Date.parse(stamp)
+    if (!(start>=first && start%chartInterval===0 && start+chartInterval<=end)) continue
+    const valid=[open,high,low,close].every(x=>Number.isFinite(x) && x>0) &&
+      low<=Math.min(open,close) && high>=Math.max(open,close)
+    const clear=trade.type==='CE'?low>trade.entrySpot:high<trade.entrySpot
+    if (!valid || !clear || start!==previous+chartInterval) count=0
+    previous=start
+    if (valid && clear && ++count===3) return true
+  }
+  return false
 }
 
 export function morningRange(date,bars) {

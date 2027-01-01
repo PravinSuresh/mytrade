@@ -4,6 +4,8 @@ Reviewed 1 January 2027 against the local workspace. Deployment and broker activ
 
 ## SEMI MANUAL
 
+Manual and SEMI MANUAL chart entries run from 09:15 inclusive to 14:00 exclusive IST, including expiry. At 14:00 cancel remaining buy quantities and keep managing confirmed fills. Request square-off at 15:25 IST. Until then a non-expiry trade exits at its 120-point target or the latest saved dragged target in its place. Existing SL, breakeven, expiry locks and SELL remain active throughout.
+
 From 15:30 IST until midnight, Submit and CLEAR affect only temporary marks in the open chart. No level request is sent. Refreshing or leaving the chart discards the marks. They never become live trading levels.
 
 CLEAR removes submitted levels and the armed zone from server memory and chart_position.json. The server also clears them at 15:30 IST daily and on restart if overdue. New levels can be saved again after midnight IST. Clearing preserves open positions, SL, target, mode and stop count. PDH and PDL remain eligible after CLEAR. Gap-day historical levels and the morning range remain independent.
@@ -15,6 +17,8 @@ For both manual and SEMI MANUAL level breakouts, CE starts with SL 10 points bel
 Manual and SEMI MANUAL always include PDH and PDL once daily data is available, even with no submitted prices. They use the same zone, SL, target and expiry locks and do not consume the four custom slots. Only on an open outside PDH/PDL do additional historical levels qualify. On those days from 11:00, a direct break of the complete 09:15–10:59 range competes with the zone breakout. Three confirmed SEMI MANUAL stop exits block additional semi entries that day. Manual chart orders and the separate AUTO strategy retain independent controls.
 
 Manual and SEMI MANUAL chart buys recalculate ATM lots from available margin before every entry, including expiry days. Use one lot through INR 75,000, two above INR 75,000, three from INR 1,05,000 and one more per additional INR 30,000. Crossing a tier downward reduces the next order accordingly. Limit lots to the cap and what available margin and net funds cover at the protected limit price. Skip the order if one lot is unaffordable. SELL and drag controls apply to both.
+
+For all Manual and SEMI MANUAL entries, move the SL to the recorded NIFTY entry spot after three consecutive completed five-minute candles entirely on the favourable side. Count only candles starting at or after the first confirmed fill. CE requires each low strictly above entry and PE each high strictly below. A touch, crossing or missing candle breaks the sequence. Preserve tighter stops, prevent dragging past breakeven into loss and retain expiry locks. Spot breakeven does not guarantee option P&L.
 
 A confirmed gross profit ends both Manual and SEMI MANUAL chart entries for that account for the IST day. Clearing levels or switching modes preserves the block.
 

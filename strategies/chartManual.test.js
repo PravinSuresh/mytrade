@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {newDay} from './ch.js'
 import {controller} from './chExecution.js'
 
-import {chartReferences,breakout,chartLots,morningRange,manualZone,expiredLevels} from './chartSemi.js'
+import {chartEntryOpen,chartBreakeven,chartReferences,breakout,chartLots,morningRange,manualZone,expiredLevels} from './chartSemi.js'
 
 test('default PDH and PDL zones work without submitted prices for every opening',()=>{
   const daily={pdh:25100,pdl:24900,levels:[{level:25100},{level:24700}]}
@@ -23,6 +23,69 @@ test('default PDH and PDL zones work without submitted prices for every opening'
       assert.equal((signal??manualZone(mode.zone,type,edge+sign)).boundary,edge)
     }
   }
+})
+
+for (const type of ['CE','PE']) test(type+' requires three whole favourable candles after fill',async()=>{
+  const date='2027-01-04', sign=type==='CE'?1:-1
+  const start=Date.parse(date+'T10:00:00+05:30'), step=300000
+  const trade={type,entrySpot:25000,filledAt:start+1000,confirmedQty:65,revision:0,
+    slLevel:25000-sign*40,targetLevel:25000+sign*120,at:start}
+  const bar=i=>{
+    const p=25000+sign*10
+    return [new Date(start+i*step).toISOString(),p,p+5,p-5,p]
+  }
+  const bars=[0,1,2,3,4,5].map(bar)
+  assert.equal(chartBreakeven(trade,bars,start+4*step-1),false)
+  assert.equal(chartBreakeven(trade,bars,start+4*step),true)
+  assert.equal(chartBreakeven(trade,[bar(1),bar(3),bar(4)],start+5*step),false)
+  bars[2][type==='CE'?3:2]=25000
+  assert.equal(chartBreakeven(trade,bars,start+5*step),false)
+  assert.equal(chartBreakeven(trade,bars,start+6*step),true)
+  for (const semi of [false,true]) {
+    let saved,now=start+5*step
+    const t={...trade,breakout:semi?{level:24960}:null}
+    if (semi) t.slLevel=25000+sign*5
+    const state={...newDay(date),chartManual:true,trade:t,status:'active',lastTick:start}
+    const io={now:()=>now,log:()=>{},connected:()=>true,chartBars:async()=>bars,save:s=>{saved=structuredClone(s)}}
+    const engine=controller(state,io)
+    await engine.tick({at:now,price:25000+sign*30})
+    assert.ok(!t.breakeven)
+    now+=step
+    await engine.tick({at:now,price:25000+sign*30})
+    assert.equal(saved.trade.slLevel,semi?25000+sign*5:25000)
+    assert.equal(saved.trade.breakeven,true)
+    assert.equal(t.revision,1)
+    assert.equal(engine.changeLevel(t.at,1,'slLevel',25000-sign*10),false)
+  }
+})
+
+test('chart entry window includes open and excludes 14:00',()=>{
+  assert.equal(chartEntryOpen('09:14'),false)
+  assert.equal(chartEntryOpen('09:15'),true)
+  assert.equal(chartEntryOpen('13:59'),true)
+  assert.equal(chartEntryOpen('14:00'),false)
+})
+
+test('14:00 cancels a pending chart buy and retains its filled lots',async()=>{
+  const date='2027-01-04'
+  let now=Date.parse(date+'T14:00:00+05:30'), cancellations=0
+  const position={tradingsymbol:'NIFTYCE',product:'MIS',quantity:65}
+  const order={...position,quantity:130,filled_quantity:65,average_price:100,
+    order_id:'buy',transaction_type:'BUY',status:'OPEN'}
+  const state={...newDay(date),chartManual:true,status:'pending_fill',
+    trade:{symbol:position.tradingsymbol,product:position.product,qty:130,lotSize:65,confirmedQty:0},
+    pending:{id:'buy',side:'BUY',qty:130,at:now-100}}
+  const engine=controller(state,{now:()=>now,log:()=>{},save:()=>{},enabled:()=>true,
+    snapshot:()=>({positions:[position],orders:[order]}),cancel:()=>{cancellations++}})
+  await engine.heartbeat()
+  assert.equal(cancellations,1)
+  order.status='CANCELLED'
+  now+=1100
+  await engine.heartbeat()
+  assert.equal(state.status,'active')
+  assert.equal(state.trade.qty,65)
+  assert.equal(state.trade.confirmedQty,65)
+  assert.ok(!state.exit)
 })
 
 test('daily cleanup clears saved levels and zone at 15:30 IST or overdue restart',()=>{
@@ -94,12 +157,12 @@ test('chart tiers respect net funds, protected price and lot cap',()=>{
   assert.equal(chartLots({net:3000000},3000000,100,65,80).lots,80)
 })
 
-for (const kind of ['semi','manual zone','chart','range']) for (const type of ['CE','PE']) for (const reason of ['sl','target','spot lock','premium lock']) {
+for (const kind of ['semi','manual zone','chart','range']) for (const type of ['CE','PE']) for (const reason of ['sl','target','spot lock','premium lock','eod','default target']) {
   test(kind+' '+type+' restores '+reason+' and exits once',async()=>{
     const expiry=reason.endsWith('lock')
     const semi=kind==='semi' || kind==='range'
     const date='2026-12-30', sign=type==='CE'?1:-1
-    let now=Date.parse(date+'T14:20:00+05:30'), saved, quantity=0
+    let now=Date.parse(date+'T13:59:50+05:30'), saved, quantity=0
     const symbol='NIFTY123'+type
     const orders=[]
     const io={
@@ -137,6 +200,24 @@ for (const kind of ['semi','manual zone','chart','range']) for (const type of ['
     const t=state.trade
     assert.equal(t.slLevel,25000-sign*(kind==='range' || kind==='chart'?40:47))
     assert.equal(t.targetLevel,25000+sign*120)
+    now=Date.parse(date+'T15:15:00+05:30')
+    await engine.heartbeat()
+    assert.ok(!state.exit)
+    if (reason==='eod' || reason==='default target') {
+      now=Date.parse(date+'T15:24:59+05:30')
+      await engine.tick({at:now,price:25000+sign*119})
+      assert.ok(!state.exit)
+      if (reason==='eod') {
+        now+=1000
+        await engine.heartbeat()
+        assert.equal(state.exit.reason,'eod')
+      } else {
+        await engine.tick({at:now,price:25000+sign*120})
+        assert.equal(state.exit.reason,'target')
+      }
+      assert.deepEqual(orders.map(o=>o.transaction_type),['BUY','SELL'])
+      return
+    }
     if (expiry) {
       engine.tick({at:now,price:25000+sign*119})
       assert.ok(!t.spotLocked)

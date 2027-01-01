@@ -4967,6 +4967,11 @@ function makeCH(s,paper,saveOverride) {
   return controller(s,{
     now:Date.now, log, enabled, connected:liveFeed.isConnected, requireCoverage:true,
     morningBars:saveOverride ? null : morningBars,
+    async chartBars(date,until) {
+      const result=await kiteGet('/instruments/historical/'+NIFTY_INDEX_TOKEN+'/5minute?from='+date+
+        '%2009:15:00&to='+date+'%20'+clock(until)+':00',AbortSignal.timeout(10000))
+      return result.data?.candles
+    },
     unavailable:()=>!paper && !isF7(s) && _pdhlLiveState.enabled && _weeklyState.weekStartDate !== getWednesdayIST(s.date)
       ? 'Weekly sizing unavailable' : null,
     occupied:() => !paper && (otherBusy(!!s.chartManual) || !!(s.chartManual && (_tmState.trade || _tmState.pending))), freeze:OPT_FREEZE,
@@ -5233,7 +5238,7 @@ function ensureCH(date) {
     .finally(()=>{loadingLevels=null})
 }
 
-import {SEMI_STOP_LIMIT,chartReferences as semiReferences,breakout,chartLots,morningRange,manualZone,expiredLevels} from './strategies/chartSemi.js'
+import {SEMI_STOP_LIMIT,chartEntryOpen,chartReferences as semiReferences,breakout,chartLots,morningRange,manualZone,expiredLevels} from './strategies/chartSemi.js'
 const chartFile=path.join(__dirname,'chart_position.json')
 let chartState=null, chartEngine=null, chartTick=null
 function saveChart() {
@@ -5292,8 +5297,9 @@ app.post('/api/live/chart-order',async(req,res)=>{
       manualDay(date)
       if (!['CE','PE'].includes(type) || _pdhlLiveState.enabled || _tmState.trade || _tmState.pending ||
           _tmState.invalid || otherBusy()) return reject('Turn AUTO off and verify positions before buying')
+      if (!chartEntryOpen(clock(now))) return reject('Chart entries open from 09:15 until 14:00 IST')
       if (!chartTick || !liveFeed.isConnected() || now-chartTick.at>ch.maxTickAgeMs ||
-          dateIST(chartTick.at)!==date || clock(now)<ch.marketOpenTime || clock(now)>=ch.squareOffTime)
+          dateIST(chartTick.at)!==date || !chartEntryOpen(clock(chartTick.at)))
         return reject('Fresh market prices required before square-off')
       if (chartMode(date,owner).profitBooked) return reject('Profit booked. Chart trading finished for today.')
       await startChart(date,owner,type)
@@ -5344,7 +5350,7 @@ function watchSemi(date,tick) {
   if (!owner || mode.profitBooked ||
       _pdhlLiveState.enabled || _tmState.trade || _tmState.pending || _tmState.invalid || otherBusy() ||
       !liveFeed.isConnected() || dateIST(tick.at)!==date || Date.now()-tick.at>ch.maxTickAgeMs ||
-      clock(tick.at)<ch.marketOpenTime || clock(Date.now())>=ch.squareOffTime) {
+      !chartEntryOpen(clock(tick.at)) || !chartEntryOpen(clock(Date.now()))) {
     previousSemi=null
     return
   }
@@ -8239,7 +8245,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
       controls,
       chartPosition:chartPosition(),semi:chartMode(today),
       chartNotice:chartState?.date===today && !chartState.trade ? chartState.notice : null,
-      chartReady:!chartMode(today).profitBooked && !otherBusy() && !_tmState.trade && !_tmState.pending && !_tmState.invalid &&
+      chartReady:chartEntryOpen(clock(Date.now())) && !chartMode(today).profitBooked && !otherBusy() && !_tmState.trade && !_tmState.pending && !_tmState.invalid &&
         posR.value?.data?.net?.every(p=>p.quantity===0) &&
         ordR.value?.data?.every(o=>['COMPLETE','REJECTED','CANCELLED'].includes(o.status)),
       connected: true, today, pdh, pdl, pdhDate,

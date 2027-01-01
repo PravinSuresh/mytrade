@@ -1,7 +1,7 @@
 import {entryCutoff, rangeFault, recoverRange, targetModeConfig as c, clock, dateIST, advance, blocked, observe, finish, protect, windowInfo, calculateLots, protectPremium} from './ch.js'
 
 import {isF7,isSR9,f7} from './targetRegistry.js'
-import {chartPremium} from './chartSemi.js'
+import {chartEntryOpen,chartSquareOff,chartPremium,chartBreakeven,chartInterval} from './chartSemi.js'
 import {gapDay,restoreHour} from './g3.js'
 import * as rules from './f7.js'
 import {premium as lock,allocation,eligibleLots,simulationLots,closed} from './f7Risk.js'
@@ -103,6 +103,7 @@ function recordManualStop(s,orders) {
 export function controller(s, io) {
   const {now,log,save} = io
   const modern=isF7(s)
+  const squareOff=s.chartManual?chartSquareOff:c.squareOffTime
   // Kite reports exchange updates to the second. Keep recent index samples
   // separate from the option premium and never substitute a later polling price.
   const spots=[]
@@ -125,7 +126,7 @@ export function controller(s, io) {
   function allowed(t) {
     const time = clock(now())
     if (s.chartManual) return fresh() && !s.fault && !s.dayDone && io.enabled() && !io.occupied() &&
-      dateIST(now())===s.date && time>=c.marketOpenTime && time<c.squareOffTime &&
+      dateIST(now())===s.date && chartEntryOpen(time) &&
       (t.confirmedQty>0 || now()-t.at<=c.maxTickAgeMs)
     return !(now()<s.reentryAt) && (!s.fourSL || s.slCount<4) && windowAt(time).window && (!modern || !s.gap && allocation(s,time).remaining && (clock(t.at)<f7.reduce)===(time<f7.reduce)) &&
       (!t.additional || windowAt(time).extra) && io.enabled() && fresh() && !s.fault && !s.dayDone && dateIST(now()) === s.date &&
@@ -179,7 +180,7 @@ export function controller(s, io) {
       (!s.g3?.evaluatedAt && last<f7.noon && time>=f7.noon)
   }
   function timer() {
-    if (s.date !== dateIST(now()) || clock(now()) >= c.squareOffTime) {
+    if (s.date !== dateIST(now()) || clock(now()) >= squareOff) {
       if (!s.dayDone) {
         s.dayDone = true
         s.reason = 'Mandatory square-off'
@@ -240,11 +241,41 @@ export function controller(s, io) {
     }
     persist()
   }
+  let checkingBars=false, nextBarCheck=0
+  async function checkChartBars(trade,at) {
+    if (!io.chartBars || checkingBars || at<nextBarCheck || !trade.confirmedQty ||
+        !trade.filledAt || trade.breakeven || trade.spotLocked) return
+    const end=Math.floor(at/chartInterval)*chartInterval
+    if (end<(Math.ceil(trade.filledAt/chartInterval)+3)*chartInterval) return
+    checkingBars=true
+    nextBarCheck=at+10000
+    try {
+      let bars
+      try { bars=await io.chartBars(s.date,end) }
+      catch { log('chart candles unavailable'); return }
+      if (s.trade!==trade || s.exit || !trade.confirmedQty || trade.spotLocked ||
+          !Array.isArray(bars) || dateIST(now())!==s.date) return
+      if (!chartBreakeven(trade,bars,end)) {
+        if (bars.some(b=>Date.parse(b[0])===end-chartInterval)) nextBarCheck=end+chartInterval
+        return
+      }
+      const sign=trade.type==='CE'?1:-1
+      trade.breakeven=true
+      if ((trade.entrySpot-trade.slLevel)*sign>0) trade.slLevel=trade.entrySpot
+      trade.revision++
+      log('chart breakeven armed',{entry:trade.entrySpot,sl:trade.slLevel})
+      persist()
+      if (now()-s.lastTick<=c.maxTickAgeMs && (s.spot-trade.slLevel)*sign<=0) {
+        requestExit('sl',s.lastTick,s.spot)
+        return pump(true)
+      }
+    } finally { checkingBars=false }
+  }
   function tick(t) {
     if (!s.trade && t.at<s.autoAt) return
     if (!Number.isFinite(t.at) || !(t.price > 0) || now()-t.at > c.maxTickAgeMs || t.at-now() > 1000 || t.at < s.lastTick) return
     if (s.lastTick === t.at && t.price === s.spot) return
-    if (clock(now()) >= c.squareOffTime) return heartbeat()
+    if (clock(now()) >= squareOff) return heartbeat()
     s.backupSpot=!!t.backup
     if (s.chartManual) {
       s.lastTick=t.at
@@ -263,7 +294,7 @@ export function controller(s, io) {
         }
       } else if ((t.price-trade.targetLevel)*sign>=0) requestExit('target',t.at,t.price)
       if (s.exit) return pump(true)
-      return
+      return checkChartBars(trade,t.at)
     }
     if (modern && !t.backup && io.connected()) {
       spots.push({at:t.at,price:t.price})
@@ -317,6 +348,7 @@ export function controller(s, io) {
       if (!(t.type==='CE'?s.spot>t.slLevel:s.spot<t.slLevel)) return drop('Invalid stop at submission')
       t.entrySpot=s.spot
     }
+    if (side==='BUY' && !s.exit && stopChartPurchase(t)) return
     if (side === 'BUY' && (!allowed(t) || s.exit)) {
       if (!t.confirmedQty) drop('Signal expired or disabled')
       else requestExit('incomplete entry')
@@ -339,6 +371,18 @@ export function controller(s, io) {
       log('submitted',{side,qty,tag})
       persist()
     } catch { fail('Order outcome unknown. Check broker') }
+  }
+
+  // Cancel only the outstanding quantity at cutoff. Keep managing filled lots.
+  function stopChartPurchase(t) {
+    if (!s.chartManual || chartEntryOpen(clock(now()))) return false
+    if (!t.confirmedQty) drop('Chart entry window closed')
+    else {
+      t.qty=t.confirmedQty
+      s.status='active'
+      persist()
+    }
+    return true
   }
 
   async function reconcile() {
@@ -380,7 +424,7 @@ export function controller(s, io) {
           o.quantity !== p.qty || !Number.isInteger(o.filled_quantity) || o.filled_quantity < 0 || o.filled_quantity > p.qty)
         return fail(conflict)
       if (!terminal(o)) {
-        const urgent = p.side === 'BUY' && (s.exit || !s.chartManual && !windowAt(clock(now())).window || t.opening && clock(now())>=c.openingStrategyEndTime || !io.enabled())
+        const urgent = p.side === 'BUY' && (s.exit || (s.chartManual ? !chartEntryOpen(clock(now())) : !windowAt(clock(now())).window) || t.opening && clock(now())>=c.openingStrategyEndTime || !io.enabled())
         if (!p.cancel && (urgent || now()-p.at >= c.orderTimeoutMs)) {
           p.cancel = true
           persist()
@@ -506,7 +550,7 @@ export function controller(s, io) {
       persist()
     }
     if (holdCommand && !s.exit && s.status === 'active' && !s.fault &&
-        clock(now()) < c.squareOffTime && dateIST(now()) === s.date &&
+        clock(now()) < squareOff && dateIST(now()) === s.date &&
         holdMetrics(t,matching[0],holdCommand.expiry).eligible &&
         !gtt && (!same.length || stop) && (!t.kiteStopId || stop || orders.some(o=>
           o.order_id === t.kiteStopId && o.status === 'CANCELLED' && !o.filled_quantity))) {
@@ -580,6 +624,7 @@ export function controller(s, io) {
       return submit(t,'SELL',net)
     }
     if (net < t.qty) {
+      if (stopChartPurchase(t)) return
       if (positions.some(p=>p.quantity !== 0 && !matching.includes(p)) || outstanding.length || protectedSymbols.length) {
         if (!net) return drop(conflict)
         return requestExit('incomplete entry')
@@ -722,6 +767,7 @@ export function controller(s, io) {
     if (!s.chartManual || !t || t.at!==at || t.revision!==revision || s.status!=='active' ||
         s.pending || s.exit || !fresh() || !Number.isFinite(value) || value<=0) return false
     if (t.expiry && key==='targetLevel') return false
+    if (t.breakeven && key==='slLevel' && (value-t.entrySpot)*(t.type==='CE'?1:-1)<0) return false
     if (t.spotLocked && (value-t.entrySpot)*(t.type==='CE'?1:-1)<50) return false
     const distance=(value-s.spot)*(t.type==='CE'?1:-1)
     if (!(key==='slLevel' ? distance<=-10 : key==='targetLevel' && distance>0)) return false

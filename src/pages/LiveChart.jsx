@@ -19,7 +19,56 @@ function orderMarkers(tm,date) {
   return markers.sort((a,b)=>a.time-b.time)
 }
 
-export default function LiveChart({account}) {
+function PriceHandle({api,trade,field,disabled,update}) {
+  const node=useRef(null)
+  const drag=useRef(null)
+  const stop=field==='slLevel'
+  const [preview,setPreview]=useState(null)
+  const price=preview??trade[field]
+  useEffect(()=>{
+    let frame
+    function place() {
+      if (!node.current) return
+      const y=api.current?.priceToCoordinate(price)
+      node.current.style.visibility=y==null?'hidden':'visible'
+      node.current.style.top=y+'px'
+      if (!stop) {
+        const sl=api.current?.priceToCoordinate(trade.slLevel)
+        node.current.firstElementChild.style.right=Math.abs(y-sl)<40?'135px':'0'
+      }
+      frame=requestAnimationFrame(place)
+    }
+    place()
+    return ()=>cancelAnimationFrame(frame)
+  },[api,price,stop,trade.slLevel])
+  function move(e) {
+    if (drag.current?.id!==e.pointerId) return
+    const y=e.clientY-node.current.offsetParent.getBoundingClientRect().top-drag.current.offset
+    const p=api.current.coordinateToPrice(y)
+    if (p!=null) setPreview(Number(p.toFixed(2)))
+  }
+  return <div ref={node} className={'chart-level '+(stop?'chart-stop':'chart-target')}>
+    <button disabled={disabled} aria-label={stop?'Drag stop loss':'Drag target'}
+      onPointerDown={e=>{
+        if (!e.isPrimary || e.button!==0) return
+        e.currentTarget.setPointerCapture(e.pointerId)
+        drag.current={id:e.pointerId,offset:e.clientY-node.current.getBoundingClientRect().top}
+      }}
+      onPointerMove={move}
+      onLostPointerCapture={()=>{drag.current=null;setPreview(null)}}
+      onPointerUp={e=>{
+        if (!disabled && drag.current?.id===e.pointerId && preview!=null && price!==trade[field])
+          update('chart-order',{action:'level',at:trade.at,revision:trade.revision,key:field,value:price})
+        drag.current=null
+        setPreview(null)
+      }}>{stop?'SL':'TGT'} {fmt(price)} ↕</button>
+  </div>
+}
+
+export default function LiveChart({account,saving,update}) {
+  const api=useRef(null)
+  const manual=account?.chartPosition
+  const disabled=saving || account?.stale || account?.readOnly || manual?.status!=='active'
   const container=useRef(null)
   const trading=useRef(null)
   const sync=useRef(null)
@@ -39,7 +88,17 @@ export default function LiveChart({account}) {
       timeScale:{timeVisible:true,secondsVisible:false,rightOffset:5,barSpacing:10}
     })
     const candles=chart.addCandlestickSeries({upColor:'#26a69a',downColor:'#ef5350',
-      wickUpColor:'#26a69a',wickDownColor:'#ef5350',borderVisible:false})
+      wickUpColor:'#26a69a',wickDownColor:'#ef5350',borderVisible:false,
+      autoscaleInfoProvider:base=>{
+        const info=base()
+        const t=trading.current?.chartPosition
+        if (info?.priceRange && t?.confirmedQty && t.slLevel && t.targetLevel) {
+          info.priceRange.minValue=Math.min(info.priceRange.minValue,t.slLevel,t.targetLevel)
+          info.priceRange.maxValue=Math.max(info.priceRange.maxValue,t.slLevel,t.targetLevel)
+        }
+        return info
+      }})
+    api.current=candles
     let resizeFrame
     const resize=new ResizeObserver(()=>{
       cancelAnimationFrame(resizeFrame)
@@ -236,6 +295,7 @@ export default function LiveChart({account}) {
       resize.disconnect()
       cancelAnimationFrame(resizeFrame)
       sync.current=null
+      api.current=null
       chart.remove()
     }
   },[])
@@ -249,6 +309,12 @@ export default function LiveChart({account}) {
       {view.status==='LIVE' && <span>Next candle {Math.floor(view.seconds/60)}:{String(view.seconds%60).padStart(2,'0')}</span>}
       {z && <strong style={{color:levelColor(z)}}>{z.name} {fmt(z.level)} · {fmt(z.lower)} – {fmt(z.upper)}</strong>}
     </div>
-    <div className="spot-chart__canvas" ref={container}/>
+    <div className="chart-pane">
+      <div className="spot-chart__canvas" ref={container}/>
+      {manual?.confirmedQty>0 && <div key={manual.at+'-'+manual.revision}>
+        <PriceHandle field="slLevel" api={api} trade={manual} update={update} disabled={disabled}/>
+        <PriceHandle field="targetLevel" api={api} trade={manual} update={update} disabled={disabled}/>
+      </div>}
+    </div>
   </section>
 }

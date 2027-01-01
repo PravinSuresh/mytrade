@@ -35,6 +35,8 @@ src/historicaldata/
 # Editor directories and files
 manual_positions.json
 manual_positions.json.tmp
+chart_position.json
+chart_position.json.tmp
 .vscode/*
 !.vscode/extensions.json
 .idea

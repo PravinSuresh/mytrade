@@ -135,9 +135,9 @@ app.get('/api/zerodha/callback', async (req, res) => {
     const { access_token, user_id, user_name } = payload.data
     const today = dateIST(Date.now())
     const previous = loadSession()
-    const owner = (autoSaved?.date === today && autoSaved.userId) || previous?.user_id
+    const owner = (chartState?.trade && chartState.owner) || (autoSaved?.date === today && autoSaved.userId) || previous?.user_id
     if (owner && owner !== user_id && (autoSaved?.date === today && autoSaved.enabled ||
-        _tmState?.trade || _tmState?.pending || _manualTrades.some(t=>t.state?.trade)))
+        chartState?.trade || _tmState?.trade || _tmState?.pending || _manualTrades.some(t=>t.state?.trade)))
       return res.status(409).send('Sign in with the same Kite account to resume trading.')
     saveSession({ access_token, user_id, user_name, created_at: new Date().toISOString() })
     startLiveFeed()   // (re)connect the WebSocket price feed with the fresh access token
@@ -4919,7 +4919,7 @@ async function atmClose(reason, exitPrem, isExpiry = false) {
 let liveCH, paperCH, loadingLevels, retryLevelsAt = 0
 const auditCH = (event, fields = {}) => console.log(JSON.stringify({ist:ist(Date.now()), strategy:ch.strategy,event,...fields}))
 const niftyOption = p => /^NIFTY\d.*(CE|PE)$/.test(p.tradingsymbol)
-const otherBusy = () => !!_tmState.manualStops?.length || _manualTrades.length > 0 ||
+const otherBusy = (ownChart=false) => (!ownChart && !!chartState?.trade) || !!_tmState.manualStops?.length || _manualTrades.length > 0 ||
   [_pdhlLiveState,_gapGoState,_atmState].some(x => x.trade || ['placing','pending_fill','closing'].includes(x.status))
 
 async function brokerBook() {
@@ -4961,14 +4961,14 @@ function makeCH(s,paper,saveOverride) {
     referencePrice:s.touchedLevel?.level,index:s.spot,activeSL:s.trade?.slLevel,...fields})
   if (!paper && !saveOverride && !s.trade) s.availableCapital=null
   if (s.trade?.token) liveFeed.subscribeToken(s.trade.token)
-  const enabled = () => entryEnabled(paper, _pdhlLiveState,
+  const enabled = () => s.chartManual ? !_pdhlLiveState.enabled && s.owner===loadSession()?.user_id : entryEnabled(paper, _pdhlLiveState,
     paper || isF7(s) || _weeklyState.weekStartDate === getWednesdayIST(s.date))
   return controller(s,{
     now:Date.now, log, enabled, connected:liveFeed.isConnected, requireCoverage:true,
     morningBars:saveOverride ? null : morningBars,
     unavailable:()=>!paper && !isF7(s) && _pdhlLiveState.enabled && _weeklyState.weekStartDate !== getWednesdayIST(s.date)
       ? 'Weekly sizing unavailable' : null,
-    occupied:() => !paper && otherBusy(), freeze:OPT_FREEZE,
+    occupied:() => !paper && (otherBusy(!!s.chartManual) || !!(s.chartManual && (_tmState.trade || _tmState.pending))), freeze:OPT_FREEZE,
     tag:() => 'ch'+crypto.randomBytes(8).toString('hex'),
     save(state) {
       if (saveOverride) return saveOverride()
@@ -4988,6 +4988,10 @@ function makeCH(s,paper,saveOverride) {
     async prepare(t) {
       const instruments=await getNfoInstruments()
       const i = nearestOption(instruments,s.date,t.type,isC6(s) && !s.legacyC6?s.spot:t.entrySpot)
+      if (s.chartManual && i) {
+        s.expiryDate=i.expiry
+        s.expiryDay=i.expiry===s.date
+      }
       if (!i || i.expiry!==s.expiryDate || !(i.contractLot>0 && i.tickSize>0 && i.token)) return null
       return {symbol:i.tradingsymbol,strike:i.strike,token:i.token,lotSize:i.contractLot,tickSize:i.tickSize,
         lots:1,qty:i.contractLot,expiryDate:i.expiry,expiry:s.expiryDay,product:s.expiryDay?'NRML':'MIS'}
@@ -5227,9 +5231,66 @@ function ensureCH(date) {
     .finally(()=>{loadingLevels=null})
 }
 
+const chartFile=path.join(__dirname,'chart_position.json')
+let chartState=null, chartEngine=null, chartTick=null
+function saveChart() {
+  fs.writeFileSync(chartFile+'.tmp',JSON.stringify(chartState))
+  fs.renameSync(chartFile+'.tmp',chartFile)
+}
+if (fs.existsSync(chartFile)) {
+  chartState=JSON.parse(fs.readFileSync(chartFile,'utf8'))
+  if (chartState.trade) {
+    chartState.recoveredIntent=!chartState.pending && !chartState.trade.confirmedQty
+    chartState.lastTick=0
+    chartEngine=makeCH(chartState,false,saveChart)
+  }
+}
+function chartPosition() {
+  const s=chartState
+  return s?.trade ? {...s.trade,status:s.status,error:s.fault || s.notice,reason:s.exit?.reason} : null
+}
+app.post('/api/live/chart-order',async(req,res)=>{
+  const owner=loadSession()?.user_id
+  if (!getAccessToken() || !owner) return res.status(401).json({error:'Connect Kite first'})
+  const {action,type,at,revision,key,value}=req.body??{}
+  const reject=error=>res.status(409).json({error})
+  try {
+    if (action==='buy') {
+      const now=Date.now(), date=dateIST(now)
+      ensureCH(date)
+      manualDay(date)
+      if (!['CE','PE'].includes(type) || _pdhlLiveState.enabled || _tmState.trade || _tmState.pending ||
+          _tmState.invalid || otherBusy()) return reject('Turn AUTO off and verify positions before buying')
+      if (!chartTick || !liveFeed.isConnected() || now-chartTick.at>ch.maxTickAgeMs ||
+          dateIST(chartTick.at)!==date || clock(now)<ch.marketOpenTime || clock(now)>=ch.squareOffTime)
+        return reject('Fresh market prices required before square-off')
+      chartState={...newDay(date),owner,chartManual:true,status:'placing',lastTick:chartTick.at,spot:chartTick.price,
+        trade:{manualPosition:true,type,at:now,openedAt:ist(now).slice(11,19),entrySpot:chartTick.price,confirmedQty:0,revision:0}}
+      chartEngine=makeCH(chartState,false,saveChart)
+      await chartEngine.heartbeat()
+      if (!chartState.trade) return reject(chartState.notice || 'Entry cancelled')
+    } else {
+      const t=chartState?.trade
+      if (!t || owner!==chartState.owner || at!==t.at) return reject('Position changed. Refresh the chart.')
+      if (action==='sell' && t.confirmedQty && !chartState.pending) await chartEngine.manual()
+      else if (action!=='level' || !chartEngine.changeLevel(at,revision,key,value))
+        return reject('Level not saved. Check live price and position. SL needs at least 10 points of space.')
+    }
+    res.json({chartPosition:chartPosition(),chartReady:false})
+  } catch { res.status(503).json({error:'Action unconfirmed. Check Kite and refresh.'}) }
+})
+
 function driveCH(tick,token=getAccessToken()) {
   const date = dateIST(Date.now())
   if (!token) return
+  if (tick && !tick.backup && tick.price>0 && Number.isFinite(tick.at) && tick.at<=Date.now()+1000 &&
+      (!chartTick || tick.at>=chartTick.at)) chartTick=tick
+  if (chartState?.trade && chartState.owner===loadSession()?.user_id) {
+    try {
+      const result=tick ? chartEngine.tick(tick) : chartEngine.heartbeat()
+      result?.catch(()=>auditCH('chart worker error'))
+    } catch { auditCH('chart state error') }
+  }
   ensureCH(date)
   try { manualDay(date) } catch { auditCH('manual state unreadable') }
   for (const t of _manualTrades) {
@@ -6243,6 +6304,8 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
     const backup = niftyR.value?.data?.['NSE:NIFTY 50']
     if (backup?.last_price && liveFeed.getTickAge(liveFeed.NIFTY_INDEX_TOKEN)>ch.maxTickAgeMs) {
       const at=Date.parse(String(backup.timestamp).replace(' ','T')+'+05:30')
+      if (chartState?.trade && chartState.owner===loadSession()?.user_id)
+        chartEngine.tick({at,price:backup.last_price,backup:true})?.catch(()=>auditCH('chart backup error'))
       for (const [state,engine] of [[_tmState,liveCH],[_tmPaperState,paperCH]]) {
         if (state.trade && !state.invalid)
           engine.tick({at,price:backup.last_price,backup:true})?.catch(()=>auditCH('backup spot error'))
@@ -6594,6 +6657,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
         !gapgobotSyms.has(p.tradingsymbol) &&
         !_ggActiveSyms.has(p.tradingsymbol) &&
         p.tradingsymbol !== _tmActiveSym &&
+        p.tradingsymbol !== chartState?.trade?.symbol &&
         p.tradingsymbol !== _atmActiveSym
       )
       if (openP) {
@@ -7413,7 +7477,8 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
           if (!sym.startsWith('NIFTY')) continue
           const type = sym.endsWith('CE') ? 'CE' : sym.endsWith('PE') ? 'PE' : null
           if (!type) continue
-          if ([autoSymbol,_pdhlLiveState.trade?.symbol,_gapGoState.trade?.symbol,_atmState.trade?.symbol].includes(sym)) continue
+          if ([autoSymbol,chartState?.trade?.symbol,_pdhlLiveState.trade?.symbol,_gapGoState.trade?.symbol,_atmState.trade?.symbol].includes(sym)) continue
+          if (sym===chartState?.lastClosedSymbol && Date.now()-chartState.lastClosedAt<30000) continue
           // Skip for 30 s after auto-close: Kite position snapshot may still show the trade open
           if (sym === _tmState.lastClosedSymbol && Date.now() - (_tmState.lastClosedAt ?? 0) < 30000) continue
           if (_manualTrades.some(t => t.symbol === sym && t.product === pos.product)) continue
@@ -8061,6 +8126,11 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
     }
     return {
       controls,
+      chartPosition:chartPosition(),
+      chartNotice:chartState?.date===today && !chartState.trade ? chartState.notice : null,
+      chartReady:!otherBusy() && !_tmState.trade && !_tmState.pending && !_tmState.invalid &&
+        posR.value?.data?.net?.every(p=>p.quantity===0) &&
+        ordR.value?.data?.every(o=>['COMPLETE','REJECTED','CANCELLED'].includes(o.status)),
       connected: true, today, pdh, pdl, pdhDate,
       nextDayPdh, nextDayPdl, nextDayDate, nextDayExtraHigh, nextDayExtraLow,
       nextDayHistAbove, nextDayHistAboveDate, nextDayHistBelow, nextDayHistBelowDate,
@@ -8339,6 +8409,7 @@ app.post('/api/live/pdhl-enable', (req,res) => {
   if (typeof enabled !== 'boolean' || req.body.targetMode === false)
     return res.status(400).json({error:'Only Target Mode AUTO can be changed'})
   if (enabled && !getAccessToken()) return res.status(401).json({error:'Connect Zerodha first'})
+  if (enabled && chartState?.trade) return res.status(409).json({error:'Close the chart trade before enabling AUTO'})
   const date = dateIST(Date.now())
   syncAuto(date)
   if (enabled) {

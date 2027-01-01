@@ -1,6 +1,12 @@
 # Target Mode and chart P&L
 
-Reviewed 30 December 2026 against the local workspace. This describes local code. Deployment and broker activity require separate verification. All times are IST.
+Reviewed 31 December 2026 against the local workspace. This describes local code. Deployment and broker activity require separate verification. All times are IST.
+
+## Live chart manual orders
+
+With AUTO off and the account flat, BUY PE and BUY CE select the nearest expiry ATM NIFTY contract. The server rechecks the strike before submission and uses planLivePurchase with available margin and existing affordability and lot caps. Entry is allowed from 09:15 until the 15:15 square-off. AUTO cannot start while a chart order or position is open.
+
+Chart orders use NIFTY spot at first order submission. CE starts with SL 50 points below and target 100 above. PE reverses those directions. Drag the right-hand handles to save a stop at least 10 points on the adverse side of current spot or a target on the favourable side. The last server-confirmed levels remain in chart_position.json across disconnects and restarts. SELL requests an exit through the order controller. Server monitoring requires a running worker, live prices and access to the same Kite account. These exits are not exchange-held orders. Existing AUTO and standalone Kite position rules are unchanged.
 
 ## Which strategy produced a date's P&L?
 

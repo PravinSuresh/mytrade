@@ -10,6 +10,14 @@ test('Target Mode renders C6 diagnostics and selected rules without broker acces
    appType:'custom',optimizeDeps:{noDiscovery:true}})
  t.after(()=>app.close())
  const {ScenarioPanel,ChartOrders}=await app.ssrLoadModule('/src/pages/Analysis.jsx')
+ const dock=changes=>renderToStaticMarkup(createElement(ChartOrders,{account:{
+   connected:true,enabled:false,chartReady:true,...changes
+ }}))
+ for (const type of ['PE','CE']) assert.ok(dock({}).includes('BUY '+type))
+ assert.ok(!dock({enabled:true}).includes('BUY'))
+ assert.ok(!dock({chartReady:false}).includes('BUY'))
+ const manual=dock({chartPosition:{type:'PE',confirmedQty:65,status:'active'}})
+ assert.ok(manual.includes('SELL') && !manual.includes('BUY'))
  const trade={symbol:'NIFTY123CE',product:'MIS',at:1234,confirmedQty:65,qty:65,orderId:'order-1'}
  const position={...trade,source:'auto',status:'active'}
  const chart=(changes={},control=position)=>renderToStaticMarkup(createElement(ChartOrders,{account:{

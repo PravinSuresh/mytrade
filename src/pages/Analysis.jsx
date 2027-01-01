@@ -324,6 +324,7 @@ function OptionsPnL({mobile,controls,hidden,chart}) {
       })
       const d = await r.json()
       if (!r.ok || d.error) throw Error(d.error || 'Request failed')
+      if (path==='chart-order') setLiveData(prev=>({...prev,...d,chartNotice:null}))
       if (path === 'position-action' || path === 'target-strategy') {
         const refresh = await fetch('/api/live/pdhl-state')
         if (!refresh.ok) throw Error('Refresh failed. Check Kite.')
@@ -600,7 +601,8 @@ function OptionsPnL({mobile,controls,hidden,chart}) {
 const MONTH_NAMES = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']
 
 // ── Sub-tab 4: Chart View ─────────────────────────────────────────────
-export function ChartOrders({account,saving,toggle,update}) {
+export function ChartOrders({account,saving,toggle,update,live=true,liveErr}) {
+  const manual=account?.chartPosition
   const tm=account?.tm
   const t=tm?.trade
   const enabled=!!account?.enabled
@@ -611,11 +613,27 @@ export function ChartOrders({account,saving,toggle,update}) {
     <div className="chart-orders__row">
       <strong>Live account</strong>
       <span>{account?.stale?'Status unavailable':!account?.connected?'Waiting for Kite':
-        t?tm.status?.replaceAll('_',' '):'No active bot position'}</span>
+        manual?manual.status.replaceAll('_',' '):t?tm.status?.replaceAll('_',' '):'No active bot position'}</span>
       <button className={'an__live-toggle'+(enabled?' an__live-toggle--on':'')}
-        disabled={saving || account?.readOnly || (!enabled && locked)} onClick={toggle}
+        disabled={saving || account?.readOnly || (!enabled && (locked || !!manual))} onClick={toggle}
         aria-pressed={enabled}>AUTO {enabled?'ON':'OFF'}</button>
     </div>
+    {manual && <div className="chart-orders__trade">
+      <b>{manual.symbol || 'ATM '+manual.type}</b> · {manual.product} · Filled {manual.confirmedQty}/{manual.qty??'—'}
+      {' · Spot '}{fmtLevel(manual.entrySpot)} · SL {fmtLevel(manual.slLevel)} · Target {fmtLevel(manual.targetLevel)}
+      {manual.revision>0 && !saving && ' · Levels saved'}
+    </div>}
+    {live && account?.connected && <div className="chart-dock">
+      {(liveErr || manual?.error || account.chartNotice) && <span role="alert">{liveErr || manual?.error || account.chartNotice}</span>}
+      {manual ? <button disabled={locked || !manual.confirmedQty || (manual.status!=='active' && !manual.error)}
+        onClick={()=>update('chart-order',{action:'sell',at:manual.at})}>
+        {manual.status==='active'?'SELL':manual.error?'Retry SELL':manual.status.replaceAll('_',' ')}</button>
+      : t && matching.length===1 && tm.status==='active' && !tm.exit && !tm.pending ?
+        <button disabled={locked} onClick={()=>update('position-action',{...matching[0],action:'sell'})}>SELL</button>
+      : !enabled && !t && account.chartReady && !account.controls?.length &&
+        ['PE','CE'].map(type=><button key={type} disabled={locked} className={'chart-buy-'+type}
+          onClick={()=>update('chart-order',{action:'buy',type})}>BUY {type}</button>)}
+    </div>}
     {t && <div className="chart-orders__trade">
       <b>{t.symbol || ('ATM '+t.type)}</b> · {t.product} · Filled {t.confirmedQty??0}/{t.qty??'—'}
       {' · Entry '}{fmtFunds(t.entryPremium)} · LTP {fmtFunds(t.currentPremium)}
@@ -851,7 +869,7 @@ export function ChartView({account,saving,toggle,update,liveErr}) {
 
   return (
     <div className="an__chartview">
-      <ChartOrders {...{account,saving,toggle,update}}/>
+      <ChartOrders {...{account,saving,toggle,update,live,liveErr}}/>
       {liveErr && <div role="alert" className="an__error">{liveErr}</div>}
       <div className="an__controls">
         <button className="an__btn chart-go-live" aria-pressed={live} onClick={()=>{
@@ -926,7 +944,7 @@ export function ChartView({account,saving,toggle,update,liveErr}) {
 
       {error && <div className="an__error">{error}</div>}
 
-      {live && <LiveChart account={account}/>}
+      {live && <LiveChart {...{account,saving,update}}/>}
       {!live && !data && !loading && !error && (
         <div className="an__empty">Select a trading date and click RUN to view the chart.</div>
       )}

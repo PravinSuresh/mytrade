@@ -251,6 +251,18 @@
 .spot-chart__info { padding:10px 16px; background:#141e2f; font-size:13px; color:#c6d4e9; }
 .spot-chart__info b { color:white; font-size:18px; }
 .spot-chart__canvas { height:clamp(350px,64vh,760px); width:100%; }
+.an__chartview { padding-bottom:calc(84px + env(safe-area-inset-bottom)); }
+.chart-dock:not(:empty) { position:fixed; inset:auto 0 0; z-index:50; display:flex; flex-wrap:wrap; justify-content:center; gap:10px; padding:10px 14px calc(10px + env(safe-area-inset-bottom)); background:#10151ff5; box-shadow:0 -3px 14px #0003; }
+.chart-dock span { width:100%; color:#ffaaa8; text-align:center; }
+.chart-dock button { flex:1; max-width:360px; min-height:48px; border:0; border-radius:9px; background:#c53444; color:white; font-weight:700; cursor:pointer; }
+.chart-dock .chart-buy-CE { background:#087962; }
+.chart-dock button:disabled { opacity:.55; cursor:wait; }
+.chart-pane { position:relative; overflow:hidden; }
+.chart-level { position:absolute; inset:auto 0; z-index:3; border-top:2px dotted currentColor; pointer-events:none; }
+.chart-stop { color:#ff555e; }
+.chart-target { color:#26d6a4; }
+.chart-level button { position:absolute; right:0; top:-1px; transform:translateY(-50%); background:#111827; border:1px solid; border-radius:7px; padding:0 9px; height:38px; color:inherit; font:bold 13px monospace; cursor:ns-resize; pointer-events:auto; touch-action:none; user-select:none; }
+.chart-level:has(button:active) { z-index:4; }
 .an__chartview .chart-go-live { background:#123b31; color:#73f5bc; border:1px solid #308765; }
 @media (max-width:760px) {
   .an__chartview .an__controls { padding:8px; gap:6px; }

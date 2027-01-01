@@ -123,6 +123,9 @@ export function controller(s, io) {
   }
   function allowed(t) {
     const time = clock(now())
+    if (s.chartManual) return fresh() && !s.fault && !s.dayDone && io.enabled() && !io.occupied() &&
+      dateIST(now())===s.date && time>=c.marketOpenTime && time<c.squareOffTime &&
+      (t.confirmedQty>0 || now()-t.at<=c.maxTickAgeMs)
     return !(now()<s.reentryAt) && (!s.fourSL || s.slCount<4) && windowAt(time).window && (!modern || !s.gap && allocation(s,time).remaining && (clock(t.at)<f7.reduce)===(time<f7.reduce)) &&
       (!t.additional || windowAt(time).extra) && io.enabled() && fresh() && !s.fault && !s.dayDone && dateIST(now()) === s.date &&
       time < cutoff() && time >= c.marketOpenTime &&
@@ -242,6 +245,17 @@ export function controller(s, io) {
     if (s.lastTick === t.at && t.price === s.spot) return
     if (clock(now()) >= c.squareOffTime) return heartbeat()
     s.backupSpot=!!t.backup
+    if (s.chartManual) {
+      s.lastTick=t.at
+      s.spot=t.price
+      const trade=s.trade
+      if (!trade || s.exit || !(trade.confirmedQty || s.pending)) return
+      const sign=trade.type==='CE'?1:-1
+      if ((t.price-trade.slLevel)*sign<=0) requestExit('sl',t.at,t.price)
+      else if ((t.price-trade.targetLevel)*sign>=0) requestExit('target',t.at,t.price)
+      if (s.exit) return pump(true)
+      return
+    }
     if (modern && !t.backup && io.connected()) {
       spots.push({at:t.at,price:t.price})
       while (spots[0].at<t.at-60000) spots.shift()
@@ -275,6 +289,13 @@ export function controller(s, io) {
         persist()
         return
       }
+    }
+    if (side==='BUY' && !t.confirmedQty && s.chartManual) {
+      if (!io.currentATM(t,s.spot)) return drop('ATM changed before submission')
+      const sign=t.type==='CE'?1:-1
+      t.entrySpot=s.spot
+      t.slLevel=t.initialSL=Number((s.spot-sign*50).toFixed(2))
+      t.targetLevel=Number((s.spot+sign*100).toFixed(2))
     }
     if (side==='BUY' && !t.confirmedQty && isSR9(s)) {
       if (io.currentATM && !io.currentATM(t,s.spot)) return drop('ATM changed before submission')
@@ -344,7 +365,7 @@ export function controller(s, io) {
           o.quantity !== p.qty || !Number.isInteger(o.filled_quantity) || o.filled_quantity < 0 || o.filled_quantity > p.qty)
         return fail(conflict)
       if (!terminal(o)) {
-        const urgent = p.side === 'BUY' && (s.exit || !windowAt(clock(now())).window || t.opening && clock(now())>=c.openingStrategyEndTime || !io.enabled())
+        const urgent = p.side === 'BUY' && (s.exit || !s.chartManual && !windowAt(clock(now())).window || t.opening && clock(now())>=c.openingStrategyEndTime || !io.enabled())
         if (!p.cancel && (urgent || now()-p.at >= c.orderTimeoutMs)) {
           p.cancel = true
           persist()
@@ -665,5 +686,21 @@ export function controller(s, io) {
     } else return
     persist()
   }
-  return {premium,tick,heartbeat,manual,view,setHold,activate,previewZone,manualStops}
+  function changeLevel(at,revision,key,value) {
+    const t=s.trade
+    if (!s.chartManual || !t || t.at!==at || t.revision!==revision || s.status!=='active' ||
+        s.pending || s.exit || !fresh() || !Number.isFinite(value) || value<=0) return false
+    const distance=(value-s.spot)*(t.type==='CE'?1:-1)
+    if (!(key==='slLevel' ? distance<=-10 : key==='targetLevel' && distance>0)) return false
+    const previous=t[key]
+    t[key]=value
+    t.revision++
+    try { persist() } catch (error) {
+      t[key]=previous
+      t.revision--
+      throw error
+    }
+    return true
+  }
+  return {premium,tick,heartbeat,manual,view,setHold,activate,previewZone,manualStops,changeLevel}
 }

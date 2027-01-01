@@ -294,8 +294,15 @@ export function controller(s, io) {
       if (!io.currentATM(t,s.spot)) return drop('ATM changed before submission')
       const sign=t.type==='CE'?1:-1
       t.entrySpot=s.spot
-      t.slLevel=t.initialSL=Number((s.spot-sign*50).toFixed(2))
-      t.targetLevel=Number((s.spot+sign*100).toFixed(2))
+      const setup=t.breakout ?? t.manualZone
+      if (setup && (s.spot-setup.boundary)*sign<=0) return drop('Breakout reversed before submission')
+      if (setup?.level!=null) {
+        t.slLevel=t.initialSL=Number((setup.level-sign*10).toFixed(2))
+        t.targetLevel=Number((s.spot+sign*80).toFixed(2))
+      } else {
+        t.slLevel=t.initialSL=setup ? (sign===1?setup.low:setup.high) : Number((s.spot-sign*50).toFixed(2))
+        t.targetLevel=Number((s.spot+sign*(setup?60:100)).toFixed(2))
+      }
     }
     if (side==='BUY' && !t.confirmedQty && isSR9(s)) {
       if (io.currentATM && !io.currentATM(t,s.spot)) return drop('ATM changed before submission')
@@ -468,6 +475,7 @@ export function controller(s, io) {
       t.charges = io.charges?.(t.entryPremium,exitPrem,t.bought,t.filledOrders) ?? 0
       const pnl = Number((t.soldValue - t.entryPremium*t.bought - t.charges).toFixed(2))
       if (Number.isFinite(s.availableCapital)) s.availableCapital = Number((s.availableCapital+pnl).toFixed(2))
+      if (t.breakout && s.exit?.reason==='sl') s.semi.stops++
       finish(s,now(),pnl,exitPrem,log,modern?closed:null)
       persist()
       io.release?.(t)

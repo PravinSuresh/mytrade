@@ -1,6 +1,16 @@
 import {clock,dateIST} from '../strategies/ch.js'
 import {zone} from '../strategies/f7Risk.js'
 
+export function levelSession(at) {
+  return dateIST(at)+(clock(at)>='15:30'?'-local':'-server')
+}
+
+export function submitChartLevels(session,levels,preview,update,now=Date.now()) {
+  if (session!==levelSession(now)) return
+  if (session.endsWith('-local')) return preview({session,levels:[...new Set(levels)]})
+  return update('chart-order',{action:'levels',levels})
+}
+
 export const chartTime=at=>Math.floor((at+19800000)/1000)
 export const candleTime=at=>chartTime(Math.floor(at/300000)*300000)
 export const asCandle=([stamp,open,high,low,close])=>({time:chartTime(Date.parse(stamp)),open,high,low,close})

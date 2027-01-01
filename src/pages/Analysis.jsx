@@ -614,8 +614,12 @@ export function ChartOrders({account,saving,toggle,update,live=true,liveErr}) {
       <strong>Live account</strong>
       <span>{account?.stale?'Status unavailable':!account?.connected?'Waiting for Kite':
         manual?manual.status.replaceAll('_',' '):t?tm.status?.replaceAll('_',' '):'No active bot position'}</span>
+      {live && <button className={'an__live-toggle'+(account?.semi?.enabled?' an__live-toggle--on':'')}
+        disabled={locked || !!t || !account?.semi} aria-pressed={!!account?.semi?.enabled}
+        onClick={()=>update('chart-order',{action:'semi',enabled:!account.semi.enabled})}>
+        SEMI MANUAL {account?.semi?.enabled?'ON':'OFF'}</button>}
       <button className={'an__live-toggle'+(enabled?' an__live-toggle--on':'')}
-        disabled={saving || account?.readOnly || (!enabled && (locked || !!manual))} onClick={toggle}
+        disabled={saving || account?.readOnly || (!enabled && (locked || !!manual || account?.semi?.enabled))} onClick={toggle}
         aria-pressed={enabled}>AUTO {enabled?'ON':'OFF'}</button>
     </div>
     {manual && <div className="chart-orders__trade">

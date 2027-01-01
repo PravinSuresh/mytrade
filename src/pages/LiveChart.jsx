@@ -1,8 +1,8 @@
-import {useEffect,useRef,useState} from 'react'
+import {useEffect,useMemo,useRef,useState} from 'react'
 import {createChart,ColorType,LineStyle} from 'lightweight-charts'
 import {dateIST,clock} from '../../strategies/ch.js'
 import {isC6} from '../../strategies/targetRegistry.js'
-import {asCandle,candleTime,chartSession,levelColor} from '../liveChart.js'
+import {asCandle,candleTime,chartSession,levelColor,levelSession,submitChartLevels} from '../liveChart.js'
 
 const fmt=n=>n.toLocaleString('en-IN',{maximumFractionDigits:2,minimumFractionDigits:2})
 const market=at=>clock(at)>='09:15' && clock(at)<'15:30'
@@ -65,7 +65,37 @@ function PriceHandle({api,trade,field,disabled,update}) {
   </div>
 }
 
+function LevelForm({account,saving,update,session,preview}) {
+  const mode=account?.semi
+  if (!mode) return null
+  const local=mode.local
+  const locked=!local && (saving || account.stale || account.readOnly || !account.connected)
+  return <form autoComplete="off" className="chart-inputs" key={session+mode.levels.join(',')} onSubmit={event=>{
+    event.preventDefault()
+    const levels=new FormData(event.currentTarget).getAll('price').filter(Boolean).map(Number)
+    submitChartLevels(session,levels,preview,update)
+  }}>
+    <strong>NIFTY levels · {local?mode.levels.length+' marked on this chart only':mode.levels.length+' saved for '+mode.date}</strong>
+    {!local && <span>SEMI MANUAL · {mode.stops}/2 stops
+      {mode.stops>=2?' · Entries paused':mode.zone?' · Zone '+mode.zone.low+' – '+mode.zone.high:''}
+      {mode.range && ' · Morning range '+mode.range.low+' – '+mode.range.high}</span>}
+    {[0,1,2,3].map(i=><input key={i} name="price" type="number" inputMode="decimal" step="0.01"
+      min="30.01" aria-label={'NIFTY level '+(i+1)} placeholder={'Level '+(i+1)} defaultValue={mode.levels[i]??''}/>)}
+    <button disabled={locked}>Submit</button>
+    <button type="button" disabled={locked} onClick={event=>{
+      if (!mode.levels.length) event.currentTarget.form.reset()
+      submitChartLevels(session,[],preview,update)
+    }}>CLEAR</button>
+    <span>{local?'Chart only until midnight IST. Levels are not saved or used for trades.':'Saved levels clear daily at 3:30 PM IST.'}</span>
+  </form>
+}
+
 export default function LiveChart({account,saving,update}) {
+  const [period,setPeriod]=useState(()=>levelSession(Date.now()))
+  const [marks,preview]=useState(null)
+  const display=useMemo(()=>period.endsWith('-local')
+    ? {...account,semi:{levels:marks?.session===period?marks.levels:[],local:true}}
+    : account,[period,marks,account])
   const api=useRef(null)
   const manual=account?.chartPosition
   const disabled=saving || account?.stale || account?.readOnly || manual?.status!=='active'
@@ -74,9 +104,9 @@ export default function LiveChart({account,saving,update}) {
   const sync=useRef(null)
   const [view,setView]=useState({status:'Loading candles…'})
   useEffect(()=>{
-    trading.current=account
+    trading.current=display
     sync.current?.()
-  },[account])
+  },[display])
 
   useEffect(()=>{
     const host=container.current
@@ -92,6 +122,10 @@ export default function LiveChart({account,saving,update}) {
       autoscaleInfoProvider:base=>{
         const info=base()
         const t=trading.current?.chartPosition
+        for (const price of trading.current?.semi?.levels??[]) if (info?.priceRange) {
+          info.priceRange.minValue=Math.min(info.priceRange.minValue,price)
+          info.priceRange.maxValue=Math.max(info.priceRange.maxValue,price)
+        }
         if (info?.priceRange && t?.confirmedQty && t.slLevel && t.targetLevel) {
           info.priceRange.minValue=Math.min(info.priceRange.minValue,t.slLevel,t.targetLevel)
           info.priceRange.maxValue=Math.max(info.priceRange.maxValue,t.slLevel,t.targetLevel)
@@ -116,9 +150,20 @@ export default function LiveChart({account,saving,update}) {
         axisLabelVisible:['PDH','PDL'].includes(r.name),title:['PDH','PDL'].includes(r.name)?r.name:''
       }))
     }
+    let savedLines=[],savedKey=''
     function syncOrders() {
       if (!session) return
       const a=trading.current,tm=a?.tm
+      const levels=a?.semi?.local || a?.semi?.date===day?a.semi.levels:[]
+      if (levels.join(',')!==savedKey) {
+        savedKey=levels.join(',')
+        savedLines.forEach(line=>candles.removePriceLine(line))
+        savedLines=levels.map(price=>candles.createPriceLine({price,color:'#000000',
+          lineStyle:LineStyle.Solid,lineWidth:2,title:'NIFTY'}))
+        chart.applyOptions({layout:{background:{type:ColorType.Solid,color:levels.length?'#edf2f7':'#0f1117'},
+          textColor:levels.length?'#243040':'#c9d1d9'},grid:{vertLines:{color:levels.length?'#dce3ec':'#1c2130'},
+          horzLines:{color:levels.length?'#dce3ec':'#1c2130'}}})
+      }
       const t=tm?.date===day?tm.trade:null
       const value=t?.confirmedQty?(t.held?t.entrySpot:t.slLevel):null
       if (value!==stopValue) {
@@ -274,10 +319,11 @@ export default function LiveChart({account,saving,update}) {
       if (frame) cancelAnimationFrame(frame)
       frame=null
     }
-    const visibility=()=>{ disconnect(); connect() }
+    const visibility=()=>{ setPeriod(levelSession(Date.now())); disconnect(); connect() }
     document.addEventListener('visibilitychange',visibility)
     connect()
     const timer=setInterval(()=>{
+      setPeriod(levelSession(Date.now()))
       if (document.hidden) return
       if (status==='LIVE') {
         if (Date.now()-lastArrival>5000 || !market(Date.now())) {
@@ -316,5 +362,6 @@ export default function LiveChart({account,saving,update}) {
         <PriceHandle field="targetLevel" api={api} trade={manual} update={update} disabled={disabled}/>
       </div>}
     </div>
+    <LevelForm account={display} session={period} {...{saving,update,preview}}/>
   </section>
 }

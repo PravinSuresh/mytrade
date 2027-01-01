@@ -1,10 +1,24 @@
 # Target Mode and chart P&L
 
-Reviewed 31 December 2026 against the local workspace. This describes local code. Deployment and broker activity require separate verification. All times are IST.
+Reviewed 1 January 2027 against the local workspace. Deployment and broker activity require separate verification. All times are IST.
 
-## Live chart manual orders
+## SEMI MANUAL
 
-With AUTO off and the account flat, BUY PE and BUY CE select the nearest expiry ATM NIFTY contract. The server rechecks the strike before submission and uses planLivePurchase with available margin and existing affordability and lot caps. Entry is allowed from 09:15 until the 15:15 square-off. AUTO cannot start while a chart order or position is open.
+From 15:30 IST until midnight, Submit and CLEAR affect only temporary marks in the open chart. No level request is sent. Refreshing or leaving the chart discards the marks. They never become live trading levels.
+
+CLEAR removes submitted levels and the armed zone from server memory and chart_position.json. The server also clears them at 15:30 IST daily and on restart if overdue. New levels can be saved again after midnight IST. Clearing preserves open positions, SL, target, mode and stop count. Gap-day historical levels and the morning range remain independent.
+
+Submit up to four NIFTY prices on the live chart. Empty submission clears them. The account's levels, armed zone, mode and stop count persist for the IST day in chart_position.json. Switching SEMI MANUAL on disables AUTO. Turn SEMI MANUAL off to re-enable AUTO. Changing levels resets the armed zone. While flat the first live touch or crossing arms ±30 points. A strict upper break buys CE, a lower break buys PE. A fresh touch is needed for a new level setup.
+
+For both manual and SEMI MANUAL level breakouts, CE starts with SL 10 points below the centre level and PE 10 above. The target is 80 points from submission spot in the trade direction. Both remain draggable. When SEMI MANUAL is off or its two stops are exhausted, the most recently touched zone is tracked for manual buys only. A buy qualifies beyond the matching boundary and is cancelled if the breakout reverses before submission. Direct morning-range breaks retain the opposite edge stop and 60-point target.
+
+On an open outside PDH/PDL, daily and untouched historical levels also qualify. From 11:00, a direct break of the complete 09:15–10:59 range competes with the zone breakout. The opposite range edge is the stop. Two confirmed SEMI MANUAL stop exits block additional semi entries that day. Manual chart orders and the separate AUTO strategy retain independent controls.
+
+Both manual and semi chart buys round to the nearest whole ATM lot count at half available margin or one quarter on expiry, using the protected limit price. Minimum one affordable lot, subject to net funds and the lot cap. SELL and drag controls apply to both.
+
+## Live chart manual orders outside a level breakout
+
+With AUTO off and the account flat, BUY PE and BUY CE select the nearest expiry ATM NIFTY contract. The server rechecks the strike before submission and uses chartLots. Entry is allowed from 09:15 until the 15:15 square-off. AUTO cannot start while a chart order or position is open.
 
 Chart orders use NIFTY spot at first order submission. CE starts with SL 50 points below and target 100 above. PE reverses those directions. Drag the right-hand handles to save a stop at least 10 points on the adverse side of current spot or a target on the favourable side. The last server-confirmed levels remain in chart_position.json across disconnects and restarts. SELL requests an exit through the order controller. Server monitoring requires a running worker, live prices and access to the same Kite account. These exits are not exchange-held orders. Existing AUTO and standalone Kite position rules are unchanged.
 

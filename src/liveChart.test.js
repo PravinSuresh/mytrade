@@ -1,9 +1,23 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {chartSession,highlight,levelColor,candleTime} from './liveChart.js'
+import {chartSession,highlight,levelColor,candleTime,levelSession,submitChartLevels} from './liveChart.js'
 
 const date='2026-12-30'
 const at=t=>Date.parse(date+'T'+t+'+05:30')
+
+test('Submit and CLEAR switch to chart only at 15:30 IST and cannot leak into tomorrow',()=>{
+  const before=at('15:29:59'),close=at('15:30:00')
+  const requests=[],marks=[]
+  const submit=(session,levels,time)=>submitChartLevels(session,levels,m=>marks.push(m.levels),
+    (path,body)=>requests.push([path,body]),time)
+  submit(levelSession(before),[25000],before)
+  submit(levelSession(before),[],before)
+  submit(levelSession(close),[25100],close)
+  submit(levelSession(close),[],at('23:59:59'))
+  submit(levelSession(close),[25200],Date.parse('2026-12-31T00:00:00+05:30'))
+  assert.deepEqual(marks,[[25100],[]])
+  assert.deepEqual(requests,[[25000],[]].map(levels=>['chart-order',{action:'levels',levels}]))
+})
 const refs=[
   {name:'SR2 Resistance',type:'SR2_SWING_RESISTANCE',level:25000},
   {name:'C6-R3 Support',type:'C6_R3_SUPPORT',level:25040}

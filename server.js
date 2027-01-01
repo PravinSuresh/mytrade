@@ -4961,7 +4961,8 @@ function makeCH(s,paper,saveOverride) {
     referencePrice:s.touchedLevel?.level,index:s.spot,activeSL:s.trade?.slLevel,...fields})
   if (!paper && !saveOverride && !s.trade) s.availableCapital=null
   if (s.trade?.token) liveFeed.subscribeToken(s.trade.token)
-  const enabled = () => s.chartManual ? !_pdhlLiveState.enabled && s.owner===loadSession()?.user_id : entryEnabled(paper, _pdhlLiveState,
+  const enabled = () => s.chartManual ? !_pdhlLiveState.enabled && s.owner===loadSession()?.user_id &&
+    (!s.trade?.breakout || s.semi?.enabled) : entryEnabled(paper, _pdhlLiveState,
     paper || isF7(s) || _weeklyState.weekStartDate === getWednesdayIST(s.date))
   return controller(s,{
     now:Date.now, log, enabled, connected:liveFeed.isConnected, requireCoverage:true,
@@ -5038,7 +5039,8 @@ function makeCH(s,paper,saveOverride) {
         const equity = (await kiteGet('/user/margins',signal)).data?.equity
         s.sizingMargin = availableMargin(equity)
         s.availableCapital = equity?.net ?? null
-        Object.assign(t,planLivePurchase(equity,price,t.lotSize,ch.maxLots*t.lotSize,s.sizingMargin))
+        Object.assign(t,s.chartManual ? chartLots(equity,s.sizingMargin,price,t.lotSize,s.expiryDay,ch.maxLots)
+          : planLivePurchase(equity,price,t.lotSize,ch.maxLots*t.lotSize,s.sizingMargin))
       }
       return price
     },
@@ -5231,6 +5233,7 @@ function ensureCH(date) {
     .finally(()=>{loadingLevels=null})
 }
 
+import {breakout,chartLots,morningRange,manualZone,expiredLevels} from './strategies/chartSemi.js'
 const chartFile=path.join(__dirname,'chart_position.json')
 let chartState=null, chartEngine=null, chartTick=null
 function saveChart() {
@@ -5239,6 +5242,8 @@ function saveChart() {
 }
 if (fs.existsSync(chartFile)) {
   chartState=JSON.parse(fs.readFileSync(chartFile,'utf8'))
+  const zone=chartState.semi?.zone
+  if (zone && zone.level==null) zone.level=Number(((zone.low+zone.high)/2).toFixed(2))
   if (chartState.trade) {
     chartState.recoveredIntent=!chartState.pending && !chartState.trade.confirmedQty
     chartState.lastTick=0
@@ -5255,6 +5260,32 @@ app.post('/api/live/chart-order',async(req,res)=>{
   const {action,type,at,revision,key,value}=req.body??{}
   const reject=error=>res.status(409).json({error})
   try {
+    if (action==='semi' || action==='levels') {
+      const date=dateIST(Date.now())
+      ensureCH(date)
+      if (chartState?.trade && chartState.owner!==owner) return reject('Account changed')
+      const semi={...chartMode(date,owner),zone:null}
+      if (action==='levels') {
+        const levels=req.body.levels
+        if (levels?.length && clock(Date.now())>='15:30') return reject('Daily levels close at 3:30 PM IST. Submit again tomorrow.')
+        if (!Array.isArray(levels) || levels.length>4 || !levels.every(x=>Number.isFinite(x) && x>30 && x===+x.toFixed(2)))
+          return reject('Enter up to four valid NIFTY levels')
+        semi.levels=[...new Set(levels)]
+      } else {
+        if (typeof req.body.enabled!=='boolean') return reject('Invalid mode')
+        semi.enabled=req.body.enabled
+        if (semi.enabled && (_tmState.trade || _tmState.pending || _tmState.invalid || otherBusy(true)))
+          return reject('Check existing positions before enabling SEMI MANUAL')
+        if (semi.enabled && !setAuto({...autoChoice(date,false,_tmState),strategy:selection.active,userId:owner}))
+          return reject('Could not disable AUTO')
+      }
+      chartState??={owner,date}
+      const old=chartState.semi
+      chartState.semi=semi
+      try { saveChart() } catch(e) { chartState.semi=old; throw e }
+      previousSemi=null
+      return res.json({semi,enabled:_pdhlLiveState.enabled})
+    }
     if (action==='buy') {
       const now=Date.now(), date=dateIST(now)
       ensureCH(date)
@@ -5264,10 +5295,7 @@ app.post('/api/live/chart-order',async(req,res)=>{
       if (!chartTick || !liveFeed.isConnected() || now-chartTick.at>ch.maxTickAgeMs ||
           dateIST(chartTick.at)!==date || clock(now)<ch.marketOpenTime || clock(now)>=ch.squareOffTime)
         return reject('Fresh market prices required before square-off')
-      chartState={...newDay(date),owner,chartManual:true,status:'placing',lastTick:chartTick.at,spot:chartTick.price,
-        trade:{manualPosition:true,type,at:now,openedAt:ist(now).slice(11,19),entrySpot:chartTick.price,confirmedQty:0,revision:0}}
-      chartEngine=makeCH(chartState,false,saveChart)
-      await chartEngine.heartbeat()
+      await startChart(date,owner,type)
       if (!chartState.trade) return reject(chartState.notice || 'Entry cancelled')
     } else {
       const t=chartState?.trade
@@ -5280,11 +5308,78 @@ app.post('/api/live/chart-order',async(req,res)=>{
   } catch { res.status(503).json({error:'Action unconfirmed. Check Kite and refresh.'}) }
 })
 
+let previousSemi=null,rangeRetry=0,rangeStart=null
+function expireChartLevels(now) {
+  const old=chartState?.semi
+  const cleared=expiredLevels(old,dateIST(now),clock(now))
+  if (!cleared) return
+  chartState.semi=cleared
+  previousSemi=null
+  try { saveChart() } catch {
+    chartState.semi=old
+    console.error('Could not persist daily chart level cleanup. Retrying.')
+  }
+}
+expireChartLevels(Date.now())
+function chartMode(date,owner=loadSession()?.user_id) {
+  const mode=chartState?.semi
+  return mode && mode.owner===owner && mode.date===date ? mode :
+    {date,owner,enabled:false,levels:[],zone:null,stops:0}
+}
+function startChart(date,owner,type,signal=null) {
+  const now=Date.now()
+  previousSemi=null
+  chartState={...newDay(date),owner,chartManual:true,status:'placing',lastTick:chartTick.at,spot:chartTick.price,
+    semi:{...chartMode(date,owner),zone:null},
+    trade:{manualPosition:true,type,breakout:signal,
+      manualZone:signal?null:manualZone(chartMode(date,owner).zone,type,chartTick.price),
+      at:now,openedAt:ist(now).slice(11,19),entrySpot:chartTick.price,confirmedQty:0,revision:0}}
+  chartEngine=makeCH(chartState,false,saveChart)
+  return chartEngine.heartbeat()
+}
+function watchSemi(date,tick) {
+  const mode=chartState?.semi
+  if (!mode || mode.date!==date || mode.owner!==loadSession()?.user_id ||
+      _pdhlLiveState.enabled || _tmState.trade || _tmState.pending || _tmState.invalid || otherBusy() ||
+      !liveFeed.isConnected() || dateIST(tick.at)!==date || Date.now()-tick.at>ch.maxTickAgeMs ||
+      clock(tick.at)<ch.marketOpenTime || clock(Date.now())>=ch.squareOffTime) {
+    previousSemi=null
+    return
+  }
+  const open=tick.open || _tmState.open
+  const gap=open>0 && (open>_tmState.pdh || open<_tmState.pdl)
+  const after=mode.enabled && mode.stops<2 && gap && clock(tick.at)>='11:00'
+  // Keep the 11:00 crossing eligible while Kite publishes the final minute.
+  // Never replay a move from before activation or across a feed outage.
+  if (!previousSemi || tick.at-previousSemi.at>ch.maxTickAgeMs) rangeStart=null
+  if (after && !mode.range && previousSemi && clock(previousSemi.at)<'11:00' &&
+      tick.at-previousSemi.at<=ch.maxTickAgeMs) rangeStart=tick.at
+  if (after && !mode.range && Date.now()>rangeRetry) {
+    rangeRetry=Date.now()+15000
+    morningBars(date,'11:00').then(bars=>{
+      const range=morningRange(date,bars)
+      if (range && chartState?.semi===mode) {
+        mode.range=range
+        saveChart()
+      }
+    }).catch(()=>auditCH('SEMI morning range unavailable'))
+  }
+  const prev=previousSemi && tick.at-previousSemi.at<=ch.maxTickAgeMs ? previousSemi.price : null
+  previousSemi=tick
+  const zone=mode.zone
+  const initial=rangeStart!==null && tick.at-rangeStart<=ch.maxTickAgeMs
+  const signal=breakout(mode,prev,tick.price,gap?_tmState.levels.map(l=>l.level):[],after?mode.range:null,initial)
+  if (mode.range) rangeStart=null
+  if (signal) return startChart(date,mode.owner,signal.type,signal)
+  if (zone!==mode.zone) saveChart()
+}
+
 function driveCH(tick,token=getAccessToken()) {
   const date = dateIST(Date.now())
   if (!token) return
   if (tick && !tick.backup && tick.price>0 && Number.isFinite(tick.at) && tick.at<=Date.now()+1000 &&
       (!chartTick || tick.at>=chartTick.at)) chartTick=tick
+  const wasTrading=!!chartState?.trade
   if (chartState?.trade && chartState.owner===loadSession()?.user_id) {
     try {
       const result=tick ? chartEngine.tick(tick) : chartEngine.heartbeat()
@@ -5293,6 +5388,10 @@ function driveCH(tick,token=getAccessToken()) {
   }
   ensureCH(date)
   try { manualDay(date) } catch { auditCH('manual state unreadable') }
+  if (!wasTrading && tick && tick===chartTick && chartState?.semi) {
+    try { watchSemi(date,tick)?.catch(()=>auditCH('SEMI entry error')) }
+    catch { auditCH('SEMI worker error') }
+  }
   for (const t of _manualTrades) {
     if (!t.state?.trade || !(t.state.trade.held || t.state.exit || t.state.pending)) continue
     const engine = manualEngine(t)
@@ -5351,6 +5450,7 @@ liveFeed.onOption((token,price)=>{
 })
 // Independent of REST polling and price changes, including when AUTO is switched off.
 setInterval(()=>{
+  expireChartLevels(Date.now())
   const time = clock(Date.now())
   const weekday = new Date(Date.now()+330*60000).getUTCDay()
   if (weekday > 0 && weekday < 6 && time >= ch.marketOpenTime && time < '15:30')
@@ -8126,7 +8226,7 @@ async function runLiveTick(query = {}) {   // extracted from GET /api/live/pdhl-
     }
     return {
       controls,
-      chartPosition:chartPosition(),
+      chartPosition:chartPosition(),semi:chartMode(today),
       chartNotice:chartState?.date===today && !chartState.trade ? chartState.notice : null,
       chartReady:!otherBusy() && !_tmState.trade && !_tmState.pending && !_tmState.invalid &&
         posR.value?.data?.net?.every(p=>p.quantity===0) &&
@@ -8410,6 +8510,8 @@ app.post('/api/live/pdhl-enable', (req,res) => {
     return res.status(400).json({error:'Only Target Mode AUTO can be changed'})
   if (enabled && !getAccessToken()) return res.status(401).json({error:'Connect Zerodha first'})
   if (enabled && chartState?.trade) return res.status(409).json({error:'Close the chart trade before enabling AUTO'})
+  if (enabled && chartMode(dateIST(Date.now())).enabled)
+    return res.status(409).json({error:'Turn SEMI MANUAL off before enabling AUTO'})
   const date = dateIST(Date.now())
   syncAuto(date)
   if (enabled) {

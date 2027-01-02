@@ -145,16 +145,17 @@ test('one chart lot requires enough available margin and net funds',()=>{
 })
 
 test('chart lots follow available margin up and down before each entry',()=>{
-  for (const [available,lots] of [[60000,1],[75000,1],[75000.01,2],[104999.99,2],
-    [105000,3],[135000,4],[165000,5],[164999,4],[134999,3],[100000,2],[75000,1]]) {
-    assert.deepEqual(chartLots({net:200000},available,100,65,80),{lots,qty:lots*65})
+  for (const [available,lots] of [[60000,1],[75000,1],[75000.01,2],[75001,2],[85000,2],
+    [85001,3],[105000,3],[105001,4],[135000,4],[135001,5],[175000,5],[175001,6],
+    [225000,6],[225001,7],[105000,3],[85000,2],[75000,1]]) {
+    assert.deepEqual(chartLots({net:300000},available,100,65,80),{lots,qty:lots*65})
   }
 })
 
 test('chart tiers respect net funds, protected price and lot cap',()=>{
   assert.equal(chartLots({net:13000},135000,100,65,80).lots,2)
   assert.equal(chartLots({net:135000},135000,800,65,80).lots,2)
-  assert.equal(chartLots({net:3000000},3000000,100,65,80).lots,80)
+  assert.equal(chartLots({net:40000000},40000000,100,65,80).lots,80)
 })
 
 for (const kind of ['semi','manual zone','chart','range']) for (const type of ['CE','PE']) for (const reason of ['sl','target','spot lock','premium lock','eod','default target']) {

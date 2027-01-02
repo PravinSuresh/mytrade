@@ -12,8 +12,14 @@ export function chartLots(equity,available,price,lotSize,cap) {
   const funds=Math.min(available,equity?.net)
   if (equity?.enabled===false || ![available,funds,cost].every(Number.isFinite) || cost<=0 || funds<cost)
     throw Error('Insufficient available margin for one lot')
-  const desired=available<=75000 ? 1 : 2+Math.floor((available-75000)/30000)
-  const lots=Math.min(cap,Math.floor(funds/cost),desired)
+  const limit=Math.min(cap,Math.floor(funds/cost))
+  let lots=1
+  // Inclusive upper bounds rise by 10k, then 20k, then 30k, and so on.
+  let upper=75000
+  while (lots<limit && available>upper) {
+    upper+=lots*10000
+    lots++
+  }
   return {lots,qty:lots*lotSize}
 }
 
